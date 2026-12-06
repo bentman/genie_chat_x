@@ -31,11 +31,11 @@ from app.api.models import (
     remove_model_variant,
 )
 from app.api.search import (
+    SearchConfigStore,
     SearchError,
+    distill_search_query,
     extract_keywords,
-    parse_bing_rss,
-    parse_wikipedia_response,
-    search_external,
+    run_search,
 )
 from app.server import create_http_server, create_services
 
@@ -105,52 +105,91 @@ class FileExtractorTests(unittest.TestCase):
 
 
 class SearchTests(unittest.TestCase):
-    def test_parses_ranks_and_survives_partial_failure(self) -> None:
-        rss = (
-            b'<?xml version="1.0"?><rss><channel>'
-            b"<item><title>Snapdragon Flowers</title><link>https://flowers.example/1</link><description>Garden tips</description></item>"
-            b"<item><title>Snapdragon X NPU</title><link>https://tech.example/2</link><description>45 TOPS Hexagon NPU</description></item>"
-            b"</channel></rss>"
+    def test_distills_query_and_validates_config_store(self) -> None:
+        self.assertEqual(
+            distill_search_query("search for a ai chat app that uses qualcomm geniex"),
+            "ai chat app qualcomm geniex",
         )
-        wiki = json.dumps(
-            {
-                "query": {
-                    "pages": {
-                        "1": {
-                            "pageid": 1,
-                            "index": 1,
-                            "title": "Qualcomm Snapdragon",
-                            "fullurl": "https://en.wikipedia.org/wiki/Qualcomm_Snapdragon",
-                            "extract": "Mobile and PC SoCs.",
-                        }
-                    }
-                }
-            }
-        ).encode("utf-8")
-
         self.assertEqual(extract_keywords("What is Snapdragon X NPU?"), ["snapdragon", "npu"])
-        with (
-            patch("app.api.search.search_bing_rss", return_value=parse_bing_rss(rss)),
-            patch("app.api.search.search_wikipedia", return_value=parse_wikipedia_response(wiki)),
-        ):
-            res = search_external("Snapdragon X NPU")
-        self.assertEqual(res["results"][0]["url"], "https://tech.example/2")
-        self.assertTrue(res["snippetBased"])
 
-        with (
-            patch("app.api.search.search_bing_rss", side_effect=OSError("down")),
-            patch("app.api.search.search_wikipedia", return_value=parse_wikipedia_response(wiki)),
-        ):
-            partial = search_external("Snapdragon")
-        self.assertEqual(len(partial["results"]), 1)
-        self.assertEqual(len(partial["warnings"]), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SearchConfigStore(Path(tmp) / "search.json")
+            pub = store.update({
+                "defaultProvider": "searxng",
+                "searxngUrl": "http://127.0.0.1:8080/",
+                "tavilyApiKey": "tvly-secret-123",
+                "maxResults": 4,
+            })
+            self.assertEqual(pub["defaultProvider"], "searxng")
+            self.assertEqual(pub["searxngUrl"], "http://127.0.0.1:8080")
+            self.assertTrue(pub["hasTavilyApiKey"])
+            self.assertNotIn("tvly-secret-123", json.dumps(pub))
 
-        with (
-            patch("app.api.search.search_bing_rss", side_effect=OSError("d1")),
-            patch("app.api.search.search_wikipedia", side_effect=OSError("d2")),
-        ):
             with self.assertRaises(SearchError):
-                search_external("Snapdragon")
+                store.update({"searxngUrl": "file:///etc/passwd"})
+
+    def test_auto_fallback_searxng_and_tavily(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SearchConfigStore(Path(tmp) / "search.json")
+            wiki_hits = [
+                {
+                    "title": "Qualcomm Snapdragon — Wikipedia",
+                    "url": "https://en.wikipedia.org/wiki/Qualcomm_Snapdragon",
+                    "snippet": "Mobile and PC SoCs.",
+                    "source": "wikipedia",
+                }
+            ]
+            ddgs_hits = [
+                {
+                    "title": "GenieX Chat Android",
+                    "url": "https://aihub.qualcomm.com/apps/geniex_chat_android",
+                    "snippet": "Official GenieX chat app.",
+                    "source": "google",
+                }
+            ]
+
+            with (
+                patch("app.api.search.search_ddgs_backend", side_effect=[SearchError("auto down"), ddgs_hits]),
+                patch("app.api.search.search_wikipedia", return_value=wiki_hits),
+            ):
+                res = run_search("search for qualcomm geniex", config_store=store, provider_override="auto")
+            self.assertEqual(res["provider"], "google_free")
+            self.assertEqual(len(res["results"]), 2)
+            self.assertEqual(len(res["warnings"]), 1)
+
+            with (
+                patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")),
+                patch("app.api.search.search_wikipedia", return_value=wiki_hits),
+            ):
+                wiki_only = run_search("qualcomm", config_store=store, provider_override="auto")
+            self.assertEqual(len(wiki_only["results"]), 1)
+            self.assertEqual(len(wiki_only["warnings"]), 4)
+
+            store.update({"includeWikipedia": False})
+            with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
+                with self.assertRaises(SearchError):
+                    run_search("qualcomm", config_store=store, provider_override="auto")
+            store.update({"includeWikipedia": True})
+
+            with patch(
+                "app.api.search.search_searxng",
+                return_value=[{"title": "SearX", "url": "https://s.example/1", "snippet": "ok", "source": "searxng"}],
+            ):
+                sx = run_search("snapdragon", config_store=store, provider_override="searxng")
+            self.assertEqual(sx["results"][0]["source"], "searxng")
+
+            # Cloud Tavily requires API key unless set.
+            with patch.dict("os.environ", {}, clear=False):
+                with self.assertRaises(SearchError):
+                    run_search("snapdragon", config_store=store, provider_override="tavily")
+
+            store.update({"tavilyUrl": "http://127.0.0.1:9090/search"})
+            with patch(
+                "app.api.search.search_tavily",
+                return_value=[{"title": "Tav", "url": "https://t.example/1", "snippet": "ok", "source": "tavily"}],
+            ):
+                tv = run_search("snapdragon", config_store=store, provider_override="tavily")
+            self.assertEqual(tv["results"][0]["source"], "tavily")
 
 
 class ModelAdvisorTests(unittest.TestCase):
@@ -273,6 +312,7 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
         cls.svc = create_services(
             port=0,
             conversations_path=Path(cls.tmp.name) / "conv.json",
+            search_config_path=Path(cls.tmp.name) / "search.json",
             session_token="test-secret-token",
         )
         cls.server, cls.svc = create_http_server(port=0, services=cls.svc)
@@ -334,6 +374,31 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 400)
+
+    def test_search_config_endpoints(self) -> None:
+        cfg_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/search/config",
+            headers={"X-Session-Token": "test-secret-token"},
+        )
+        with urllib.request.urlopen(cfg_req) as resp:
+            self.assertEqual(resp.status, 200)
+            cfg = json.loads(resp.read())
+            self.assertEqual(cfg["defaultProvider"], "auto")
+
+        upd_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/search/config",
+            data=json.dumps({"defaultProvider": "google_free", "maxResults": 3}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Session-Token": "test-secret-token",
+            },
+        )
+        with urllib.request.urlopen(upd_req) as resp:
+            self.assertEqual(resp.status, 200)
+            updated = json.loads(resp.read())
+            self.assertEqual(updated["defaultProvider"], "google_free")
+            self.assertEqual(updated["maxResults"], 3)
 
 
 if __name__ == "__main__":

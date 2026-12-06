@@ -21,16 +21,24 @@
       <div class="nav-tabs">
         <button class="tab-btn active" id="tabChat" type="button">Chat</button>
         <button class="tab-btn" id="tabModels" type="button">Models</button>
+        <button class="tab-btn" id="tabSearch" type="button">Search</button>
       </div>
 
       <div class="top-controls">
         <select id="modelSelect" aria-label="Select model" disabled>
           <option value="">No installed models</option>
         </select>
-        <label class="toggle" title="Best-effort free web search (Bing RSS + Wikipedia)">
+        <label class="toggle" title="Enable external search before answering">
           <input type="checkbox" id="webSearchToggle" />
           <span>Web Search</span>
         </label>
+        <select id="searchProviderSelect" aria-label="Search provider" title="Select search provider">
+          <option value="auto">Auto (Free)</option>
+          <option value="google_free">Google (Free)</option>
+          <option value="ddgs">DuckDuckGo (ddgs)</option>
+          <option value="searxng">SearXNG (Local)</option>
+          <option value="tavily">Tavily</option>
+        </select>
         <label class="toggle" title="Show model reasoning when supported">
           <input type="checkbox" id="thinkToggle" />
           <span>Think</span>
@@ -159,6 +167,85 @@
             <button class="btn btn-primary" type="submit">Import Copy</button>
           </form>
         </div>
+      </div>
+    </section>
+
+    <section class="view-models hidden" id="searchView">
+      <div class="models-header">
+        <div>
+          <h2>External Search Providers</h2>
+          <p class="subtitle">Choose free web search (Google / DuckDuckGo via ddgs), local SearXNG, or Tavily.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Default Search Settings</h3>
+        <form class="search-config-form" id="searchConfigForm">
+          <div class="form-grid">
+            <label class="field">
+              <span>Default Provider</span>
+              <select id="cfgDefaultProvider">
+                <option value="auto">Auto (Google → DuckDuckGo → Wikipedia)</option>
+                <option value="google_free">Google (Free via ddgs)</option>
+                <option value="ddgs">DuckDuckGo (Free via ddgs)</option>
+                <option value="searxng">SearXNG (Local / Self-hosted)</option>
+                <option value="tavily">Tavily (API or Local Endpoint)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Max Results (1–10)</span>
+              <input type="number" id="cfgMaxResults" min="1" max="10" value="5" />
+            </label>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="cfgIncludeWiki" checked />
+            <span>Supplement free web search (Auto / Google / DuckDuckGo) with Wikipedia</span>
+          </label>
+
+          <hr class="divider" />
+          <h3>Provider Endpoints &amp; Keys</h3>
+          <p class="subtitle"><strong>Google (Free)</strong> and <strong>DuckDuckGo (ddgs)</strong> run locally via <code>ddgs</code> with no API keys. Configure SearXNG or Tavily below if used.</p>
+
+          <label class="field">
+            <span>SearXNG URL (local or self-hosted, requires <code>format=json</code> enabled)</span>
+            <input type="text" id="cfgSearxngUrl" placeholder="http://127.0.0.1:8080" />
+          </label>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>Tavily Endpoint URL (cloud API or local proxy)</span>
+              <input type="text" id="cfgTavilyUrl" placeholder="https://api.tavily.com/search" />
+            </label>
+            <label class="field">
+              <span>Tavily API Key (optional for local proxy or if <code>TAVILY_API_KEY</code> env is set)</span>
+              <div class="inline-row">
+                <input type="password" id="cfgTavilyKey" placeholder="tvly-..." autocomplete="off" />
+                <button class="btn btn-secondary btn-sm hidden" id="clearTavilyKeyBtn" type="button">Clear Key</button>
+              </div>
+            </label>
+          </div>
+
+          <div class="inline-row">
+            <button class="btn btn-primary" type="submit">Save Search Settings</button>
+            <span class="subtitle" id="searchSaveStatus"></span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Test Search Provider</h3>
+        <form class="search-row" id="searchTestForm">
+          <input type="text" id="searchTestQuery" value="qualcomm geniex chat app" placeholder="Enter a test query…" />
+          <select id="searchTestProvider">
+            <option value="auto">Auto</option>
+            <option value="google_free">Google (Free)</option>
+            <option value="ddgs">DuckDuckGo (ddgs)</option>
+            <option value="searxng">SearXNG (Local)</option>
+            <option value="tavily">Tavily</option>
+          </select>
+          <button class="btn btn-secondary" type="submit">Run Test</button>
+        </form>
+        <div id="searchTestOutput" class="table-wrap"></div>
       </div>
     </section>
   </div>

@@ -477,3 +477,47 @@ th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
 
 .search-row input { flex: 1; min-width: 220px; }
 .local-form input { flex: 1; min-width: 180px; }
+
+.search-config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.83rem;
+  color: var(--muted);
+}
+.field input[type="text"],
+.field input[type="password"],
+.field input[type="number"],
+.field select {
+  font: inherit;
+  font-size: 0.86rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  padding: 6px 10px;
+  width: 100%;
+  max-width: none;
+}
+.inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.inline-row input { flex: 1; }
+.divider {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
+  width: 100%;
+}

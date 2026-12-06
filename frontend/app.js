@@ -10,10 +10,13 @@
   const startGeniexBtn = document.getElementById('startGeniexBtn');
   const tabChat = document.getElementById('tabChat');
   const tabModels = document.getElementById('tabModels');
+  const tabSearch = document.getElementById('tabSearch');
   const chatView = document.getElementById('chatView');
   const modelsView = document.getElementById('modelsView');
+  const searchView = document.getElementById('searchView');
   const modelSelect = document.getElementById('modelSelect');
   const webSearchToggle = document.getElementById('webSearchToggle');
+  const searchProviderSelect = document.getElementById('searchProviderSelect');
   const thinkToggle = document.getElementById('thinkToggle');
   const quitAppBtn = document.getElementById('quitAppBtn');
 
@@ -65,6 +68,20 @@
   const localNameInput = document.getElementById('localNameInput');
   const localPathInput = document.getElementById('localPathInput');
   const localTypeSelect = document.getElementById('localTypeSelect');
+
+  const searchConfigForm = document.getElementById('searchConfigForm');
+  const cfgDefaultProvider = document.getElementById('cfgDefaultProvider');
+  const cfgMaxResults = document.getElementById('cfgMaxResults');
+  const cfgIncludeWiki = document.getElementById('cfgIncludeWiki');
+  const cfgSearxngUrl = document.getElementById('cfgSearxngUrl');
+  const cfgTavilyUrl = document.getElementById('cfgTavilyUrl');
+  const cfgTavilyKey = document.getElementById('cfgTavilyKey');
+  const clearTavilyKeyBtn = document.getElementById('clearTavilyKeyBtn');
+  const searchSaveStatus = document.getElementById('searchSaveStatus');
+  const searchTestForm = document.getElementById('searchTestForm');
+  const searchTestQuery = document.getElementById('searchTestQuery');
+  const searchTestProvider = document.getElementById('searchTestProvider');
+  const searchTestOutput = document.getElementById('searchTestOutput');
 
   let conversations = [];
   let activeConvId = null;
@@ -565,7 +582,10 @@
           const searchData = await apiJson('/api/search', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: promptText }),
+            body: JSON.stringify({
+              query: promptText,
+              provider: searchProviderSelect.value || undefined,
+            }),
             signal: abortController.signal,
           });
           assistantMsg.sources = Array.isArray(searchData.results) ? searchData.results : [];
@@ -930,15 +950,47 @@
     }
   }
 
+  async function loadSearchConfig() {
+    try {
+      const cfg = await apiJson('/api/search/config');
+      cfgDefaultProvider.value = cfg.defaultProvider || 'auto';
+      searchProviderSelect.value = cfg.defaultProvider || 'auto';
+      searchTestProvider.value = cfg.defaultProvider || 'auto';
+      cfgMaxResults.value = String(cfg.maxResults || 5);
+      cfgIncludeWiki.checked = Boolean(cfg.includeWikipedia);
+      cfgSearxngUrl.value = cfg.searxngUrl || 'http://127.0.0.1:8080';
+      cfgTavilyUrl.value = cfg.tavilyUrl || 'https://api.tavily.com/search';
+      cfgTavilyKey.value = '';
+      if (cfg.tavilyKeySource === 'saved') {
+        cfgTavilyKey.placeholder = 'Saved locally (leave blank to keep)';
+        clearTavilyKeyBtn.classList.remove('hidden');
+      } else if (cfg.tavilyKeySource === 'env') {
+        cfgTavilyKey.placeholder = 'Using TAVILY_API_KEY from environment';
+        clearTavilyKeyBtn.classList.add('hidden');
+      } else {
+        cfgTavilyKey.placeholder = 'tvly-...';
+        clearTavilyKeyBtn.classList.add('hidden');
+      }
+    } catch (err) {
+      searchSaveStatus.textContent = err.message;
+    }
+  }
+
   function switchTab(tab) {
     const isChat = tab === 'chat';
+    const isModels = tab === 'models';
+    const isSearch = tab === 'search';
     tabChat.classList.toggle('active', isChat);
-    tabModels.classList.toggle('active', !isChat);
+    tabModels.classList.toggle('active', isModels);
+    tabSearch.classList.toggle('active', isSearch);
     chatView.classList.toggle('hidden', !isChat);
-    modelsView.classList.toggle('hidden', isChat);
-    if (!isChat) {
+    modelsView.classList.toggle('hidden', !isModels);
+    searchView.classList.toggle('hidden', !isSearch);
+    if (isModels) {
       void refreshStatusAndInstalled();
       void loadAihubList();
+    } else if (isSearch) {
+      void loadSearchConfig();
     }
   }
 
@@ -953,6 +1005,7 @@
 
   tabChat.addEventListener('click', () => switchTab('chat'));
   tabModels.addEventListener('click', () => switchTab('models'));
+  tabSearch.addEventListener('click', () => switchTab('search'));
   hubAihubBtn.addEventListener('click', () => switchHubTab('aihub'));
   hubHfBtn.addEventListener('click', () => switchHubTab('hf'));
   hubLocalBtn.addEventListener('click', () => switchHubTab('local'));
@@ -1042,6 +1095,107 @@
   webSearchToggle.checked = localStorage.getItem(SEARCH_KEY) === 'true';
   webSearchToggle.addEventListener('change', () => {
     localStorage.setItem(SEARCH_KEY, String(webSearchToggle.checked));
+  });
+
+  searchProviderSelect.addEventListener('change', async () => {
+    try {
+      await apiJson('/api/search/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaultProvider: searchProviderSelect.value }),
+      });
+      cfgDefaultProvider.value = searchProviderSelect.value;
+      searchTestProvider.value = searchProviderSelect.value;
+    } catch (err) {
+      showNotice(err.message);
+    }
+  });
+
+  searchConfigForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    searchSaveStatus.textContent = 'Saving…';
+    const body = {
+      defaultProvider: cfgDefaultProvider.value,
+      maxResults: Number(cfgMaxResults.value || 5),
+      includeWikipedia: cfgIncludeWiki.checked,
+      searxngUrl: cfgSearxngUrl.value.trim(),
+      tavilyUrl: cfgTavilyUrl.value.trim(),
+    };
+    if (cfgTavilyKey.value.trim()) {
+      body.tavilyApiKey = cfgTavilyKey.value.trim();
+    }
+    try {
+      await apiJson('/api/search/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      searchSaveStatus.textContent = 'Saved.';
+      await loadSearchConfig();
+    } catch (err) {
+      searchSaveStatus.textContent = err.message;
+    }
+  });
+
+  clearTavilyKeyBtn.addEventListener('click', async () => {
+    try {
+      await apiJson('/api/search/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tavilyApiKey: '' }),
+      });
+      searchSaveStatus.textContent = 'Cleared saved Tavily key.';
+      await loadSearchConfig();
+    } catch (err) {
+      searchSaveStatus.textContent = err.message;
+    }
+  });
+
+  searchTestForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = searchTestQuery.value.trim();
+    if (!q) return;
+    searchTestOutput.textContent = 'Searching…';
+    try {
+      const data = await apiJson('/api/search/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q, provider: searchTestProvider.value }),
+      });
+      searchTestOutput.innerHTML = '';
+      const info = document.createElement('p');
+      info.className = 'subtitle';
+      info.textContent = `Provider used: ${data.provider} • Query sent: "${data.query}" • Results: ${(data.results || []).length}`;
+      searchTestOutput.appendChild(info);
+
+      const table = document.createElement('table');
+      table.innerHTML = '<thead><tr><th>Title</th><th>Source</th><th>Snippet</th></tr></thead>';
+      const tbody = document.createElement('tbody');
+      for (const r of data.results || []) {
+        const tr = document.createElement('tr');
+        const tdT = document.createElement('td');
+        if (r.url && (r.url.startsWith('http://') || r.url.startsWith('https://'))) {
+          const a = document.createElement('a');
+          a.href = r.url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = r.title;
+          tdT.appendChild(a);
+        } else {
+          tdT.textContent = r.title;
+        }
+        const tdS = document.createElement('td');
+        tdS.textContent = r.source;
+        const tdB = document.createElement('td');
+        tdB.textContent = r.snippet;
+        tr.append(tdT, tdS, tdB);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      searchTestOutput.appendChild(table);
+    } catch (err) {
+      searchTestOutput.textContent = `Error: ${err.message}`;
+    }
   });
 
   thinkToggle.checked = localStorage.getItem(THINK_KEY) === 'true';
@@ -1138,5 +1292,5 @@
     });
   }
 
-  void refreshStatusAndInstalled().then(() => loadConversations());
+  void refreshStatusAndInstalled().then(() => Promise.all([loadConversations(), loadSearchConfig()]));
 })();

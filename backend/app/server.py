@@ -25,7 +25,7 @@ from app.api.models import (
     remove_model_variant,
     search_hf_gguf,
 )
-from app.api.search import SearchError, search_external
+from app.api.search import SearchConfigStore, SearchError, run_search
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = REPO_ROOT / "frontend"
@@ -47,6 +47,7 @@ class AppServices:
     geniex: GenieXManager
     pulls: PullJobManager
     conversations: ConversationStore
+    search_config: SearchConfigStore
     session_token: str
     port: int
     shutdown_event: threading.Event
@@ -56,6 +57,7 @@ def create_services(
     *,
     port: int,
     conversations_path: Path | None = None,
+    search_config_path: Path | None = None,
     geniex_base_url: str | None = None,
     session_token: str | None = None,
 ) -> AppServices:
@@ -65,6 +67,7 @@ def create_services(
         geniex=manager,
         pulls=PullJobManager(),
         conversations=ConversationStore(path=conversations_path),
+        search_config=SearchConfigStore(path=search_config_path),
         session_token=session_token or secrets.token_urlsafe(32),
         port=port,
         shutdown_event=threading.Event(),
@@ -265,10 +268,18 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 self._send_json(HTTPStatus.OK, job)
                 return
 
+            if path == "/api/search/config":
+                self._send_json(HTTPStatus.OK, services.search_config.get_public())
+                return
+
             if path == "/api/search":
                 q = (qs.get("q") or [""])[0]
+                provider = (qs.get("provider") or [""])[0] or None
                 try:
-                    self._send_json(HTTPStatus.OK, search_external(q))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        run_search(q, config_store=services.search_config, provider_override=provider),
+                    )
                 except SearchError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
@@ -314,12 +325,27 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 self._handle_file_extract()
                 return
 
-            if path == "/api/search":
+            if path == "/api/search/config":
                 body = self._read_json_body(max_bytes=16_384)
                 if body is None:
                     return
                 try:
-                    self._send_json(HTTPStatus.OK, search_external(str(body.get("query") or "")))
+                    self._send_json(HTTPStatus.OK, services.search_config.update(body))
+                except SearchError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path in ("/api/search", "/api/search/test"):
+                body = self._read_json_body(max_bytes=16_384)
+                if body is None:
+                    return
+                q = str(body.get("query") or "")
+                provider = str(body.get("provider") or "").strip() or None
+                try:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        run_search(q, config_store=services.search_config, provider_override=provider),
+                    )
                 except SearchError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
