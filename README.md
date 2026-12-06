@@ -53,8 +53,8 @@ What happens on launch:
 * **Chat & Conversations:** Proxied SSE streaming through Python (`Stop`, `Retry`, optional **Think** toggle keeping `reasoning_content` separate), atomic conversation persistence (create, rename, delete), and combined context budgeting across history, attachments, and search snippets with explicit truncation disclosures.
 * **Local Document Drop:** Drag & drop `.pdf`, `.docx`, or plain text/code files directly into the chat. Scanned/image-only PDFs with no selectable text are rejected clearly instead of silently attaching empty context (OCR and vector DBs sold separately).
 * **Configurable Web Search:** Selectable from the header pull-down and configurable under the **Search** tab:
-  * **Auto** (tries `ddgs` auto-routing → Google Free → Bing/Yahoo → DuckDuckGo, plus optional Wikipedia)
-  * **Google (Free)** & **DuckDuckGo (`ddgs`)** — zero-key local search via `ddgs`
+  * **Auto** (tries `ddgs` auto meta-search → Google Free → Bing/Yahoo, plus optional Wikipedia)
+  * **DDGS (Auto Meta)** & **Google (Free)** — zero-key local search via `ddgs`
   * **SearXNG (Local / Self-hosted)** — configurable endpoint URL (requires `format=json`)
   * **Tavily (API or Local Endpoint)** — configurable URL + optional API key / `TAVILY_API_KEY`
   * Sends only the distilled query (never attachments or conversation history), labels snippet-based answers, shows clickable links, and offers **Continue without search** on failure.
@@ -89,7 +89,7 @@ flowchart LR
 | `backend\app\api\geniex.py` | `geniex serve` health/owned lifecycle + Windows RAM/disk telemetry |
 | `backend\app\api\models.py` | `geniex list --format json`, AI Hub, HF quant advisor, pull jobs, `localfs` |
 | `backend\app\api\files.py` | `.pdf` (`pypdf`), `.docx` (`zipfile` + XML), and text extraction |
-| `backend\app\api\search.py` | Search config store + Google/DuckDuckGo (`ddgs`), SearXNG, Tavily, Wikipedia |
+| `backend\app\api\search.py` | Search config store + `ddgs` auto meta-search, Google, SearXNG, Tavily, Wikipedia |
 | `backend\app\api\chat.py` | SSE proxy, combined context budgeter, saved `conversations.json` store |
 
 Runtime state lives under `%LOCALAPPDATA%\GenieChatX\` (`conversations.json`, `search_config.json`, `instance.json`, `edge-profile\`); model weights stay in GenieX's own cache (`%USERPROFILE%\.cache\geniex\models`).

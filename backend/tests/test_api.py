@@ -26,6 +26,7 @@ from app.api.models import (
     PullJobManager,
     analyze_hf_siblings,
     estimate_memory_fit,
+    list_aihub_models,
     parse_aihub_table,
     parse_geniex_list_json,
     remove_model_variant,
@@ -149,6 +150,14 @@ class SearchTests(unittest.TestCase):
             ]
 
             with (
+                patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
+                patch("app.api.search.search_wikipedia", return_value=[]),
+            ):
+                ddgs_res = run_search("qualcomm geniex", config_store=store, provider_override="ddgs")
+            self.assertEqual(ddgs_res["provider"], "ddgs")
+            self.assertEqual(mock_ddgs.call_args.kwargs.get("backend"), "auto")
+
+            with (
                 patch("app.api.search.search_ddgs_backend", side_effect=[SearchError("auto down"), ddgs_hits]),
                 patch("app.api.search.search_wikipedia", return_value=wiki_hits),
             ):
@@ -163,7 +172,7 @@ class SearchTests(unittest.TestCase):
             ):
                 wiki_only = run_search("qualcomm", config_store=store, provider_override="auto")
             self.assertEqual(len(wiki_only["results"]), 1)
-            self.assertEqual(len(wiki_only["warnings"]), 4)
+            self.assertEqual(len(wiki_only["warnings"]), 3)
 
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
@@ -201,8 +210,23 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(parsed[0]["runtime"], "qairt")
         self.assertEqual(parsed[0]["precisions"], ["W4A16"])
 
-        table = "┌──────────────────────┬──────┐\n│ qualcomm/Qwen3-4B    │ llm  │\n└──────────────────────┴──────┘"
-        self.assertEqual(parse_aihub_table(table), [{"name": "qualcomm/Qwen3-4B", "type": "llm"}])
+        table = "\x1b[34m┌──────────────────────┬──────┐\x1b[0m\n│ qualcomm/Qwen3-4B    │ llm  │\n| qualcomm/Qwen3-0.6B  | llm  |\n└──────────────────────┴──────┘"
+        self.assertEqual(
+            parse_aihub_table(table),
+            [
+                {"name": "qualcomm/Qwen3-4B", "type": "llm"},
+                {"name": "qualcomm/Qwen3-0.6B", "type": "llm"},
+            ],
+        )
+
+        mock_proc = unittest.mock.Mock(returncode=0, stdout=table, stderr="")
+        with (
+            patch("app.api.models.subprocess.run", return_value=mock_proc) as mock_run,
+            patch("app.api.models.get_memory_info", return_value={"availBytes": 8_000_000_000, "totalBytes": 16_000_000_000}),
+        ):
+            res = list_aihub_models(binary="geniex.exe")
+        self.assertEqual(len(res["models"]), 2)
+        self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
 
     def test_hf_split_shards_projector_and_conservative_fit(self) -> None:
         siblings = [

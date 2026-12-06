@@ -101,6 +101,8 @@ def list_installed_models(binary: str | None = None) -> list[dict[str, object]]:
             [exe, "list", "--format", "json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             creationflags=flags,
             check=False,
@@ -162,13 +164,14 @@ def _estimate_qairt_bytes_from_name(name: str) -> int | None:
 
 
 def parse_aihub_table(output: str) -> list[dict[str, str]]:
-    """Parse ASCII table rows emitted by `geniex model list`."""
+    """Parse ASCII/Unicode table rows emitted by `geniex model list`."""
     rows: list[dict[str, str]] = []
     for raw in (output or "").splitlines():
-        line = raw.strip()
-        if not line.startswith("│"):
+        line = _ANSI_RE.sub("", raw).strip()
+        sep = "│" if line.startswith("│") else ("|" if line.startswith("|") else "")
+        if not sep:
             continue
-        parts = [part.strip() for part in line.strip("│").split("│")]
+        parts = [part.strip() for part in line.strip(sep).split(sep)]
         if len(parts) < 2:
             continue
         name, model_type = parts[0], parts[1].lower()
@@ -196,6 +199,8 @@ def list_aihub_models(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             creationflags=flags,
             check=False,
@@ -445,6 +450,8 @@ def remove_model_variant(
             [exe, "remove", clean, "-y"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             creationflags=flags,
             check=False,

@@ -1,4 +1,4 @@
-"""Configurable external search providers: Google (free), DuckDuckGo (ddgs), SearXNG, Tavily, and Wikipedia."""
+"""Configurable external search providers: DDGS meta-search, Google (free), SearXNG, Tavily, and Wikipedia."""
 
 from __future__ import annotations
 
@@ -95,9 +95,9 @@ class SearchConfigStore:
             "hasTavilyApiKey": bool(saved_key) or env_key,
             "tavilyKeySource": "saved" if saved_key else ("env" if env_key else "none"),
             "providers": [
-                {"id": "auto", "label": "Auto (Google → DuckDuckGo → Wikipedia)"},
+                {"id": "auto", "label": "Auto (ddgs meta → Google → Bing/Yahoo → Wikipedia)"},
                 {"id": "google_free", "label": "Google (Free via ddgs)"},
-                {"id": "ddgs", "label": "DuckDuckGo (Free via ddgs)"},
+                {"id": "ddgs", "label": "DDGS (Auto Meta-Search)"},
                 {"id": "searxng", "label": "SearXNG (Local / Self-hosted)"},
                 {"id": "tavily", "label": "Tavily (API or Local Endpoint)"},
             ],
@@ -177,7 +177,7 @@ def _normalize_item(title: str, url: str, snippet: str, source: str) -> dict[str
 
 
 def search_ddgs_backend(query: str, *, backend: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
-    """Query DuckDuckGo or Google via `ddgs` library."""
+    """Query `ddgs` meta-search or a named backend (`auto`, `google`, `bing,yahoo`)."""
     try:
         from ddgs import DDGS
     except ImportError as exc:
@@ -396,7 +396,6 @@ def run_search(
             ("ddgs_auto", lambda: search_ddgs_backend(distilled, backend="auto", limit=limit)),
             ("google_free", lambda: search_ddgs_backend(distilled, backend="google", limit=limit)),
             ("bing_yahoo", lambda: search_ddgs_backend(distilled, backend="bing,yahoo", limit=limit)),
-            ("ddgs", lambda: search_ddgs_backend(distilled, backend="duckduckgo", limit=limit)),
         ):
             try:
                 hits = fn()
@@ -411,7 +410,7 @@ def run_search(
     elif provider == "google_free":
         primary = search_ddgs_backend(distilled, backend="google", limit=limit)
     elif provider == "ddgs":
-        primary = search_ddgs_backend(distilled, backend="duckduckgo", limit=limit)
+        primary = search_ddgs_backend(distilled, backend="auto", limit=limit)
     elif provider == "searxng":
         primary = search_searxng(distilled, base_url=str(cfg["searxngUrl"]), limit=limit)
     elif provider == "tavily":

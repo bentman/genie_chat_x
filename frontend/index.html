@@ -35,7 +35,7 @@
         <select id="searchProviderSelect" aria-label="Search provider" title="Select search provider">
           <option value="auto">Auto (Free)</option>
           <option value="google_free">Google (Free)</option>
-          <option value="ddgs">DuckDuckGo (ddgs)</option>
+          <option value="ddgs">DDGS (Auto Meta)</option>
           <option value="searxng">SearXNG (Local)</option>
           <option value="tavily">Tavily</option>
         </select>
@@ -174,7 +174,7 @@
       <div class="models-header">
         <div>
           <h2>External Search Providers</h2>
-          <p class="subtitle">Choose free web search (Google / DuckDuckGo via ddgs), local SearXNG, or Tavily.</p>
+          <p class="subtitle">Choose free web search (DDGS auto meta-search or Google via <code>ddgs</code>), local SearXNG, or Tavily.</p>
         </div>
       </div>
 
@@ -185,9 +185,9 @@
             <label class="field">
               <span>Default Provider</span>
               <select id="cfgDefaultProvider">
-                <option value="auto">Auto (Google → DuckDuckGo → Wikipedia)</option>
+                <option value="auto">Auto (ddgs meta → Google → Bing/Yahoo → Wikipedia)</option>
                 <option value="google_free">Google (Free via ddgs)</option>
-                <option value="ddgs">DuckDuckGo (Free via ddgs)</option>
+                <option value="ddgs">DDGS (Auto Meta-Search)</option>
                 <option value="searxng">SearXNG (Local / Self-hosted)</option>
                 <option value="tavily">Tavily (API or Local Endpoint)</option>
               </select>
@@ -199,12 +199,12 @@
           </div>
           <label class="toggle">
             <input type="checkbox" id="cfgIncludeWiki" checked />
-            <span>Supplement free web search (Auto / Google / DuckDuckGo) with Wikipedia</span>
+            <span>Supplement free web search (Auto / DDGS / Google) with Wikipedia</span>
           </label>
 
           <hr class="divider" />
           <h3>Provider Endpoints &amp; Keys</h3>
-          <p class="subtitle"><strong>Google (Free)</strong> and <strong>DuckDuckGo (ddgs)</strong> run locally via <code>ddgs</code> with no API keys. Configure SearXNG or Tavily below if used.</p>
+          <p class="subtitle"><strong>DDGS (Auto Meta-Search)</strong> and <strong>Google (Free)</strong> run locally via <code>ddgs</code> with no API keys. Configure SearXNG or Tavily below if used.</p>
 
           <label class="field">
             <span>SearXNG URL (local or self-hosted, requires <code>format=json</code> enabled)</span>
@@ -239,7 +239,7 @@
           <select id="searchTestProvider">
             <option value="auto">Auto</option>
             <option value="google_free">Google (Free)</option>
-            <option value="ddgs">DuckDuckGo (ddgs)</option>
+            <option value="ddgs">DDGS (Auto Meta)</option>
             <option value="searxng">SearXNG (Local)</option>
             <option value="tavily">Tavily</option>
           </select>

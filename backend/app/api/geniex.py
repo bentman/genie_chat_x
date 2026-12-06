@@ -52,6 +52,8 @@ def get_cli_version(binary: str | None = None) -> str | None:
             [exe, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             creationflags=flags,
             check=False,

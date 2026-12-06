@@ -807,6 +807,10 @@
       const data = await apiJson(`/api/models/aihub?all=${aihubAllToggle.checked ? '1' : '0'}`);
       const models = data.models || [];
       aihubList.innerHTML = '';
+      if (!models.length) {
+        aihubList.textContent = 'No Qualcomm AI Hub models returned for this filter.';
+        return;
+      }
       const table = document.createElement('table');
       table.innerHTML = '<thead><tr><th>Model</th><th>Type</th><th>Compatibility</th><th>Memory Estimate</th><th>Action</th></tr></thead>';
       const tbody = document.createElement('tbody');
