@@ -1,0 +1,340 @@
+"""Comprehensive unit and HTTP integration tests for genie_chat_x."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.api.chat import ConversationStore, budget_context
+from app.api.files import FileExtractionError, extract_file_text
+from app.api.geniex import GenieXManager
+from app.api.models import (
+    ModelActionError,
+    PullJobManager,
+    analyze_hf_siblings,
+    estimate_memory_fit,
+    parse_aihub_table,
+    parse_geniex_list_json,
+    remove_model_variant,
+)
+from app.api.search import (
+    SearchError,
+    extract_keywords,
+    parse_bing_rss,
+    parse_wikipedia_response,
+    search_external,
+)
+from app.server import create_http_server, create_services
+
+
+def _build_docx(paragraphs: list[str]) -> bytes:
+    p_xml = "".join(f"<w:p><w:r><w:t>{t}</w:t></w:r></w:p>" for t in paragraphs)
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{p_xml}</w:body></w:document>"
+    ).encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
+
+
+def _build_pdf(text: str | None) -> bytes:
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n".encode("ascii") if text else b""
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+            + stream
+            + b"endstream endobj\n"
+        ),
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+class FileExtractorTests(unittest.TestCase):
+    def test_extracts_text_docx_and_selectable_pdf(self) -> None:
+        self.assertEqual(extract_file_text("a.txt", b"hello\r\nworld")["text"], "hello\nworld")
+        self.assertEqual(extract_file_text("a.docx", _build_docx(["Clause 1"]))["text"], "Clause 1")
+        pdf = _build_pdf("Qualcomm GenieX PDF")
+        self.assertIn("Qualcomm GenieX PDF", str(extract_file_text("a.pdf", pdf)["text"]))
+
+    def test_rejects_empty_scanned_pdf(self) -> None:
+        empty_pdf = _build_pdf(None)
+        with self.assertRaises(FileExtractionError) as ctx:
+            extract_file_text("scan.pdf", empty_pdf)
+        self.assertIn("scanned", str(ctx.exception).lower())
+
+    def test_rejects_unsupported_and_empty_text(self) -> None:
+        with self.assertRaises(FileExtractionError):
+            extract_file_text("bad.exe", b"MZ")
+        with self.assertRaises(FileExtractionError):
+            extract_file_text("empty.txt", b"   \n  ")
+
+
+class SearchTests(unittest.TestCase):
+    def test_parses_ranks_and_survives_partial_failure(self) -> None:
+        rss = (
+            b'<?xml version="1.0"?><rss><channel>'
+            b"<item><title>Snapdragon Flowers</title><link>https://flowers.example/1</link><description>Garden tips</description></item>"
+            b"<item><title>Snapdragon X NPU</title><link>https://tech.example/2</link><description>45 TOPS Hexagon NPU</description></item>"
+            b"</channel></rss>"
+        )
+        wiki = json.dumps(
+            {
+                "query": {
+                    "pages": {
+                        "1": {
+                            "pageid": 1,
+                            "index": 1,
+                            "title": "Qualcomm Snapdragon",
+                            "fullurl": "https://en.wikipedia.org/wiki/Qualcomm_Snapdragon",
+                            "extract": "Mobile and PC SoCs.",
+                        }
+                    }
+                }
+            }
+        ).encode("utf-8")
+
+        self.assertEqual(extract_keywords("What is Snapdragon X NPU?"), ["snapdragon", "npu"])
+        with (
+            patch("app.api.search.search_bing_rss", return_value=parse_bing_rss(rss)),
+            patch("app.api.search.search_wikipedia", return_value=parse_wikipedia_response(wiki)),
+        ):
+            res = search_external("Snapdragon X NPU")
+        self.assertEqual(res["results"][0]["url"], "https://tech.example/2")
+        self.assertTrue(res["snippetBased"])
+
+        with (
+            patch("app.api.search.search_bing_rss", side_effect=OSError("down")),
+            patch("app.api.search.search_wikipedia", return_value=parse_wikipedia_response(wiki)),
+        ):
+            partial = search_external("Snapdragon")
+        self.assertEqual(len(partial["results"]), 1)
+        self.assertEqual(len(partial["warnings"]), 1)
+
+        with (
+            patch("app.api.search.search_bing_rss", side_effect=OSError("d1")),
+            patch("app.api.search.search_wikipedia", side_effect=OSError("d2")),
+        ):
+            with self.assertRaises(SearchError):
+                search_external("Snapdragon")
+
+
+class ModelAdvisorTests(unittest.TestCase):
+    def test_parses_geniex_list_json_and_aihub_table(self) -> None:
+        raw_json = json.dumps(
+            [{"name": "qualcomm/Qwen3-0.6B", "size": 758855363, "runtime": "qairt", "type": "llm", "precisions": ["W4A16"]}]
+        )
+        parsed = parse_geniex_list_json(raw_json)
+        self.assertEqual(parsed[0]["runtime"], "qairt")
+        self.assertEqual(parsed[0]["precisions"], ["W4A16"])
+
+        table = "┌──────────────────────┬──────┐\n│ qualcomm/Qwen3-4B    │ llm  │\n└──────────────────────┴──────┘"
+        self.assertEqual(parse_aihub_table(table), [{"name": "qualcomm/Qwen3-4B", "type": "llm"}])
+
+    def test_hf_split_shards_projector_and_conservative_fit(self) -> None:
+        siblings = [
+            {"rfilename": "Q4_0/model-00001-of-00002.gguf", "size": 1_200_000_000},
+            {"rfilename": "Q4_0/model-00002-of-00002.gguf", "size": 1_000_000_000},
+            {"rfilename": "model-Q8_0.gguf", "size": 9_500_000_000},
+            {"rfilename": "mmproj-model-f16.gguf", "size": 500_000_000},
+        ]
+        res = analyze_hf_siblings(
+            siblings,
+            avail_bytes=9_000_000_000,
+            total_bytes=16_000_000_000,
+        )
+        variants = {v["precision"]: v for v in res["variants"]}
+        q4 = variants["Q4_0"]
+        q8 = variants["Q8_0"]
+
+        self.assertTrue(q4["isSplit"])
+        self.assertEqual(q4["splitCount"], 2)
+        self.assertEqual(q4["totalBytes"], 2_700_000_000)
+        self.assertEqual(q4["compatibility"]["status"], "npu_recommended")
+        self.assertEqual(q4["memoryFit"]["tier"], "comfortable")
+
+        self.assertEqual(q8["compatibility"]["status"], "gpu_cpu_supported")
+        self.assertEqual(q8["memoryFit"]["tier"], "exceeds")
+
+        tight = estimate_memory_fit(6_200_000_000, 9_000_000_000, 16_000_000_000)
+        self.assertEqual(tight["tier"], "tight")
+
+    def test_variant_only_deletion_guard(self) -> None:
+        with self.assertRaises(ModelActionError):
+            remove_model_variant("qualcomm/Qwen3-0.6B")
+        with self.assertRaises(ModelActionError):
+            remove_model_variant("qualcomm/Qwen3-0.6B:")
+
+    def test_localfs_rejects_bare_gguf_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf = Path(tmp) / "sample.gguf"
+            gguf.write_bytes(b"GGUF")
+            mgr = PullJobManager()
+            with patch("app.api.models.find_geniex_binary", return_value="geniex.exe"):
+                with self.assertRaises(ModelActionError) as ctx:
+                    mgr.start_pull(
+                        model="test-local",
+                        model_hub="localfs",
+                        local_path=str(gguf),
+                        model_type="llm",
+                    )
+            self.assertIn("directory", str(ctx.exception).lower())
+
+
+class ChatAndBudgetTests(unittest.TestCase):
+    def test_combined_budget_discloses_truncation(self) -> None:
+        old_history = [{"role": "user", "content": "old " * 800} for _ in range(6)]
+        attachments = [{"filename": "big.pdf", "text": "x" * 6_000, "truncated": True}]
+        search_ctx = "Search snippets:\n" + ("y" * 3_000)
+        budgeted = budget_context(
+            history=old_history,
+            attachments=attachments,
+            search_context=search_ctx,
+            user_prompt="Summarize",
+            max_prompt_chars=5_000,
+        )
+        self.assertTrue(budgeted["truncated"])
+        self.assertGreaterEqual(len(budgeted["disclosures"]), 2)
+        total_chars = sum(len(m["content"]) for m in budgeted["apiMessages"])
+        self.assertLessEqual(total_chars, 5_600)
+
+    def test_system_prompt_omits_citations_without_search(self) -> None:
+        no_search = budget_context(
+            history=[],
+            attachments=[],
+            search_context="",
+            user_prompt="What is the capital of Spain?",
+        )
+        self.assertNotIn("[1]", no_search["apiMessages"][0]["content"])
+
+        with_search = budget_context(
+            history=[],
+            attachments=[],
+            search_context="[1] Spain — Wikipedia (https://en.wikipedia.org/wiki/Spain)",
+            user_prompt="What is the capital of Spain?",
+        )
+        self.assertIn("[1]", with_search["apiMessages"][0]["content"])
+
+    def test_conversation_store_crud_persists_across_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "conversations.json"
+            s1 = ConversationStore(store_path)
+            c = s1.create_conversation("Initial", "qualcomm/Qwen3-0.6B:W4A16")
+            s1.rename_conversation(c["id"], "Renamed Chat")
+            s1.save_messages(c["id"], [{"role": "user", "content": "hi"}])
+
+            s2 = ConversationStore(store_path)
+            loaded = s2.get_conversation(c["id"])
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["title"], "Renamed Chat")
+            self.assertEqual(len(loaded["messages"]), 1)
+            self.assertTrue(s2.delete_conversation(c["id"]))
+            self.assertEqual(s2.list_conversations(), [])
+
+
+class ServerSecurityAndRoutingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.svc = create_services(
+            port=0,
+            conversations_path=Path(cls.tmp.name) / "conv.json",
+            session_token="test-secret-token",
+        )
+        cls.server, cls.svc = create_http_server(port=0, services=cls.svc)
+        cls.port = cls.server.server_port
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def test_health_and_token_and_origin_enforcement(self) -> None:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(resp.read())["app"], "genie_chat_x")
+
+        # Missing token rejected on /api/*
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/conversations")
+        self.assertEqual(ctx.exception.code, 401)
+
+        # Foreign Origin rejected
+        foreign_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/conversations",
+            headers={
+                "X-Session-Token": "test-secret-token",
+                "Origin": "https://evil.example",
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(foreign_req)
+        self.assertEqual(ctx2.exception.code, 403)
+
+        # Valid token succeeds
+        ok_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/conversations",
+            headers={"X-Session-Token": "test-secret-token"},
+        )
+        with urllib.request.urlopen(ok_req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.loads(resp.read())["conversations"], [])
+
+    def test_bootstrap_token_injected_and_bare_remove_blocked(self) -> None:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
+            html_body = resp.read().decode("utf-8")
+            self.assertIn("test-secret-token", html_body)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/models/remove",
+            data=json.dumps({"target": "qualcomm/Qwen3-0.6B"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Session-Token": "test-secret-token",
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req)
+        self.assertEqual(ctx.exception.code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

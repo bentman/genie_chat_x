@@ -1,0 +1,487 @@
+"""HTTP server, Host/Origin/token guards, and API routing for genie_chat_x."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import secrets
+import threading
+import urllib.parse
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from app.api.chat import ChatProxyError, ConversationStore, budget_context, proxy_chat_stream
+from app.api.files import FileExtractionError, extract_file_text
+from app.api.geniex import GenieXManager
+from app.api.models import (
+    ModelActionError,
+    PullJobManager,
+    inspect_hf_repo,
+    list_aihub_models,
+    list_installed_models,
+    remove_model_variant,
+    search_hf_gguf,
+)
+from app.api.search import SearchError, search_external
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND_DIR = REPO_ROOT / "frontend"
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
+
+STATIC_ASSETS: dict[str, tuple[Path, str]] = {
+    "/": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
+    "/index.html": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
+    "/styles.css": (FRONTEND_DIR / "styles.css", "text/css; charset=utf-8"),
+    "/app.js": (FRONTEND_DIR / "app.js", "application/javascript; charset=utf-8"),
+}
+
+
+@dataclass
+class AppServices:
+    """Container for stateful services wired into the HTTP server."""
+
+    geniex: GenieXManager
+    pulls: PullJobManager
+    conversations: ConversationStore
+    session_token: str
+    port: int
+    shutdown_event: threading.Event
+
+
+def create_services(
+    *,
+    port: int,
+    conversations_path: Path | None = None,
+    geniex_base_url: str | None = None,
+    session_token: str | None = None,
+) -> AppServices:
+    """Create initialized AppServices container."""
+    manager = GenieXManager(base_url=geniex_base_url) if geniex_base_url else GenieXManager()
+    return AppServices(
+        geniex=manager,
+        pulls=PullJobManager(),
+        conversations=ConversationStore(path=conversations_path),
+        session_token=session_token or secrets.token_urlsafe(32),
+        port=port,
+        shutdown_event=threading.Event(),
+    )
+
+
+def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> type[BaseHTTPRequestHandler]:
+    """Build a request handler bound to the given AppServices instance."""
+
+    static_map: dict[str, tuple[Path, str]] = {
+        "/": (frontend_dir / "index.html", "text/html; charset=utf-8"),
+        "/index.html": (frontend_dir / "index.html", "text/html; charset=utf-8"),
+        "/styles.css": (frontend_dir / "styles.css", "text/css; charset=utf-8"),
+        "/app.js": (frontend_dir / "app.js", "application/javascript; charset=utf-8"),
+    }
+
+    class GenieChatXHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                self.close_connection = True
+
+        def log_message(self, format: str, *args: object) -> None:
+            if os.environ.get("GENIE_CHAT_X_DEBUG"):
+                super().log_message(format, *args)
+
+        def _allowed_hosts(self) -> set[str]:
+            actual_port = self.server.server_port
+            return {f"127.0.0.1:{actual_port}", f"localhost:{actual_port}"}
+
+        def _check_host_and_origin(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in self._allowed_hosts():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header"})
+                return False
+
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                allowed_origins = {f"http://{h}" for h in self._allowed_hosts()}
+                if origin not in allowed_origins:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected"})
+                    return False
+            return True
+
+        def _require_api_auth(self) -> bool:
+            if not self._check_host_and_origin():
+                return False
+            provided = (self.headers.get("X-Session-Token") or "").strip()
+            if not provided or not secrets.compare_digest(provided, services.session_token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing or invalid session token"})
+                return False
+            return True
+
+        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, payload: object) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self._send_bytes(status, "application/json; charset=utf-8", body)
+
+        def _read_json_body(self, max_bytes: int = MAX_JSON_BYTES) -> dict[str, object] | None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return None
+            if length <= 0 or length > max_bytes:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid request body size"})
+                return None
+            try:
+                parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
+                return None
+            if not isinstance(parsed, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON object expected"})
+                return None
+            return parsed
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+
+            if path == "/health":
+                if not self._check_host_and_origin():
+                    return
+                self._send_json(HTTPStatus.OK, {"app": "genie_chat_x", "ok": True})
+                return
+
+            if path.startswith("/api/"):
+                if not self._require_api_auth():
+                    return
+                self._route_api_get(path, urllib.parse.parse_qs(parsed.query))
+                return
+
+            if not self._check_host_and_origin():
+                return
+            asset = static_map.get(path)
+            if asset is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            file_path, default_mime = asset
+            if not file_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Missing {file_path.name}"})
+                return
+
+            raw = file_path.read_bytes()
+            if path in ("/", "/index.html"):
+                bootstrap = json.dumps(
+                    {"token": services.session_token, "port": self.server.server_port}
+                ).replace("</", "<\\/")
+                html_text = raw.decode("utf-8").replace("/*__BOOTSTRAP_JSON__*/null", bootstrap)
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_text.encode("utf-8"))
+                return
+
+            mime = mimetypes.guess_type(file_path.name)[0] or default_mime
+            if mime.startswith("text/") or "javascript" in mime:
+                mime = f"{mime.split(';')[0]}; charset=utf-8"
+            self._send_bytes(HTTPStatus.OK, mime, raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            if not parsed.path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            if not self._require_api_auth():
+                return
+            self._route_api_post(parsed.path)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            if not parsed.path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            if not self._require_api_auth():
+                return
+            if parsed.path.startswith("/api/conversations/"):
+                conv_id = urllib.parse.unquote(parsed.path.removeprefix("/api/conversations/"))
+                deleted = services.conversations.delete_conversation(conv_id)
+                if not deleted:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": conv_id})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _route_api_get(self, path: str, qs: dict[str, list[str]]) -> None:
+            if path == "/api/status":
+                self._send_json(HTTPStatus.OK, services.geniex.get_status())
+                return
+
+            if path == "/api/models/installed":
+                try:
+                    self._send_json(HTTPStatus.OK, {"models": list_installed_models()})
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/models/aihub":
+                include_all = (qs.get("all") or ["0"])[0] in ("1", "true")
+                try:
+                    self._send_json(HTTPStatus.OK, list_aihub_models(include_all=include_all))
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/models/hf/search":
+                q = (qs.get("q") or [""])[0]
+                try:
+                    self._send_json(HTTPStatus.OK, {"results": search_hf_gguf(q)})
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/models/hf/inspect":
+                repo = (qs.get("repo") or [""])[0]
+                try:
+                    self._send_json(HTTPStatus.OK, inspect_hf_repo(repo))
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path.startswith("/api/models/jobs/"):
+                job_id = path.removeprefix("/api/models/jobs/")
+                job = services.pulls.get_job(job_id)
+                if not job:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Job not found"})
+                    return
+                self._send_json(HTTPStatus.OK, job)
+                return
+
+            if path == "/api/search":
+                q = (qs.get("q") or [""])[0]
+                try:
+                    self._send_json(HTTPStatus.OK, search_external(q))
+                except SearchError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
+            if path == "/api/conversations":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"conversations": services.conversations.list_conversations()},
+                )
+                return
+
+            if path.startswith("/api/conversations/"):
+                conv_id = urllib.parse.unquote(path.removeprefix("/api/conversations/"))
+                conv = services.conversations.get_conversation(conv_id)
+                if not conv:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
+                    return
+                self._send_json(HTTPStatus.OK, conv)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _route_api_post(self, path: str) -> None:
+            if path == "/api/server/start":
+                origin = f"http://127.0.0.1:{self.server.server_port}"
+                try:
+                    self._send_json(HTTPStatus.OK, services.geniex.ensure_started(app_origin=origin))
+                except (FileNotFoundError, RuntimeError, TimeoutError) as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/server/stop":
+                self._send_json(HTTPStatus.OK, services.geniex.stop_owned())
+                return
+
+            if path == "/api/app/shutdown":
+                self._send_json(HTTPStatus.OK, {"shuttingDown": True})
+                services.shutdown_event.set()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
+            if path == "/api/files/extract":
+                self._handle_file_extract()
+                return
+
+            if path == "/api/search":
+                body = self._read_json_body(max_bytes=16_384)
+                if body is None:
+                    return
+                try:
+                    self._send_json(HTTPStatus.OK, search_external(str(body.get("query") or "")))
+                except SearchError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
+            if path == "/api/models/pull":
+                body = self._read_json_body(max_bytes=16_384)
+                if body is None:
+                    return
+                try:
+                    job = services.pulls.start_pull(
+                        model=str(body.get("model") or ""),
+                        precision=str(body.get("precision") or "") or None,
+                        model_hub=str(body.get("modelHub") or "hf"),
+                        local_path=str(body.get("localPath") or "") or None,
+                        model_type=str(body.get("modelType") or "") or None,
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, job)
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/models/remove":
+                body = self._read_json_body(max_bytes=8_192)
+                if body is None:
+                    return
+                try:
+                    res = remove_model_variant(
+                        str(body.get("target") or ""),
+                        allow_whole_model=bool(body.get("allowWholeModel", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/conversations":
+                body = self._read_json_body(max_bytes=16_384)
+                if body is None:
+                    return
+                conv = services.conversations.create_conversation(
+                    title=str(body.get("title") or "New Chat"),
+                    model=str(body.get("model") or ""),
+                )
+                self._send_json(HTTPStatus.CREATED, conv)
+                return
+
+            if path.startswith("/api/conversations/") and path.endswith("/rename"):
+                conv_id = urllib.parse.unquote(
+                    path.removeprefix("/api/conversations/").removesuffix("/rename")
+                )
+                body = self._read_json_body(max_bytes=8_192)
+                if body is None:
+                    return
+                try:
+                    updated = services.conversations.rename_conversation(conv_id, str(body.get("title") or ""))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if not updated:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
+                    return
+                self._send_json(HTTPStatus.OK, updated)
+                return
+
+            if path.startswith("/api/conversations/") and path.endswith("/messages"):
+                conv_id = urllib.parse.unquote(
+                    path.removeprefix("/api/conversations/").removesuffix("/messages")
+                )
+                body = self._read_json_body()
+                if body is None:
+                    return
+                msgs = body.get("messages")
+                if not isinstance(msgs, list):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "messages list required"})
+                    return
+                updated = services.conversations.save_messages(
+                    conv_id,
+                    msgs,
+                    model=str(body.get("model")) if body.get("model") is not None else None,
+                    auto_title=str(body.get("autoTitle")) if body.get("autoTitle") else None,
+                )
+                if not updated:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
+                    return
+                self._send_json(HTTPStatus.OK, updated)
+                return
+
+            if path == "/api/chat":
+                self._handle_chat_proxy()
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def _handle_file_extract(self) -> None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                return
+            if length <= 0:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty file upload"})
+                return
+            if length > MAX_UPLOAD_BYTES:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"},
+                )
+                return
+            raw_name = self.headers.get("X-Filename", "upload.txt")
+            filename = urllib.parse.unquote(raw_name)
+            data = self.rfile.read(length)
+            try:
+                self._send_json(HTTPStatus.OK, extract_file_text(filename, data))
+            except FileExtractionError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+        def _handle_chat_proxy(self) -> None:
+            body = self._read_json_body()
+            if body is None:
+                return
+            model = str(body.get("model") or "").strip()
+            prompt = str(body.get("prompt") or "").strip()
+            if not model:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "model is required"})
+                return
+            if not prompt:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
+                return
+
+            history = body.get("history") if isinstance(body.get("history"), list) else []
+            attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+            search_context = str(body.get("searchContext") or "")
+            enable_think = bool(body.get("enableThink", False))
+
+            budgeted = budget_context(
+                history=history,
+                attachments=attachments,
+                search_context=search_context,
+                user_prompt=prompt,
+            )
+            try:
+                proxy_chat_stream(
+                    self,
+                    base_url=services.geniex.base_url,
+                    model=model,
+                    api_messages=budgeted["apiMessages"],
+                    enable_think=enable_think,
+                    disclosures=budgeted["disclosures"],
+                )
+            except ChatProxyError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+
+    return GenieChatXHandler
+
+
+def create_http_server(
+    *,
+    port: int,
+    services: AppServices | None = None,
+) -> tuple[ThreadingHTTPServer, AppServices]:
+    """Create a configured ThreadingHTTPServer bound to 127.0.0.1."""
+    svc = services or create_services(port=port)
+    server = ThreadingHTTPServer(("127.0.0.1", port), create_handler(svc))
+    svc.port = server.server_port
+    return server, svc

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>genie_chat_x — Local Snapdragon AI</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="statusDot"></span>
+        <div>
+          <h1>genie_chat_x</h1>
+          <p class="subtitle" id="statusText">Checking GenieX…</p>
+        </div>
+        <button class="btn btn-secondary hidden" id="startGeniexBtn" type="button">Start GenieX</button>
+      </div>
+
+      <div class="nav-tabs">
+        <button class="tab-btn active" id="tabChat" type="button">Chat</button>
+        <button class="tab-btn" id="tabModels" type="button">Models</button>
+      </div>
+
+      <div class="top-controls">
+        <select id="modelSelect" aria-label="Select model" disabled>
+          <option value="">No installed models</option>
+        </select>
+        <label class="toggle" title="Best-effort free web search (Bing RSS + Wikipedia)">
+          <input type="checkbox" id="webSearchToggle" />
+          <span>Web Search</span>
+        </label>
+        <label class="toggle" title="Show model reasoning when supported">
+          <input type="checkbox" id="thinkToggle" />
+          <span>Think</span>
+        </label>
+        <button class="btn btn-secondary" id="quitAppBtn" type="button" title="Stop app and any owned GenieX server">Quit App</button>
+      </div>
+    </header>
+
+    <section class="view-chat" id="chatView">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-head">
+          <button class="btn btn-primary full-width" id="newChatBtn" type="button">+ New Chat</button>
+        </div>
+        <div class="conv-list" id="convList"></div>
+      </aside>
+
+      <div class="chat-main" id="dropTarget">
+        <div class="drop-overlay hidden" id="dropOverlay">
+          <div class="drop-card">
+            <strong>Drop files to attach</strong>
+            <span>Supports .pdf (selectable text), .docx, .txt, .md, .csv, .json</span>
+          </div>
+        </div>
+
+        <div class="messages" id="messages" aria-live="polite">
+          <div class="empty-state" id="emptyState">
+            <h2>Local Chat, Documents &amp; Web Search</h2>
+            <p>Powered locally on your Snapdragon X laptop via GenieX. Drop a file here, toggle <strong>Web Search</strong> for fresh snippets, or manage models in the <strong>Models</strong> tab.</p>
+            <div class="starter-grid">
+              <button class="starter-btn" type="button" data-prompt="Rewrite this draft so it is polite, clear, and concise: ">Rewrite a draft</button>
+              <button class="starter-btn" type="button" data-prompt="Turn these notes into a prioritized checklist: ">Organize notes</button>
+              <button class="starter-btn" type="button" data-prompt="Summarize the key points, deadlines, and fees in plain English:">Summarize a document</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="notice-banner hidden" id="noticeBanner">
+          <span id="noticeText"></span>
+          <button class="btn btn-secondary hidden" id="continueNoSearchBtn" type="button">Continue without search</button>
+        </div>
+
+        <footer class="composer-wrap">
+          <div class="attachments-bar hidden" id="attachmentsBar"></div>
+          <div class="quick-actions hidden" id="quickActions">
+            <span class="quick-label">Quick ask:</span>
+            <button class="chip-btn" type="button" data-quick="Summarize the attached file in clear bullet points.">Summarize</button>
+            <button class="chip-btn" type="button" data-quick="List all dates, fees, or action items from the attached file.">Dates &amp; actions</button>
+            <button class="chip-btn" type="button" data-quick="Explain the attached file in plain English.">Plain English</button>
+          </div>
+
+          <form class="composer" id="chatForm">
+            <input type="file" id="fileInput" class="hidden" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.tsv,.json,.log,.xml,.yaml,.yml,.ini,.cfg,.py,.js,.ts,.ps1,.html,.css" />
+            <button class="btn btn-secondary" id="attachBtn" type="button" title="Attach .pdf, .docx, or text file">+ File</button>
+            <textarea id="promptInput" rows="1" placeholder="Message GenieX or drop a file… (Enter to send, Shift+Enter for new line)"></textarea>
+            <button class="btn btn-secondary hidden" id="retryBtn" type="button" title="Regenerate last response">Retry</button>
+            <button class="btn btn-primary" id="sendBtn" type="submit">Send</button>
+            <button class="btn btn-danger hidden" id="stopBtn" type="button">Stop</button>
+          </form>
+        </footer>
+      </div>
+    </section>
+
+    <section class="view-models hidden" id="modelsView">
+      <div class="models-header">
+        <div>
+          <h2>Models &amp; Quant Advisor</h2>
+          <p class="subtitle" id="hostStatsText">Checking host memory and disk…</p>
+        </div>
+        <button class="btn btn-secondary" id="refreshModelsBtn" type="button">Refresh</button>
+      </div>
+
+      <div class="pull-banner hidden" id="pullBanner">
+        <div class="pull-top">
+          <strong id="pullTitle">Downloading…</strong>
+          <span id="pullPct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="pullBar"></div></div>
+        <div class="subtitle" id="pullMsg"></div>
+      </div>
+
+      <div class="card">
+        <h3>Installed Models (<code>geniex list --format json</code>)</h3>
+        <div id="installedList" class="table-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="subtabs">
+          <button class="subtab-btn active" id="hubAihubBtn" type="button">Qualcomm AI Hub (NPU)</button>
+          <button class="subtab-btn" id="hubHfBtn" type="button">Hugging Face (GGUF + Quant Advisor)</button>
+          <button class="subtab-btn" id="hubLocalBtn" type="button">Import Local Files</button>
+        </div>
+
+        <div id="panelAihub">
+          <div class="toolbar-row">
+            <span class="subtitle">Shows models compatible with your chipset by default.</span>
+            <label class="toggle">
+              <input type="checkbox" id="aihubAllToggle" />
+              <span>Show all chipsets</span>
+            </label>
+          </div>
+          <div id="aihubList" class="table-wrap"></div>
+        </div>
+
+        <div id="panelHf" class="hidden">
+          <form class="search-row" id="hfSearchForm">
+            <input type="text" id="hfQueryInput" placeholder="Search Hugging Face GGUF models (e.g., Qwen3 1.7B, Llama 3.2 3B, Gemma)…" />
+            <button class="btn btn-primary" type="submit">Search HF</button>
+          </form>
+          <div id="hfResults" class="table-wrap"></div>
+          <div id="hfInspectWrap" class="hidden">
+            <h4 id="hfInspectTitle"></h4>
+            <p class="subtitle" id="hfInspectNote"></p>
+            <div id="hfVariantsTable" class="table-wrap"></div>
+          </div>
+        </div>
+
+        <div id="panelLocal" class="hidden">
+          <p class="subtitle">Importing via <code>localfs</code> <strong>copies</strong> your model folder or AI Hub <code>.zip</code> archive into GenieX's model cache.</p>
+          <form class="local-form" id="localImportForm">
+            <input type="text" id="localNameInput" placeholder="Model name (e.g., my-qwen-4b)" required />
+            <input type="text" id="localPathInput" placeholder="Folder or .zip path (e.g., D:\Models\my-model)" required />
+            <select id="localTypeSelect">
+              <option value="llm">LLM (Text)</option>
+              <option value="vlm">VLM (Vision)</option>
+            </select>
+            <button class="btn btn-primary" type="submit">Import Copy</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>window.__GENIE_CHAT_X__ = /*__BOOTSTRAP_JSON__*/null;</script>
+  <script src="/app.js"></script>
+</body>
+</html>
