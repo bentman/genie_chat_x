@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -307,11 +308,204 @@ def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
     }
 
 
+def _classify_llama_gguf_compatibility(quant: str, runtime_id: str) -> dict[str, object]:
+    q = quant.upper()
+    target_label = "NVIDIA CUDA" if runtime_id == "llama-cuda" else "x64 CPU"
+    if q == "Q4_K_M":
+        return {
+            "status": "npu_recommended",
+            "label": f"Recommended starting point for {target_label} (Q4_K_M)",
+            "rank": 0,
+        }
+    if q in {"Q5_K_M", "Q4_K_S", "Q4_0", "Q4_1", "Q5_K_S", "Q6_K", "Q8_0"}:
+        rank = 1 if q in {"Q5_K_M", "Q4_K_S", "Q4_0"} else 2
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"Well-supported GGUF quant for {target_label}",
+            "rank": rank,
+        }
+    if q.startswith("IQ") or q.startswith("UD-IQ"):
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"Importance-quantized GGUF ({target_label})",
+            "rank": 2,
+        }
+    return {
+        "status": "heavy_or_unoptimized",
+        "label": f"Unquantized / very large precision for {target_label}",
+        "rank": 4,
+    }
+
+
+def _infer_param_billions(name: str, model_bytes: int | None, quant: str) -> float:
+    match = _PARAM_B_RE.search(name or "")
+    if match:
+        try:
+            val = float(match.group(1))
+            if 0.2 <= val <= 500.0:
+                return val
+        except ValueError:
+            pass
+    if model_bytes and model_bytes > 0:
+        q = (quant or "").upper()
+        bytes_per_param = 0.58 if ("4" in q) else (0.72 if "5" in q else (0.85 if "6" in q else (1.05 if "8" in q else 2.0)))
+        return max(0.5, model_bytes / (bytes_per_param * 1_000_000_000))
+    return 7.0
+
+
+def _estimate_kv_cache_bytes(param_b: float, context_length: int) -> int:
+    # Conservative FP16 KV-cache footprint heuristic (~100-180 MiB per 1k ctx for 7B-8B GQA, scaled smoothly).
+    mb_per_1k = max(24.0, min(640.0, param_b * 18.0))
+    return int(mb_per_1k * (max(1024, context_length) / 1024.0) * 1024 * 1024)
+
+
+def estimate_llama_fit(
+    estimated_model_bytes: int | None,
+    *,
+    runtime_id: str,
+    avail_phys_bytes: int,
+    total_phys_bytes: int,
+    total_vram_bytes: int | None = None,
+    free_vram_bytes: int | None = None,
+    context_length: int = 4096,
+    model_name: str = "",
+    quant: str = "",
+    layer_count: int | None = None,
+) -> dict[str, object]:
+    """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU."""
+    if not estimated_model_bytes or estimated_model_bytes <= 0:
+        return {
+            "tier": "unknown",
+            "offloadMode": "unknown",
+            "label": "Size unknown before inspection",
+            "estimatedNeedBytes": None,
+            "estimatedKvBytes": None,
+            "recommendedContext": context_length,
+            "recommendedGpuLayers": 0 if runtime_id == "llama-cpu" else 99,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": free_vram_bytes or total_vram_bytes,
+        }
+
+    param_b = _infer_param_billions(model_name, estimated_model_bytes, quant)
+    kv_bytes = _estimate_kv_cache_bytes(param_b, context_length)
+    runtime_overhead = (650 if runtime_id == "llama-cuda" else 512) * 1024 * 1024
+    estimated_need = int(estimated_model_bytes * 1.08) + kv_bytes + runtime_overhead
+    ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
+
+    if runtime_id == "llama-cpu":
+        if estimated_need <= int(ram_headroom * 0.85):
+            tier = "comfortable"
+            label = f"CPU fit: fits in available RAM at {context_length} ctx (expect CPU token speeds)"
+        elif estimated_need <= avail_phys_bytes:
+            tier = "tight"
+            label = f"CPU tight: close to free RAM at {context_length} ctx (close heavy apps)"
+        else:
+            tier = "exceeds"
+            label = f"Exceeds current free RAM (~{estimated_need / (1024**3):.1f} GiB needed incl. KV cache)"
+        return {
+            "tier": tier,
+            "offloadMode": "cpu_only",
+            "label": label,
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": context_length,
+            "recommendedGpuLayers": 0,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": None,
+        }
+
+    # NVIDIA CUDA VRAM + partial CPU/RAM offload calculation
+    usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else (total_vram_bytes or 0)
+    vram_reserve = max(512 * 1024 * 1024, int((total_vram_bytes or usable_vram) * 0.08))
+    vram_budget = max(0, usable_vram - (vram_reserve if free_vram_bytes is None else 256 * 1024 * 1024))
+
+    if usable_vram <= 0:
+        return {
+            "tier": "unknown",
+            "offloadMode": "unknown",
+            "label": "GPU VRAM unknown — verify VRAM before loading full model on GPU",
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": context_length,
+            "recommendedGpuLayers": 32,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": None,
+        }
+
+    if estimated_need <= int(vram_budget * 0.90):
+        return {
+            "tier": "comfortable",
+            "offloadMode": "full_gpu",
+            "label": f"Full GPU fit (~{estimated_need / (1024**3):.1f} GiB incl. {context_length} ctx KV cache)",
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": context_length,
+            "recommendedGpuLayers": 99,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": usable_vram,
+        }
+
+    if estimated_need <= usable_vram:
+        return {
+            "tier": "tight",
+            "offloadMode": "full_gpu",
+            "label": f"Tight GPU fit (~{estimated_need / (1024**3):.1f} GiB incl. {context_length} ctx KV cache; close GPU apps)",
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": min(context_length, 4096),
+            "recommendedGpuLayers": 99,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": usable_vram,
+        }
+
+    # Partial GPU offload: spill remainder to available system RAM only if system RAM can hold it.
+    spill_bytes = max(0, estimated_need - vram_budget)
+    total_layers = layer_count or (32 if param_b <= 9 else (40 if param_b <= 15 else (64 if param_b <= 35 else 80)))
+    vram_for_weights = max(0, vram_budget - kv_bytes - runtime_overhead)
+    gpu_fraction = max(0.0, min(0.95, vram_for_weights / max(1, estimated_model_bytes)))
+    est_layers = max(0, min(total_layers - 1, int(total_layers * gpu_fraction)))
+    pct = int(round((est_layers / max(1, total_layers)) * 100))
+
+    if spill_bytes <= ram_headroom and est_layers >= 4:
+        return {
+            "tier": "tight",
+            "offloadMode": "partial_offload",
+            "label": (
+                f"Partial GPU offload (~{pct}% layers on GPU, rest in system RAM): "
+                "noticeably slower generation over PCIe"
+            ),
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": min(context_length, 4096),
+            "recommendedGpuLayers": est_layers,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": usable_vram,
+        }
+
+    return {
+        "tier": "exceeds",
+        "offloadMode": "exceeds",
+        "label": (
+            f"Exceeds VRAM + safe RAM (~{estimated_need / (1024**3):.1f} GiB incl. KV cache vs "
+            f"{usable_vram / (1024**3):.1f} GiB free VRAM)"
+        ),
+        "estimatedNeedBytes": estimated_need,
+        "estimatedKvBytes": kv_bytes,
+        "recommendedContext": min(context_length, 4096),
+        "recommendedGpuLayers": est_layers,
+        "availBytes": avail_phys_bytes,
+        "availVramBytes": usable_vram,
+    }
+
+
 def analyze_hf_siblings(
     siblings: list[dict[str, object]],
     *,
     avail_bytes: int,
     total_bytes: int,
+    runtime_id: str = "geniex",
+    env_report: dict[str, object] | None = None,
+    repo_name: str = "",
 ) -> dict[str, object]:
     """Group GGUF files (including split shards and projectors) and score quant fit."""
     projectors: list[dict[str, object]] = []
@@ -325,9 +519,10 @@ def analyze_hf_siblings(
             continue
         lfs = sib.get("lfs") if isinstance(sib.get("lfs"), dict) else {}
         size = int(sib.get("size") or lfs.get("size") or 0)
+        oid = str(lfs.get("oid") or "").strip() or None
 
         if "mmproj" in Path(rfilename).name.lower():
-            projectors.append({"file": rfilename, "sizeBytes": size})
+            projectors.append({"file": rfilename, "sizeBytes": size, "oid": oid})
             continue
 
         quant = _detect_quant_tag(rfilename)
@@ -336,28 +531,56 @@ def analyze_hf_siblings(
             {
                 "precision": quant,
                 "files": [],
+                "fileDetails": [],
                 "modelBytes": 0,
                 "splitCount": 0,
             },
         )
         entry["files"].append(rfilename)
+        entry["fileDetails"].append({"file": rfilename, "sizeBytes": size, "oid": oid})
         entry["modelBytes"] = int(entry["modelBytes"]) + size
         entry["splitCount"] = len(entry["files"])
 
-    # If a VLM repo has projectors, pick the smallest/F16 projector size conservatively for total RAM/disk estimate.
-    projector_bytes = min((int(p["sizeBytes"]) for p in projectors), default=0)
+    # If a VLM repo has projectors, pick the smallest/F16 projector conservatively for total RAM/disk estimate.
+    best_projector = min(projectors, key=lambda p: int(p["sizeBytes"]) or 10**18) if projectors else None
+    projector_bytes = int(best_projector["sizeBytes"]) if best_projector else 0
+
+    is_llama = runtime_id in {"llama-cuda", "llama-cpu"}
+    nv_gpu = None
+    rec_ctx = 4096
+    if is_llama and env_report:
+        gpus = env_report.get("gpus") if isinstance(env_report.get("gpus"), list) else []
+        nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+        rec = env_report.get("recommendation") if isinstance(env_report.get("recommendation"), dict) else {}
+        rec_ctx = int(rec.get("recommendedContext") or 4096)
 
     variants: list[dict[str, object]] = []
     for entry in grouped.values():
         quant = str(entry["precision"])
         model_bytes = int(entry["modelBytes"])
         total_download_bytes = model_bytes + projector_bytes
-        compat = _classify_gguf_compatibility(quant)
-        mem_fit = estimate_memory_fit(total_download_bytes, avail_bytes, total_bytes)
+        if is_llama:
+            compat = _classify_llama_gguf_compatibility(quant, runtime_id)
+            mem_fit = estimate_llama_fit(
+                total_download_bytes,
+                runtime_id=runtime_id,
+                avail_phys_bytes=avail_bytes,
+                total_phys_bytes=total_bytes,
+                total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
+                free_vram_bytes=(nv_gpu or {}).get("freeVramBytes") if nv_gpu else None,
+                context_length=rec_ctx if runtime_id == "llama-cuda" else 4096,
+                model_name=repo_name,
+                quant=quant,
+            )
+        else:
+            compat = _classify_gguf_compatibility(quant)
+            mem_fit = estimate_memory_fit(total_download_bytes, avail_bytes, total_bytes)
+
         variants.append(
             {
                 "precision": quant,
                 "files": sorted(entry["files"]),
+                "fileDetails": sorted(entry["fileDetails"], key=lambda d: str(d["file"])),
                 "splitCount": entry["splitCount"],
                 "isSplit": entry["splitCount"] > 1,
                 "modelBytes": model_bytes,
@@ -376,10 +599,15 @@ def analyze_hf_siblings(
             v["totalBytes"],
         )
     )
-    return {"projectors": projectors, "variants": variants}
+    return {"projectors": projectors, "bestProjector": best_projector, "variants": variants}
 
 
-def inspect_hf_repo(repo_id: str) -> dict[str, object]:
+def inspect_hf_repo(
+    repo_id: str,
+    *,
+    runtime_id: str = "geniex",
+    env_report: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Inspect a Hugging Face GGUF repository and annotate quant recommendations."""
     clean_repo = (repo_id or "").strip().strip("/")
     if "/" not in clean_repo:
@@ -396,17 +624,39 @@ def inspect_hf_repo(repo_id: str) -> dict[str, object]:
         siblings,
         avail_bytes=mem["availBytes"],
         total_bytes=mem["totalBytes"],
+        runtime_id=runtime_id,
+        env_report=env_report,
+        repo_name=clean_repo,
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")
 
+    if runtime_id == "llama-cuda":
+        advisor_note = (
+            "Estimates include weights + FP16 KV cache + CUDA runtime buffer (not file size alone). "
+            "Q4_K_M is usually the best balance; partial GPU offload spills excess layers to system RAM and runs slower."
+        )
+    elif runtime_id == "llama-cpu":
+        advisor_note = (
+            "Estimates include weights + KV cache + CPU runtime buffer against current free system RAM. "
+            "Q4_K_M or Q4_0 in compact 1B-8B models gives the best CPU responsiveness."
+        )
+    else:
+        advisor_note = (
+            "Compatibility and conservative RAM fit are shown separately below. "
+            "Q4_0 is recommended as the starting point for Hexagon NPU."
+        )
+
     return {
         "repo": clean_repo,
+        "runtime": runtime_id,
         "gated": bool(data.get("gated", False)),
         "isVlm": len(analyzed["projectors"]) > 0,
         "projectors": analyzed["projectors"],
+        "bestProjector": analyzed["bestProjector"],
         "variants": analyzed["variants"],
         "memory": mem,
+        "runtimeAdvisorNote": advisor_note,
     }
 
 
@@ -653,3 +903,210 @@ class PullJobManager:
             )
         except Exception as exc:
             self._update(job_id, status="failed", error=str(exc), message=str(exc))
+
+    def start_hf_gguf_download(
+        self,
+        *,
+        repo: str,
+        precision: str,
+        gguf_store: object,
+        runtime_id: str = "llama-cuda",
+        env_report: dict[str, object] | None = None,
+        hf_resolve_base: str = "https://huggingface.co",
+        variant_override: dict[str, object] | None = None,
+        projector_override: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        """Download GGUF variant (including split shards + optional mmproj) into managed GGUF cache."""
+        clean_repo = (repo or "").strip().strip("/")
+        clean_prec = (precision or "").strip()
+        if "/" not in clean_repo:
+            raise ModelActionError("Repository must be in '<owner>/<repo>' format.")
+        if not clean_prec:
+            raise ModelActionError("Hugging Face downloads require an explicit quant/precision selection.")
+
+        if variant_override is not None:
+            variant = variant_override
+            projector = projector_override
+            is_vlm = projector is not None
+        else:
+            inspected = inspect_hf_repo(clean_repo, runtime_id=runtime_id, env_report=env_report)
+            variant = next(
+                (v for v in inspected["variants"] if str(v["precision"]).upper() == clean_prec.upper()),
+                None,
+            )
+            if not variant:
+                raise ModelActionError(f"Precision '{clean_prec}' not found in '{clean_repo}'.")
+            clean_prec = str(variant["precision"])
+            projector = inspected.get("bestProjector")
+            is_vlm = bool(inspected.get("isVlm"))
+
+        file_details = list(variant.get("fileDetails") or [])
+        if not file_details:
+            file_details = [{"file": f, "sizeBytes": 0, "oid": None} for f in (variant.get("files") or [])]
+        if not file_details:
+            raise ModelActionError(f"No downloadable GGUF files listed for '{clean_repo}:{clean_prec}'.")
+
+        all_items: list[dict[str, object]] = [dict(item, isProjector=False) for item in file_details]
+        if projector and projector.get("file"):
+            all_items.append(
+                {
+                    "file": projector["file"],
+                    "sizeBytes": int(projector.get("sizeBytes") or 0),
+                    "oid": projector.get("oid"),
+                    "isProjector": True,
+                }
+            )
+
+        total_expected = sum(int(i.get("sizeBytes") or 0) for i in all_items)
+        managed_dir = Path(getattr(gguf_store, "managed_dir"))
+        managed_dir.mkdir(parents=True, exist_ok=True)
+        free_bytes = get_disk_info(managed_dir)["freeBytes"]
+        if total_expected > 0 and total_expected + (256 * 1024 * 1024) >= free_bytes:
+            raise ModelActionError("Not enough free disk space in managed GGUF cache for this download.")
+
+        target = f"{clean_repo}:{clean_prec}"
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id,
+            "target": target,
+            "hub": "hf",
+            "expectedPrecision": clean_prec,
+            "status": "running",
+            "percent": 0,
+            "message": f"Starting GGUF download for {target}…",
+            "error": None,
+            "createdAt": time.time(),
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+
+        thread = threading.Thread(
+            target=self._run_hf_gguf_job,
+            args=(job_id, clean_repo, clean_prec, all_items, gguf_store, is_vlm, hf_resolve_base),
+            daemon=True,
+        )
+        thread.start()
+        return dict(job)
+
+    def _run_hf_gguf_job(
+        self,
+        job_id: str,
+        repo: str,
+        precision: str,
+        items: list[dict[str, object]],
+        gguf_store: object,
+        is_vlm: bool,
+        hf_resolve_base: str,
+    ) -> None:
+        safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "__", repo)
+        safe_prec = re.sub(r"[^A-Za-z0-9._-]+", "_", precision)
+        managed_dir = Path(getattr(gguf_store, "managed_dir")).resolve()
+        dest_dir = (managed_dir / safe_repo / safe_prec).resolve()
+        if not dest_dir.is_relative_to(managed_dir):
+            self._update(job_id, status="failed", error="Invalid target directory.", message="Invalid target directory.")
+            return
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        total_expected = sum(int(i.get("sizeBytes") or 0) for i in items)
+        downloaded_total = 0
+        part_files: list[Path] = []
+        final_model_files: list[Path] = []
+        mmproj_final: Path | None = None
+        encoded_repo = urllib.parse.quote(repo, safe="/")
+
+        try:
+            for idx, item in enumerate(items, start=1):
+                rel_file = str(item["file"])
+                expected_size = int(item.get("sizeBytes") or 0)
+                expected_oid = str(item.get("oid") or "").strip().lower() or None
+                is_proj = bool(item.get("isProjector"))
+                filename = Path(rel_file.replace("\\", "/")).name
+                final_path = (dest_dir / filename).resolve()
+                if not final_path.is_relative_to(dest_dir):
+                    raise ModelActionError(f"Unsafe filename '{rel_file}'.")
+
+                part_path = final_path.with_name(final_path.name + ".part")
+                part_files.append(part_path)
+
+                encoded_file = urllib.parse.quote(rel_file.replace("\\", "/"), safe="/")
+                url = f"{hf_resolve_base.rstrip('/')}/{encoded_repo}/resolve/main/{encoded_file}"
+                headers = _hf_headers()
+                headers["Accept"] = "application/octet-stream"
+                req = urllib.request.Request(url, headers=headers)
+
+                try:
+                    resp = urllib.request.urlopen(req, timeout=60)
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403):
+                        raise ModelActionError(
+                            "Gated or private Hugging Face model: accept the license on Hugging Face and set HF_TOKEN or `hf auth login`."
+                        ) from exc
+                    raise ModelActionError(f"Download failed for {filename}: HTTP {exc.code}") from exc
+
+                sha256 = hashlib.sha256() if expected_oid else None
+                file_bytes = 0
+                with resp, part_path.open("wb") as out_fh:
+                    content_len = resp.headers.get("Content-Length")
+                    item_total = int(content_len) if (content_len and content_len.isdigit()) else expected_size
+                    if total_expected == 0 and item_total > 0:
+                        total_expected = item_total
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                        if sha256 is not None:
+                            sha256.update(chunk)
+                        file_bytes += len(chunk)
+                        downloaded_total += len(chunk)
+                        pct = min(99, int((downloaded_total / max(1, total_expected)) * 100)) if total_expected > 0 else 0
+                        self._update(
+                            job_id,
+                            percent=pct,
+                            message=(
+                                f"Downloading {idx}/{len(items)}: {filename} "
+                                f"({downloaded_total / (1024**3):.2f}"
+                                + (f" / {total_expected / (1024**3):.2f} GiB)" if total_expected > 0 else " GiB)")
+                            ),
+                        )
+
+                if expected_size > 0 and file_bytes != expected_size:
+                    raise ModelActionError(
+                        f"Downloaded size mismatch for {filename} (expected {expected_size} bytes, got {file_bytes})."
+                    )
+                if sha256 is not None and expected_oid:
+                    actual_oid = sha256.hexdigest().lower()
+                    if actual_oid != expected_oid:
+                        raise ModelActionError(
+                            f"SHA256 verification failed for {filename}."
+                        )
+
+                part_path.replace(final_path)
+                part_files.remove(part_path)
+                if is_proj:
+                    mmproj_final = final_path
+                else:
+                    final_model_files.append(final_path)
+
+            final_model_files.sort(key=lambda p: p.name.lower())
+            gguf_store.register_managed(  # type: ignore[attr-defined]
+                name=repo,
+                precision=precision,
+                files=final_model_files,
+                mmproj_path=mmproj_final,
+                model_type="vlm" if (is_vlm or mmproj_final is not None) else "llm",
+            )
+            self._update(
+                job_id,
+                status="completed",
+                percent=100,
+                message=f"Ready: {repo}:{precision}",
+            )
+        except Exception as exc:
+            for p in part_files:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            err = str(exc)
+            self._update(job_id, status="failed", error=err, message=err)

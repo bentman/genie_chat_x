@@ -13,7 +13,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app.api.chat import ChatProxyError, ConversationStore, budget_context, proxy_chat_stream
+from app.api.chat import (
+    ChatProxyError,
+    ConversationStore,
+    budget_context,
+    compute_max_tokens,
+    compute_prompt_char_budget,
+    proxy_chat_stream,
+)
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
 from app.api.models import (
@@ -21,11 +28,10 @@ from app.api.models import (
     PullJobManager,
     inspect_hf_repo,
     list_aihub_models,
-    list_installed_models,
-    remove_model_variant,
     search_hf_gguf,
 )
 from app.api.search import SearchConfigStore, SearchError, run_search
+from app.runtimes import GgufModelStore, LlamaCppAdapter, RuntimeConfigStore, RuntimeRegistry, suggest_replacement_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = REPO_ROOT / "frontend"
@@ -45,12 +51,17 @@ class AppServices:
     """Container for stateful services wired into the HTTP server."""
 
     geniex: GenieXManager
+    runtimes: RuntimeRegistry
     pulls: PullJobManager
     conversations: ConversationStore
     search_config: SearchConfigStore
     session_token: str
     port: int
     shutdown_event: threading.Event
+
+    @property
+    def environment(self) -> dict[str, object]:
+        return self.runtimes.environment
 
 
 def create_services(
@@ -59,12 +70,27 @@ def create_services(
     conversations_path: Path | None = None,
     search_config_path: Path | None = None,
     geniex_base_url: str | None = None,
+    llama_base_url: str | None = None,
+    runtime_config_path: Path | None = None,
+    gguf_catalog_path: Path | None = None,
+    gguf_models_dir: Path | None = None,
+    env_report: dict[str, object] | None = None,
     session_token: str | None = None,
 ) -> AppServices:
     """Create initialized AppServices container."""
     manager = GenieXManager(base_url=geniex_base_url) if geniex_base_url else GenieXManager()
+    cfg_store = RuntimeConfigStore(path=runtime_config_path)
+    gguf_store = GgufModelStore(catalog_path=gguf_catalog_path, managed_dir=gguf_models_dir)
+    registry = RuntimeRegistry(
+        env_report=env_report,
+        config_store=cfg_store,
+        geniex_manager=manager,
+        gguf_store=gguf_store,
+        llama_base_url=llama_base_url or "http://127.0.0.1:18182",
+    )
     return AppServices(
         geniex=manager,
+        runtimes=registry,
         pulls=PullJobManager(),
         conversations=ConversationStore(path=conversations_path),
         search_config=SearchConfigStore(path=search_config_path),
@@ -72,6 +98,37 @@ def create_services(
         port=port,
         shutdown_event=threading.Event(),
     )
+
+
+def _build_status_payload(services: AppServices) -> dict[str, object]:
+    active = services.runtimes.get_active()
+    env = services.environment
+    status = active.get_status(env)
+    available = services.runtimes.available_runtimes()
+    usable_count = sum(1 for item in available if item.get("usable"))
+    rec = env.get("recommendation") or {}
+    venv = (env.get("python") or {}).get("venv") or {}
+    status["availableRuntimes"] = available
+    status["showRuntimeSelector"] = usable_count >= 2
+    status["runtimeConfig"] = services.runtimes.config_store.get()
+    status["recommendation"] = rec
+    status["environmentWarnings"] = rec.get("warnings") or []
+    status["deferredCapabilities"] = rec.get("deferredCapabilities") or {}
+    status["venvStatus"] = venv.get("status")
+    status["setupRequired"] = (venv.get("status") != "detected") or (status.get("runtimeStatus") != "detected")
+    return status
+
+
+def _installed_choices(adapter: object) -> list[str]:
+    choices: list[str] = []
+    for m in adapter.list_installed_models():  # type: ignore[attr-defined]
+        if m.get("externalModelId"):
+            choices.append(str(m["externalModelId"]))
+            continue
+        precs = m.get("precisions") or [""]
+        for p in precs:
+            choices.append(f"{m['name']}:{p}" if p else str(m["name"]))
+    return choices
 
 
 def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> type[BaseHTTPRequestHandler]:
@@ -225,17 +282,31 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
 
         def _route_api_get(self, path: str, qs: dict[str, list[str]]) -> None:
             if path == "/api/status":
-                self._send_json(HTTPStatus.OK, services.geniex.get_status())
+                self._send_json(HTTPStatus.OK, _build_status_payload(services))
+                return
+
+            if path == "/api/environment":
+                refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true")
+                env = services.runtimes.refresh_environment() if refresh else services.environment
+                self._send_json(HTTPStatus.OK, env)
                 return
 
             if path == "/api/models/installed":
+                active = services.runtimes.get_active()
                 try:
-                    self._send_json(HTTPStatus.OK, {"models": list_installed_models()})
+                    self._send_json(HTTPStatus.OK, {"models": active.list_installed_models()})
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if path == "/api/models/aihub":
+                active = services.runtimes.get_active()
+                if not active.capabilities().supportsAihub:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Qualcomm AI Hub is only available on the Qualcomm GenieX runtime."},
+                    )
+                    return
                 include_all = (qs.get("all") or ["0"])[0] in ("1", "true")
                 try:
                     self._send_json(HTTPStatus.OK, list_aihub_models(include_all=include_all))
@@ -253,8 +324,16 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
 
             if path == "/api/models/hf/inspect":
                 repo = (qs.get("repo") or [""])[0]
+                active = services.runtimes.get_active()
                 try:
-                    self._send_json(HTTPStatus.OK, inspect_hf_repo(repo))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        inspect_hf_repo(
+                            repo,
+                            runtime_id=active.runtime_id,
+                            env_report=services.environment,
+                        ),
+                    )
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -297,28 +376,90 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 if not conv:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
                     return
+                active = services.runtimes.get_active()
+                saved_model = str(conv.get("model") or "")
+                try:
+                    choices = _installed_choices(active)
+                except ModelActionError:
+                    choices = []
+                if saved_model and saved_model not in choices:
+                    conv["modelAvailableOnRuntime"] = False
+                    conv["suggestedReplacement"] = suggest_replacement_model(saved_model, choices)
+                else:
+                    conv["modelAvailableOnRuntime"] = True
+                    conv["suggestedReplacement"] = None
                 self._send_json(HTTPStatus.OK, conv)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def _route_api_post(self, path: str) -> None:
+            if path == "/api/runtime/select":
+                body = self._read_json_body(max_bytes=4_096)
+                if body is None:
+                    return
+                rt_id = str(body.get("runtime") or "").strip()
+                try:
+                    services.runtimes.select(rt_id)
+                    self._send_json(HTTPStatus.OK, _build_status_payload(services))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/runtime/config":
+                body = self._read_json_body(max_bytes=8_192)
+                if body is None:
+                    return
+                try:
+                    cfg = services.runtimes.config_store.update(body)
+                    env = services.runtimes.refresh_environment()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"config": cfg, "status": _build_status_payload(services), "environment": env},
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path == "/api/server/start":
                 origin = f"http://127.0.0.1:{self.server.server_port}"
+                active = services.runtimes.get_active()
                 try:
-                    self._send_json(HTTPStatus.OK, services.geniex.ensure_started(app_origin=origin))
-                except (FileNotFoundError, RuntimeError, TimeoutError) as exc:
+                    if isinstance(active, LlamaCppAdapter):
+                        active.ensure_started(app_origin=origin, env_report=services.environment)
+                    else:
+                        active.ensure_started(app_origin=origin)
+                    self._send_json(HTTPStatus.OK, _build_status_payload(services))
+                except (FileNotFoundError, RuntimeError, TimeoutError, ModelActionError) as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if path == "/api/server/stop":
-                self._send_json(HTTPStatus.OK, services.geniex.stop_owned())
+                services.runtimes.get_active().stop_owned()
+                self._send_json(HTTPStatus.OK, _build_status_payload(services))
                 return
 
             if path == "/api/app/shutdown":
                 self._send_json(HTTPStatus.OK, {"shuttingDown": True})
                 services.shutdown_event.set()
+                services.runtimes.stop_all_owned()
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
+            if path == "/api/models/load":
+                body = self._read_json_body(max_bytes=4_096)
+                if body is None:
+                    return
+                model = str(body.get("model") or "").strip()
+                if not model:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "model is required"})
+                    return
+                active = services.runtimes.get_active()
+                try:
+                    res = active.prepare_model(model, env_report=services.environment)
+                    self._send_json(HTTPStatus.OK, {"load": res, "status": _build_status_payload(services)})
+                except (ModelActionError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
 
             if path == "/api/files/extract":
@@ -354,11 +495,47 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 body = self._read_json_body(max_bytes=16_384)
                 if body is None:
                     return
+                active = services.runtimes.get_active()
+                hub = str(body.get("modelHub") or "hf").strip().lower()
                 try:
+                    if isinstance(active, LlamaCppAdapter):
+                        if hub == "hf":
+                            job = services.pulls.start_hf_gguf_download(
+                                repo=str(body.get("model") or ""),
+                                precision=str(body.get("precision") or ""),
+                                gguf_store=active.gguf_store,
+                                runtime_id=active.runtime_id,
+                                env_report=services.environment,
+                            )
+                            self._send_json(HTTPStatus.ACCEPTED, job)
+                            return
+                        if hub in {"local_gguf", "localfs"}:
+                            entry = active.gguf_store.register_local(
+                                name=str(body.get("model") or ""),
+                                local_path=str(body.get("localPath") or ""),
+                                copy_to_managed=bool(body.get("copyToManaged", False)),
+                                model_type=str(body.get("modelType") or "llm"),
+                            )
+                            action_word = "Copied" if entry.get("managed") else "Linked"
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "id": None,
+                                    "target": entry["id"],
+                                    "hub": hub,
+                                    "status": "completed",
+                                    "percent": 100,
+                                    "message": f"{action_word} local GGUF: {entry['id']}",
+                                    "entry": entry,
+                                },
+                            )
+                            return
+                        raise ModelActionError("Supported model sources for llama.cpp: hf, local_gguf.")
+
                     job = services.pulls.start_pull(
                         model=str(body.get("model") or ""),
                         precision=str(body.get("precision") or "") or None,
-                        model_hub=str(body.get("modelHub") or "hf"),
+                        model_hub=hub,
                         local_path=str(body.get("localPath") or "") or None,
                         model_type=str(body.get("modelType") or "") or None,
                     )
@@ -371,8 +548,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 body = self._read_json_body(max_bytes=8_192)
                 if body is None:
                     return
+                active = services.runtimes.get_active()
                 try:
-                    res = remove_model_variant(
+                    res = active.remove_model(
                         str(body.get("target") or ""),
                         allow_whole_model=bool(body.get("allowWholeModel", False)),
                     )
@@ -385,9 +563,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 body = self._read_json_body(max_bytes=16_384)
                 if body is None:
                     return
+                active = services.runtimes.get_active()
                 conv = services.conversations.create_conversation(
                     title=str(body.get("title") or "New Chat"),
                     model=str(body.get("model") or ""),
+                    runtime=str(body.get("runtime") or active.runtime_id),
                 )
                 self._send_json(HTTPStatus.CREATED, conv)
                 return
@@ -421,10 +601,12 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 if not isinstance(msgs, list):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "messages list required"})
                     return
+                active = services.runtimes.get_active()
                 updated = services.conversations.save_messages(
                     conv_id,
                     msgs,
                     model=str(body.get("model")) if body.get("model") is not None else None,
+                    runtime=str(body.get("runtime") or active.runtime_id),
                     auto_title=str(body.get("autoTitle")) if body.get("autoTitle") else None,
                 )
                 if not updated:
@@ -480,20 +662,44 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             search_context = str(body.get("searchContext") or "")
             enable_think = bool(body.get("enableThink", False))
 
+            active = services.runtimes.get_active()
+            try:
+                active.prepare_model(model, env_report=services.environment)
+            except (ModelActionError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
+            ctx_tokens = active.effective_context_tokens(services.environment)
+            max_prompt_chars = compute_prompt_char_budget(ctx_tokens, enable_think=enable_think)
             budgeted = budget_context(
                 history=history,
                 attachments=attachments,
                 search_context=search_context,
                 user_prompt=prompt,
+                max_prompt_chars=max_prompt_chars,
+            )
+            max_tokens = compute_max_tokens(
+                context_tokens=ctx_tokens,
+                api_messages=budgeted["apiMessages"],
+                enable_think=enable_think,
+            )
+            req_info = active.build_chat_request(
+                model=model,
+                api_messages=budgeted["apiMessages"],
+                enable_think=enable_think,
+                max_tokens=max_tokens,
             )
             try:
                 proxy_chat_stream(
                     self,
-                    base_url=services.geniex.base_url,
+                    base_url=str(req_info["baseUrl"]),
                     model=model,
                     api_messages=budgeted["apiMessages"],
                     enable_think=enable_think,
                     disclosures=budgeted["disclosures"],
+                    max_tokens=max_tokens,
+                    payload_override=req_info["payload"],
+                    fallback_payload=req_info.get("fallbackPayload"),
                 )
             except ChatProxyError as exc:
                 self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})

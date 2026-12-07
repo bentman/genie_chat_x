@@ -1,0 +1,94 @@
+"""Small runtime adapter interface and loopback URL guards."""
+
+from __future__ import annotations
+
+import urllib.parse
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+def validate_loopback_base_url(raw_url: str, label: str = "Runtime URL") -> str:
+    """Validate that a runtime base URL targets local loopback (127.0.0.1 or localhost) only."""
+    clean = (raw_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost"} or not parsed.port:
+        raise ValueError(f"{label} must be a loopback http://127.0.0.1:<port> or http://localhost:<port> URL.")
+    return clean
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    """Capabilities exposed by a runtime adapter so UI and routes stay declarative."""
+
+    supportsAihub: bool
+    supportsHfGguf: bool
+    supportsLocalImport: bool
+    supportsLocalLink: bool
+    supportsMultiModel: bool
+    supportsThink: bool
+    supportsGpuOffload: bool
+    supportsContextOverride: bool
+
+    def to_dict(self) -> dict[str, bool]:
+        return asdict(self)
+
+
+class RuntimeAdapter(ABC):
+    """Minimal common interface for GenieX and llama.cpp runtime adapters."""
+
+    runtime_id: str
+    display_name: str
+
+    @abstractmethod
+    def capabilities(self) -> RuntimeCapabilities:
+        """Return feature capabilities for this runtime."""
+
+    @abstractmethod
+    def get_status(self, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return runtime availability, server running state, loaded model, and hardware telemetry."""
+
+    @abstractmethod
+    def ensure_started(
+        self,
+        *,
+        app_origin: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Ensure runtime server is ready (only managing app-owned processes)."""
+
+    @abstractmethod
+    def stop_owned(self) -> dict[str, Any]:
+        """Stop runtime process only if spawned by this app."""
+
+    @abstractmethod
+    def prepare_model(self, model: str, *, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Ensure the requested model is loaded and ready for chat."""
+
+    @abstractmethod
+    def list_installed_models(self) -> list[dict[str, Any]]:
+        """Return installed models formatted consistently for the UI."""
+
+    @abstractmethod
+    def remove_model(self, target: str, *, allow_whole_model: bool = False) -> dict[str, Any]:
+        """Remove a specific `<model>:<precision>` variant cleanly."""
+
+    @abstractmethod
+    def build_chat_request(
+        self,
+        *,
+        model: str,
+        api_messages: list[dict[str, str]],
+        enable_think: bool,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Return chat completions URL, primary JSON payload, and optional fallback payload."""
+
+    @abstractmethod
+    def default_prompt_char_budget(self, env_report: dict[str, Any] | None = None) -> int:
+        """Return safe prompt char budget for context budgeting."""
+
+    @abstractmethod
+    def effective_context_tokens(self, env_report: dict[str, Any] | None = None) -> int:
+        """Return the runtime's effective allocated context window in tokens."""

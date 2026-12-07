@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import threading
 import urllib.error
@@ -11,7 +12,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; ARM64) GenieChatX/1.0"
+_ARCH_TAG = "ARM64" if (platform.machine() or "").lower() in {"arm64", "aarch64"} else "Win64; x64"
+_USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; {_ARCH_TAG}) GenieChatX/1.0"
 _SPACE_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _CMD_PREFIX_RE = re.compile(

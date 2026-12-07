@@ -21,6 +21,12 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.environment import (
+    detect_environment,
+    detect_os_and_arch,
+    detect_python_and_venv,
+    format_environment_report,
+)
 from app.server import create_http_server, create_services
 
 DEFAULT_PORT = int(os.environ.get("GENIE_CHAT_X_PORT", "18383"))
@@ -117,7 +123,7 @@ def launch_desktop_window(url: str) -> None:
 
 def _register_shutdown_hooks(server, services) -> None:
     def _shutdown() -> None:
-        services.geniex.stop_owned()
+        services.runtimes.stop_all_owned()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
@@ -142,7 +148,33 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--no-autostart-geniex", action="store_true")
+    parser.add_argument("--no-autostart-runtime", action="store_true")
+    parser.add_argument("--check", action="store_true", help="Inspect host hardware, Python/.venv, and runtimes without modifying anything.")
+    parser.add_argument("--json", action="store_true", help="Output --check report as JSON.")
+    parser.add_argument(
+        "--print-recommended-python",
+        action="store_true",
+        help="Print the path to the recommended native-architecture Python interpreter and exit.",
+    )
     args = parser.parse_args()
+
+    if args.print_recommended_python:
+        os_info = detect_os_and_arch()
+        py_info = detect_python_and_venv(BACKEND_DIR.parent, os_info)
+        rec_py = py_info.get("recommendedInterpreter") or {}
+        rec_path = str(rec_py.get("path") or "").strip()
+        if rec_path:
+            print(rec_path)
+            return
+        sys.exit(1)
+
+    if args.check:
+        report = detect_environment()
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_environment_report(report))
+        return
 
     existing_port = find_running_instance_port()
     if existing_port is not None:
@@ -162,7 +194,7 @@ def main() -> None:
     inst_file = _instance_file()
 
     def _cleanup() -> None:
-        services.geniex.stop_owned()
+        services.runtimes.stop_all_owned()
         try:
             if inst_file.is_file():
                 meta = json.loads(inst_file.read_text(encoding="utf-8"))
@@ -179,7 +211,14 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    if not args.no_autostart_geniex:
+    active = services.runtimes.get_active()
+    rec = services.environment.get("recommendation") or {}
+    print(f"Active runtime: {active.display_name} ({rec.get('summary') or ''})")
+    for warn in rec.get("warnings") or []:
+        print(f"Notice: {warn}")
+
+    no_autostart = args.no_autostart_geniex or args.no_autostart_runtime
+    if not no_autostart and active.runtime_id == "geniex":
         try:
             print("Checking / starting GenieX server on 127.0.0.1:18181...")
             services.geniex.ensure_started(app_origin=app_origin)

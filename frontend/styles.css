@@ -521,3 +521,43 @@ th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
   margin: 4px 0;
   width: 100%;
 }
+
+.env-card summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+.env-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+.env-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+.env-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.setup-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+.setup-list li { margin-bottom: 4px; }
+.runtime-config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

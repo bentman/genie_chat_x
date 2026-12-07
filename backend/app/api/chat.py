@@ -21,8 +21,8 @@ _BASE_SYSTEM_PROMPT = (
 )
 _SEARCH_SYSTEM_PROMPT = (
     "You are a helpful local assistant running on the user's device. "
-    "Answer clearly and concisely. Use the provided search snippets when helpful, "
-    "cite sources like [1], [2], and note that web answers are based on search snippets."
+    "Answer clearly and concisely using the provided search snippets when helpful, "
+    "and cite sources like [1], [2]. Do not add meta-disclaimers; the interface already displays the search source links."
 )
 
 
@@ -68,6 +68,7 @@ class ConversationStore:
                     "id": c["id"],
                     "title": c.get("title") or "New Chat",
                     "model": c.get("model") or "",
+                    "runtime": c.get("runtime") or "",
                     "updatedAt": c.get("updatedAt") or 0,
                     "messageCount": len(c.get("messages") or []),
                 }
@@ -81,12 +82,18 @@ class ConversationStore:
                     return json.loads(json.dumps(c))
             return None
 
-    def create_conversation(self, title: str = "New Chat", model: str = "") -> dict[str, object]:
+    def create_conversation(
+        self,
+        title: str = "New Chat",
+        model: str = "",
+        runtime: str = "",
+    ) -> dict[str, object]:
         now = time.time()
         conv = {
             "id": uuid.uuid4().hex[:12],
             "title": (title or "New Chat").strip()[:80],
             "model": model,
+            "runtime": runtime,
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
@@ -126,6 +133,7 @@ class ConversationStore:
         messages: list[dict[str, object]],
         *,
         model: str | None = None,
+        runtime: str | None = None,
         auto_title: str | None = None,
     ) -> dict[str, object] | None:
         with self._lock:
@@ -136,11 +144,43 @@ class ConversationStore:
                     c["updatedAt"] = time.time()
                     if model is not None:
                         c["model"] = model
+                    if runtime is not None:
+                        c["runtime"] = runtime
                     if auto_title and (c.get("title") in ("New Chat", "", None)):
                         c["title"] = auto_title.strip()[:60] or "New Chat"
                     self._write_all_unlocked(items)
                     return c
         return None
+
+
+def compute_prompt_char_budget(context_tokens: int, *, enable_think: bool = False) -> int:
+    """Derive a safe prompt character budget from the runtime's allocated context window."""
+    ctx = max(2048, int(context_tokens or 4096))
+    if ctx <= 4096:
+        return DEFAULT_PROMPT_CHAR_BUDGET
+    if ctx <= 8192:
+        return 16_000
+    return min(48_000, int(ctx * 1.75))
+
+
+def compute_max_tokens(
+    *,
+    context_tokens: int,
+    api_messages: list[dict[str, str]],
+    enable_think: bool,
+) -> int:
+    """Compute generation max_tokens from live context headroom and Think mode."""
+    ctx = max(1024, int(context_tokens or 4096))
+    prompt_chars = sum(len(str(m.get("content") or "")) + 24 for m in api_messages)
+    est_prompt_tokens = max(1, int(prompt_chars / 3.5))
+    remaining = max(256, ctx - est_prompt_tokens - 128)
+
+    if enable_think:
+        cap = 6144 if ctx >= 16384 else (4096 if ctx >= 8192 else 2560)
+    else:
+        cap = 4096 if ctx >= 16384 else (3072 if ctx >= 8192 else 1536)
+
+    return max(256, min(remaining, cap))
 
 
 def budget_context(
@@ -247,10 +287,85 @@ def budget_context(
     }
 
 
+class ThinkTagStreamParser:
+    """Incremental parser splitting inline <think>...</think> blocks from streamed content."""
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._buf = ""
+
+    def _trailing_prefix_len(self, text: str, tag: str) -> int:
+        max_check = min(len(text), len(tag) - 1)
+        for length in range(max_check, 0, -1):
+            if tag.startswith(text[-length:]):
+                return length
+        return 0
+
+    def feed(self, text: str) -> tuple[str, str]:
+        if not text:
+            return "", ""
+        self._buf += text
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+
+        while self._buf:
+            if not self.in_think:
+                idx = self._buf.find("<think>")
+                if idx != -1:
+                    if idx > 0:
+                        content_parts.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len("<think>"):]
+                    self.in_think = True
+                    continue
+                hold = self._trailing_prefix_len(self._buf, "<think>")
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    content_parts.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                break
+            else:
+                idx = self._buf.find("</think>")
+                if idx != -1:
+                    if idx > 0:
+                        reasoning_parts.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len("</think>"):]
+                    self.in_think = False
+                    # Trim a single leading newline immediately after </think> if present.
+                    if self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    continue
+                hold = self._trailing_prefix_len(self._buf, "</think>")
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    reasoning_parts.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                break
+
+        return "".join(reasoning_parts), "".join(content_parts)
+
+    def flush(self) -> tuple[str, str]:
+        rem = self._buf
+        self._buf = ""
+        if not rem:
+            return "", ""
+        return (rem, "") if self.in_think else ("", rem)
+
+
 def _send_sse_event(wfile, event_name: str, payload: object) -> None:
     line = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
     wfile.write(line)
     wfile.flush()
+
+
+def _open_chat_upstream(base_url: str, payload_dict: dict[str, object]) -> object:
+    payload = json.dumps(payload_dict).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    return urllib.request.urlopen(req, timeout=120)
 
 
 def proxy_chat_stream(
@@ -262,37 +377,44 @@ def proxy_chat_stream(
     enable_think: bool,
     disclosures: list[str],
     max_tokens: int = 1536,
+    payload_override: dict[str, object] | None = None,
+    fallback_payload: dict[str, object] | None = None,
 ) -> None:
-    """Proxy SSE chat completions from `geniex serve` to the browser, handling disconnect/Stop cleanly."""
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": api_messages,
-            "stream": True,
-            "enable_think": bool(enable_think),
-            "max_tokens": max_tokens,
-        }
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/v1/chat/completions",
-        data=payload,
-        method="POST",
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-    )
+    """Proxy SSE chat completions from active runtime to the browser, handling disconnect/Stop cleanly."""
+    primary_payload = payload_override or {
+        "model": model,
+        "messages": api_messages,
+        "stream": True,
+        "enable_think": bool(enable_think),
+        "max_tokens": max_tokens,
+    }
 
     try:
-        upstream = urllib.request.urlopen(req, timeout=120)
+        upstream = _open_chat_upstream(base_url, primary_payload)
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace").strip()
-        raise ChatProxyError(err_body or f"GenieX returned HTTP {exc.code}") from exc
+        if exc.code in (400, 422) and fallback_payload is not None:
+            try:
+                upstream = _open_chat_upstream(base_url, fallback_payload)
+            except urllib.error.HTTPError as exc2:
+                err_body = exc2.read().decode("utf-8", errors="replace").strip()
+                raise ChatProxyError(err_body or f"Runtime returned HTTP {exc2.code}") from exc2
+            except (urllib.error.URLError, TimeoutError, OSError) as exc2:
+                raise ChatProxyError(f"Could not reach runtime server: {exc2}") from exc2
+        else:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+            if exc.code == 503:
+                raise ChatProxyError(err_body or "Model is still loading on the runtime server; retry shortly.") from exc
+            raise ChatProxyError(err_body or f"Runtime returned HTTP {exc.code}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ChatProxyError(f"Could not reach GenieX server: {exc}") from exc
+        raise ChatProxyError(f"Could not reach runtime server: {exc}") from exc
 
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
+
+    think_parser = ThinkTagStreamParser()
+    saw_reasoning_field = False
 
     try:
         if disclosures:
@@ -304,6 +426,14 @@ def proxy_chat_stream(
                 continue
             data_str = line[5:].strip()
             if data_str == "[DONE]":
+                rem_r, rem_c = think_parser.flush()
+                if rem_r or rem_c:
+                    tail_out: dict[str, object] = {}
+                    if rem_r:
+                        tail_out["reasoning"] = rem_r
+                    if rem_c:
+                        tail_out["content"] = rem_c
+                    _send_sse_event(handler.wfile, "delta", tail_out)
                 _send_sse_event(handler.wfile, "done", {"ok": True})
                 break
             try:
@@ -316,9 +446,17 @@ def proxy_chat_stream(
             finish_reason = choice.get("finish_reason")
             out: dict[str, object] = {}
             if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"]:
+                saw_reasoning_field = True
                 out["reasoning"] = delta["reasoning_content"]
             if isinstance(delta.get("content"), str) and delta["content"]:
-                out["content"] = delta["content"]
+                if saw_reasoning_field:
+                    out["content"] = delta["content"]
+                else:
+                    r_chunk, c_chunk = think_parser.feed(delta["content"])
+                    if r_chunk:
+                        out["reasoning"] = r_chunk
+                    if c_chunk:
+                        out["content"] = c_chunk
             if finish_reason:
                 out["finishReason"] = finish_reason
             if out:

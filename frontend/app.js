@@ -8,6 +8,7 @@
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const startGeniexBtn = document.getElementById('startGeniexBtn');
+  const runtimeSelect = document.getElementById('runtimeSelect');
   const tabChat = document.getElementById('tabChat');
   const tabModels = document.getElementById('tabModels');
   const tabSearch = document.getElementById('tabSearch');
@@ -26,8 +27,10 @@
   const dropOverlay = document.getElementById('dropOverlay');
   const messagesEl = document.getElementById('messages');
   const emptyStateEl = document.getElementById('emptyState');
+  const emptySubtitle = document.getElementById('emptySubtitle');
   const noticeBanner = document.getElementById('noticeBanner');
   const noticeText = document.getElementById('noticeText');
+  const noticeActionBtn = document.getElementById('noticeActionBtn');
   const continueNoSearchBtn = document.getElementById('continueNoSearchBtn');
 
   const attachmentsBar = document.getElementById('attachmentsBar');
@@ -47,7 +50,16 @@
   const pullPct = document.getElementById('pullPct');
   const pullBar = document.getElementById('pullBar');
   const pullMsg = document.getElementById('pullMsg');
+  const installedHeading = document.getElementById('installedHeading');
   const installedList = document.getElementById('installedList');
+  const envDetails = document.getElementById('envDetails');
+  const envSummaryBadge = document.getElementById('envSummaryBadge');
+  const envContent = document.getElementById('envContent');
+  const runtimeConfigForm = document.getElementById('runtimeConfigForm');
+  const cfgLlamaPath = document.getElementById('cfgLlamaPath');
+  const cfgContextSize = document.getElementById('cfgContextSize');
+  const rescanEnvBtn = document.getElementById('rescanEnvBtn');
+  const runtimeCfgStatus = document.getElementById('runtimeCfgStatus');
 
   const hubAihubBtn = document.getElementById('hubAihubBtn');
   const hubHfBtn = document.getElementById('hubHfBtn');
@@ -64,10 +76,14 @@
   const hfInspectTitle = document.getElementById('hfInspectTitle');
   const hfInspectNote = document.getElementById('hfInspectNote');
   const hfVariantsTable = document.getElementById('hfVariantsTable');
+  const localImportHint = document.getElementById('localImportHint');
   const localImportForm = document.getElementById('localImportForm');
   const localNameInput = document.getElementById('localNameInput');
   const localPathInput = document.getElementById('localPathInput');
   const localTypeSelect = document.getElementById('localTypeSelect');
+  const localCopyWrap = document.getElementById('localCopyWrap');
+  const localCopyCheckbox = document.getElementById('localCopyCheckbox');
+  const localSubmitBtn = document.getElementById('localSubmitBtn');
 
   const searchConfigForm = document.getElementById('searchConfigForm');
   const cfgDefaultProvider = document.getElementById('cfgDefaultProvider');
@@ -90,7 +106,10 @@
   let abortController = null;
   let dragDepth = 0;
   let pendingRetryPrompt = null;
+  let pendingNoticeAction = null;
   let activePullTimer = null;
+  let currentStatus = null;
+  let currentHubTab = 'aihub';
 
   async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -105,12 +124,19 @@
     return data;
   }
 
-  function showNotice(message, allowContinueNoSearch = false, retryPayload = null) {
+  function modelStorageKey() {
+    const rt = currentStatus?.activeRuntime || 'geniex';
+    return `${MODEL_KEY}.${rt}`;
+  }
+
+  function showNotice(message, allowContinueNoSearch = false, retryPayload = null, actionBtn = null) {
     if (!message) {
       noticeBanner.classList.add('hidden');
       continueNoSearchBtn.classList.add('hidden');
+      noticeActionBtn.classList.add('hidden');
       noticeText.textContent = '';
       pendingRetryPrompt = null;
+      pendingNoticeAction = null;
       return;
     }
     noticeText.textContent = message;
@@ -121,6 +147,14 @@
     } else {
       pendingRetryPrompt = null;
       continueNoSearchBtn.classList.add('hidden');
+    }
+    if (actionBtn && typeof actionBtn.onClick === 'function') {
+      noticeActionBtn.textContent = actionBtn.label || 'Fix';
+      pendingNoticeAction = actionBtn.onClick;
+      noticeActionBtn.classList.remove('hidden');
+    } else {
+      pendingNoticeAction = null;
+      noticeActionBtn.classList.add('hidden');
     }
   }
 
@@ -421,8 +455,39 @@
     const conv = await apiJson(`/api/conversations/${encodeURIComponent(convId)}`);
     activeConvId = conv.id;
     activeMessages = Array.isArray(conv.messages) ? conv.messages : [];
-    if (conv.model && [...modelSelect.options].some((o) => o.value === conv.model)) {
+    const hasExactModel = conv.model && [...modelSelect.options].some((o) => o.value === conv.model);
+    if (hasExactModel) {
       modelSelect.value = conv.model;
+      showNotice('');
+    } else if (conv.model) {
+      const rtLabel = currentStatus?.runtimeLabel || 'the active runtime';
+      if (conv.suggestedReplacement) {
+        showNotice(
+          `This conversation used "${conv.model}", which is unavailable on ${rtLabel}.`,
+          false,
+          null,
+          {
+            label: `Use ${conv.suggestedReplacement}`,
+            onClick: () => {
+              modelSelect.value = conv.suggestedReplacement;
+              localStorage.setItem(modelStorageKey(), conv.suggestedReplacement);
+              showNotice('');
+            },
+          },
+        );
+      } else {
+        showNotice(
+          `This conversation used "${conv.model}", which is not installed on ${rtLabel}.`,
+          false,
+          null,
+          {
+            label: 'Open Models Tab',
+            onClick: () => switchTab('models'),
+          },
+        );
+      }
+    } else {
+      showNotice('');
     }
     renderConversations();
     renderMessages();
@@ -459,25 +524,240 @@
     renderConversations();
   }
 
+  function renderEnvironmentCard(env) {
+    if (!env) return;
+    envContent.innerHTML = '';
+    const rec = env.recommendation || {};
+    const os = env.os || {};
+    const cpu = env.cpu || {};
+    const venv = env.python?.venv || {};
+    const gpus = Array.isArray(env.gpus) ? env.gpus : [];
+    const runtimes = env.runtimes || {};
+
+    const hasWarnings = (rec.warnings || []).length > 0 || venv.status !== 'detected';
+    envSummaryBadge.className = hasWarnings ? 'badge badge-warn' : 'badge badge-ok';
+    envSummaryBadge.textContent = hasWarnings ? 'Setup / Compatibility Notes' : 'Environment Ready';
+
+    const grid = document.createElement('div');
+    grid.className = 'env-grid';
+
+    const addBox = (title, lines) => {
+      const box = document.createElement('div');
+      box.className = 'env-box';
+      const strong = document.createElement('strong');
+      strong.textContent = title;
+      box.appendChild(strong);
+      for (const ln of lines) {
+        const span = document.createElement('span');
+        span.className = 'subtitle';
+        span.textContent = ln;
+        box.appendChild(span);
+      }
+      grid.appendChild(box);
+    };
+
+    addBox('Host & Architecture', [
+      `${os.osLabel || 'Windows'} (${os.osVersion || ''})`,
+      `Native: ${os.nativeArch || '?'} • Process: ${os.processArch || '?'}${os.emulated ? ' (EMULATED)' : ''}`,
+      `${cpu.name || 'CPU'} (${cpu.logicalCores || '?'} logical cores)`,
+    ]);
+
+    if (gpus.length > 0) {
+      addBox('Detected GPUs', gpus.map((g) => {
+        const vram = g.totalVramBytes ? formatGiB(g.totalVramBytes) : `VRAM ${g.vramStatus || 'unknown'}`;
+        const free = g.freeVramBytes ? ` (free ${formatGiB(g.freeVramBytes)})` : '';
+        const extra = [g.driverVersion ? `driver ${g.driverVersion}` : '', g.computeCap ? `CC ${g.computeCap}` : '', g.driverMaxCuda ? `CUDA ${g.driverMaxCuda}` : ''].filter(Boolean).join(', ');
+        return `${g.name}: ${vram}${free}${extra ? ` • ${extra}` : ''}`;
+      }));
+    } else if (os.nativeArch === 'arm64') {
+      addBox('Qualcomm Silicon', [
+        env.qualcomm?.npuDetected ? 'Hexagon NPU / Snapdragon detected' : 'Qualcomm NPU status unknown',
+        env.qualcomm?.cliVersion ? `GenieX CLI ${env.qualcomm.cliVersion}` : 'GenieX CLI not detected',
+      ]);
+    } else {
+      addBox('GPUs', ['No dedicated GPU detected; CPU runtime recommended.']);
+    }
+
+    if (os.nativeArch === 'x64' && env.cudaToolkit) {
+      const tk = env.cudaToolkit;
+      const activeTk = tk.active;
+      const allVers = (tk.installations || []).map((i) => `v${i.version}`).join(', ');
+      if (activeTk) {
+        addBox('CUDA Toolkit', [
+          `Active: v${activeTk.version} (${activeTk.path})`,
+          `DLL dir: ${activeTk.dllDirs?.[0] || activeTk.path} (${activeTk.onPath ? 'on PATH' : 'not on PATH'})`,
+          allVers ? `Installed: ${allVers}` : '',
+        ].filter(Boolean));
+      } else {
+        addBox('CUDA Toolkit', [tk.reason || 'Not detected']);
+      }
+    }
+
+    addBox('Python & .venv', [
+      `backend\\.venv: ${venv.status || 'unknown'}${venv.arch ? ` (${venv.arch}, ${venv.version || ''})` : ''}`,
+      venv.missingPackages?.length ? `Missing: ${venv.missingPackages.join(', ')}` : 'Required packages: pypdf, ddgs',
+    ]);
+
+    const rtLines = [];
+    for (const key of ['geniex', 'llama-cuda', 'llama-cpu', 'llama-vulkan']) {
+      const rt = runtimes[key];
+      if (!rt) continue;
+      if (os.nativeArch === 'x64' && key === 'geniex') continue;
+      if (os.nativeArch === 'arm64' && key !== 'geniex') continue;
+      rtLines.push(`${key}: [${rt.status}] ${rt.reason || ''}`);
+    }
+    addBox('Runtimes', rtLines);
+    envContent.appendChild(grid);
+
+    if (Array.isArray(rec.setupSteps) && rec.setupSteps.length > 0) {
+      const lbl = document.createElement('strong');
+      lbl.textContent = 'Recommended Actions (manual — nothing is auto-installed):';
+      envContent.appendChild(lbl);
+      const ul = document.createElement('ul');
+      ul.className = 'setup-list';
+      for (const step of rec.setupSteps) {
+        const li = document.createElement('li');
+        li.textContent = step;
+        ul.appendChild(li);
+      }
+      envContent.appendChild(ul);
+    }
+
+    runtimeConfigForm.classList.toggle('hidden', os.nativeArch === 'arm64');
+  }
+
+  async function loadEnvironment(refresh = false) {
+    try {
+      const env = await apiJson(`/api/environment${refresh ? '?refresh=1' : ''}`);
+      renderEnvironmentCard(env);
+    } catch {
+      // Non-fatal in UI.
+    }
+  }
+
+  function applyRuntimeCapabilities(status) {
+    const caps = status.capabilities || {};
+    const isGeniex = status.activeRuntime === 'geniex';
+
+    hubAihubBtn.classList.toggle('hidden', !caps.supportsAihub);
+    if (!caps.supportsAihub && currentHubTab === 'aihub') {
+      switchHubTab('hf');
+    }
+
+    if (isGeniex) {
+      installedHeading.textContent = 'Installed Models (geniex list --format json)';
+      localImportHint.textContent = 'Importing via localfs copies your model folder or AI Hub .zip archive into GenieX cache.';
+      localCopyWrap.classList.add('hidden');
+      localSubmitBtn.textContent = 'Import Copy';
+      emptySubtitle.innerHTML = 'Powered locally on your Snapdragon X laptop via GenieX. Drop a file here, toggle <strong>Web Search</strong> for fresh snippets, or manage models in the <strong>Models</strong> tab.';
+      promptInput.placeholder = 'Message GenieX or drop a file… (Enter to send, Shift+Enter for new line)';
+      quitAppBtn.title = 'Stop app and any owned GenieX server';
+    } else {
+      installedHeading.textContent = `Installed Models (${status.runtimeLabel || 'llama.cpp'})`;
+      localImportHint.textContent = 'Link an existing .gguf file or split-shard folder in place (zero disk copy), or check Copy to place a copy in the managed cache.';
+      localCopyWrap.classList.remove('hidden');
+      localSubmitBtn.textContent = localCopyCheckbox.checked ? 'Copy & Register' : 'Link Local GGUF';
+      emptySubtitle.textContent = '';
+      emptySubtitle.append('Powered locally via ');
+      const strongRt = document.createElement('strong');
+      strongRt.textContent = status.runtimeLabel || 'llama.cpp';
+      emptySubtitle.append(strongRt, '. Drop a file here, toggle ');
+      const strongWs = document.createElement('strong');
+      strongWs.textContent = 'Web Search';
+      emptySubtitle.append(strongWs, ' for fresh snippets, or manage GGUF models in the ');
+      const strongMd = document.createElement('strong');
+      strongMd.textContent = 'Models';
+      emptySubtitle.append(strongMd, ' tab.');
+      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'} or drop a file… (Enter to send, Shift+Enter for new line)`;
+      quitAppBtn.title = 'Stop app and any owned llama-server process';
+    }
+  }
+
   async function refreshStatusAndInstalled() {
     try {
       const status = await apiJson('/api/status');
+      currentStatus = status;
+      const isGeniex = status.activeRuntime === 'geniex';
+
+      runtimeSelect.innerHTML = '';
+      for (const rt of status.availableRuntimes || []) {
+        const opt = document.createElement('option');
+        opt.value = rt.id;
+        opt.textContent = rt.usable ? rt.label : `${rt.label} (${rt.status})`;
+        runtimeSelect.appendChild(opt);
+      }
+      if (status.activeRuntime) runtimeSelect.value = status.activeRuntime;
+      runtimeSelect.classList.toggle('hidden', !status.showRuntimeSelector);
+
       statusDot.classList.remove('online', 'offline');
       if (status.serverRunning) {
         statusDot.classList.add('online');
-        statusText.textContent = `GenieX Connected (${status.cliVersion || 'ready'})`;
+        const detail = isGeniex
+          ? (status.cliVersion || 'ready')
+          : (status.loadedModel ? `loaded: ${status.loadedModel}` : 'ready');
+        statusText.textContent = `${status.runtimeLabel} Connected (${detail})`;
         startGeniexBtn.classList.add('hidden');
-      } else {
+      } else if (status.loadState === 'loading') {
+        statusText.textContent = `${status.runtimeLabel} Loading model…`;
+        startGeniexBtn.classList.add('hidden');
+      } else if (isGeniex) {
         statusDot.classList.add('offline');
         statusText.textContent = status.geniexInstalled ? 'GenieX Offline' : 'GenieX Not Installed';
+        startGeniexBtn.textContent = 'Start GenieX';
         startGeniexBtn.classList.toggle('hidden', !status.geniexInstalled);
+      } else {
+        const rtReady = status.runtimeStatus === 'detected';
+        if (rtReady) {
+          statusDot.classList.add('online');
+          statusText.textContent = `${status.runtimeLabel} Ready (loads on chat)`;
+        } else if (
+          status.activeRuntime === 'llama-cuda'
+          && status.runtimeStatus === 'missing'
+          && status.binaryMissing
+          && status.cudaToolkit?.status === 'detected'
+        ) {
+          statusDot.classList.add('offline');
+          const ver = status.cudaToolkit.active?.version || '';
+          statusText.textContent = `CUDA ${ver} detected · llama binary not found`;
+          if (noticeBanner.classList.contains('hidden')) {
+            showNotice(
+              `CUDA Toolkit v${ver} is detected, but llama.exe / llama-server.exe was not found. Open Models to set Custom llama Path or view setup instructions.`,
+              false,
+              null,
+              { label: 'Open Models & Setup', onClick: () => switchTab('models') },
+            );
+          }
+        } else {
+          statusDot.classList.add('offline');
+          statusText.textContent = `${status.runtimeLabel} (${status.runtimeStatus || 'setup needed'})`;
+        }
+        startGeniexBtn.classList.add('hidden');
       }
 
-      if (status.memory && status.disk) {
-        hostStatsText.textContent =
-          `Available RAM: ${formatGiB(status.memory.availBytes)} / ${formatGiB(status.memory.totalBytes)} • ` +
-          `Free Disk: ${formatGiB(status.disk.freeBytes)}`;
+      const statParts = [];
+      if (status.gpu && status.activeRuntime === 'llama-cuda') {
+        const vTotal = formatGiB(status.gpu.totalVramBytes);
+        const vFree = status.gpu.freeVramBytes != null ? `free ${formatGiB(status.gpu.freeVramBytes)} / ` : '';
+        statParts.push(`GPU: ${status.gpu.name} (${vFree}${vTotal} VRAM)`);
       }
+      if (status.memory) {
+        statParts.push(`RAM: ${formatGiB(status.memory.availBytes)} / ${formatGiB(status.memory.totalBytes)}`);
+      }
+      if (status.disk) {
+        statParts.push(`Free Disk: ${formatGiB(status.disk.freeBytes)}`);
+      }
+      hostStatsText.textContent = statParts.join(' • ');
+
+      if (status.runtimeConfig) {
+        cfgLlamaPath.value = status.runtimeConfig.llamaServerPath || '';
+        cfgContextSize.value = status.runtimeConfig.contextSize ? String(status.runtimeConfig.contextSize) : '';
+      }
+
+      if (status.setupRequired) {
+        envDetails.open = true;
+      }
+
+      applyRuntimeCapabilities(status);
 
       const instData = await apiJson('/api/models/installed');
       const installed = instData.models || [];
@@ -485,13 +765,17 @@
 
       const choices = [];
       for (const m of installed) {
+        if (m.externalModelId) {
+          choices.push(m.externalModelId);
+          continue;
+        }
         const precs = Array.isArray(m.precisions) && m.precisions.length ? m.precisions : [''];
         for (const p of precs) {
           choices.push(p ? `${m.name}:${p}` : m.name);
         }
       }
 
-      const savedModel = localStorage.getItem(MODEL_KEY);
+      const savedModel = localStorage.getItem(modelStorageKey()) || localStorage.getItem(MODEL_KEY);
       modelSelect.innerHTML = '';
       if (choices.length === 0) {
         const opt = document.createElement('option');
@@ -609,7 +893,8 @@
       }
 
       assistantMsg.content = '';
-      renderFormattedText(assistantNode._body, 'Generating…');
+      const needsModelLoad = currentStatus && currentStatus.activeRuntime !== 'geniex' && currentStatus.loadedModel !== model;
+      renderFormattedText(assistantNode._body, needsModelLoad ? 'Loading model & generating…' : 'Generating…');
 
       const res = await apiFetch('/api/chat', {
         method: 'POST',
@@ -707,6 +992,13 @@
       abortController = null;
       setBusy(false);
       promptInput.focus();
+      if (
+        currentStatus
+        && currentStatus.activeRuntime !== 'geniex'
+        && (!currentStatus.serverRunning || currentStatus.loadedModel !== model)
+      ) {
+        void refreshStatusAndInstalled();
+      }
     }
   }
 
@@ -746,6 +1038,7 @@
     const table = document.createElement('table');
     table.innerHTML = '<thead><tr><th>Model</th><th>Runtime</th><th>Type</th><th>Precisions</th><th>Size</th><th>Actions</th></tr></thead>';
     const tbody = document.createElement('tbody');
+    const isLlama = currentStatus && currentStatus.activeRuntime !== 'geniex';
 
     for (const m of models) {
       const tr = document.createElement('tr');
@@ -762,36 +1055,69 @@
       const tdAct = document.createElement('td');
 
       for (const p of (m.precisions || [])) {
-        const target = `${m.name}:${p}`;
+        const variantMeta = (m.variants && m.variants[p]) || {};
+        const isExternal = Boolean(variantMeta.external || m.externalModelId);
+        const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
+        const isLinked = isLlama && !isExternal && variantMeta.managed === false;
+        const isLoaded = isLlama && (currentStatus?.loadedModel === target || isExternal) && currentStatus?.serverRunning;
+
+        if (isExternal) {
+          const extBadge = document.createElement('span');
+          extBadge.className = 'badge';
+          extBadge.textContent = 'External';
+          extBadge.style.marginRight = '6px';
+          tdAct.appendChild(extBadge);
+        }
+        if (isLinked) {
+          const linkBadge = document.createElement('span');
+          linkBadge.className = 'badge';
+          linkBadge.textContent = variantMeta.missingOnDisk ? 'Missing file' : 'Linked';
+          linkBadge.style.marginRight = '6px';
+          tdAct.appendChild(linkBadge);
+        }
+        if (isLoaded) {
+          const loadBadge = document.createElement('span');
+          loadBadge.className = 'badge badge-ok';
+          loadBadge.textContent = 'Loaded';
+          loadBadge.style.marginRight = '6px';
+          tdAct.appendChild(loadBadge);
+        }
+
         const useBtn = document.createElement('button');
         useBtn.type = 'button';
         useBtn.className = 'btn btn-secondary btn-sm';
-        useBtn.textContent = `Use ${p}`;
+        useBtn.textContent = isExternal ? 'Use' : `Use ${p}`;
         useBtn.addEventListener('click', () => {
           modelSelect.value = target;
-          localStorage.setItem(MODEL_KEY, target);
+          localStorage.setItem(modelStorageKey(), target);
           switchTab('chat');
         });
 
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'btn btn-danger btn-sm';
-        delBtn.textContent = `Delete ${p}`;
-        delBtn.style.marginLeft = '6px';
-        delBtn.addEventListener('click', async () => {
-          if (!window.confirm(`Delete variant '${target}' from GenieX cache?`)) return;
-          try {
-            await apiJson('/api/models/remove', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ target, allowWholeModel: false }),
-            });
-            await refreshStatusAndInstalled();
-          } catch (err) {
-            window.alert(err.message);
-          }
-        });
-        tdAct.append(useBtn, delBtn);
+        tdAct.appendChild(useBtn);
+        if (!isExternal) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger btn-sm';
+          delBtn.textContent = isLinked ? `Unlink ${p}` : `Delete ${p}`;
+          delBtn.style.marginLeft = '6px';
+          delBtn.addEventListener('click', async () => {
+            const promptMsg = isLinked
+              ? `Unlink local GGUF '${target}'? Source files on disk will NOT be deleted.`
+              : `Delete '${target}' from local model cache?`;
+            if (!window.confirm(promptMsg)) return;
+            try {
+              await apiJson('/api/models/remove', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ target, allowWholeModel: false }),
+              });
+              await refreshStatusAndInstalled();
+            } catch (err) {
+              window.alert(err.message);
+            }
+          });
+          tdAct.appendChild(delBtn);
+        }
       }
 
       tr.append(tdName, tdRt, tdType, tdPrecs, tdSize, tdAct);
@@ -861,7 +1187,7 @@
       hfInspectTitle.textContent = `${data.repo}${data.isVlm ? ' (Vision-Language)' : ''}`;
       hfInspectNote.textContent = data.gated
         ? 'Gated repository: ensure license is accepted on Hugging Face and credentials are configured (`hf auth login` / HF_TOKEN).'
-        : 'Compatibility and conservative RAM fit are shown separately below. Q4_0 is recommended as the starting point for Hexagon NPU.';
+        : (data.runtimeAdvisorNote || 'Compatibility and conservative memory fit are shown separately below.');
 
       const table = document.createElement('table');
       table.innerHTML = '<thead><tr><th>Quant</th><th>Files / Size</th><th>Compatibility</th><th>Memory Estimate</th><th>Action</th></tr></thead>';
@@ -929,6 +1255,17 @@
         body: JSON.stringify(payload),
       });
 
+      if (!job.id || job.status !== 'running') {
+        pullPct.textContent = `${job.percent ?? 100}%`;
+        pullBar.style.width = `${job.percent ?? 100}%`;
+        pullMsg.textContent = job.error || job.message || '';
+        pullTitle.textContent = job.status === 'failed'
+          ? `Failed: ${job.target || payload.model}`
+          : `Completed: ${job.target || payload.model}`;
+        await refreshStatusAndInstalled();
+        return;
+      }
+
       const poll = async () => {
         try {
           const st = await apiJson(`/api/models/jobs/${encodeURIComponent(job.id)}`);
@@ -991,14 +1328,19 @@
     modelsView.classList.toggle('hidden', !isModels);
     searchView.classList.toggle('hidden', !isSearch);
     if (isModels) {
-      void refreshStatusAndInstalled();
-      void loadAihubList();
+      void refreshStatusAndInstalled().then(() => {
+        void loadEnvironment();
+        if (currentStatus?.capabilities?.supportsAihub) {
+          void loadAihubList();
+        }
+      });
     } else if (isSearch) {
       void loadSearchConfig();
     }
   }
 
   function switchHubTab(hub) {
+    currentHubTab = hub;
     hubAihubBtn.classList.toggle('active', hub === 'aihub');
     hubHfBtn.classList.toggle('active', hub === 'hf');
     hubLocalBtn.classList.toggle('active', hub === 'local');
@@ -1016,8 +1358,58 @@
 
   aihubAllToggle.addEventListener('change', () => void loadAihubList());
   refreshModelsBtn.addEventListener('click', () => {
-    void refreshStatusAndInstalled();
-    void loadAihubList();
+    void refreshStatusAndInstalled().then(() => {
+      void loadEnvironment(true);
+      if (currentStatus?.capabilities?.supportsAihub) {
+        void loadAihubList();
+      }
+    });
+  });
+
+  runtimeSelect.addEventListener('change', async () => {
+    try {
+      await apiJson('/api/runtime/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runtime: runtimeSelect.value }),
+      });
+      hfInspectWrap.classList.add('hidden');
+      await refreshStatusAndInstalled();
+      await loadEnvironment();
+    } catch (err) {
+      showNotice(err.message);
+    }
+  });
+
+  runtimeConfigForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    runtimeCfgStatus.textContent = 'Saving…';
+    try {
+      const ctxVal = cfgContextSize.value.trim();
+      await apiJson('/api/runtime/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          llamaServerPath: cfgLlamaPath.value.trim(),
+          contextSize: ctxVal ? Number(ctxVal) : null,
+        }),
+      });
+      runtimeCfgStatus.textContent = 'Saved.';
+      await refreshStatusAndInstalled();
+      await loadEnvironment();
+    } catch (err) {
+      runtimeCfgStatus.textContent = err.message;
+    }
+  });
+
+  rescanEnvBtn.addEventListener('click', () => {
+    void loadEnvironment(true).then(() => refreshStatusAndInstalled());
+  });
+
+  localCopyCheckbox.addEventListener('change', () => {
+    if (currentStatus && currentStatus.activeRuntime !== 'geniex') {
+      localSubmitBtn.textContent = localCopyCheckbox.checked ? 'Copy & Register' : 'Link Local GGUF';
+    }
   });
 
   startGeniexBtn.addEventListener('click', async () => {
@@ -1033,7 +1425,8 @@
   });
 
   quitAppBtn.addEventListener('click', async () => {
-    if (!window.confirm('Quit genie_chat_x and stop any GenieX server started by this app?')) return;
+    const rtName = currentStatus?.runtimeLabel || 'runtime';
+    if (!window.confirm(`Quit genie_chat_x and stop any ${rtName} server started by this app?`)) return;
     try {
       await apiJson('/api/app/shutdown', { method: 'POST' });
     } catch {
@@ -1084,16 +1477,25 @@
 
   localImportForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    const isLlama = currentStatus && currentStatus.activeRuntime !== 'geniex';
     void startPull({
       model: localNameInput.value.trim(),
       localPath: localPathInput.value.trim(),
       modelType: localTypeSelect.value,
-      modelHub: 'localfs',
+      modelHub: isLlama ? 'local_gguf' : 'localfs',
+      copyToManaged: isLlama ? localCopyCheckbox.checked : true,
     });
   });
 
   modelSelect.addEventListener('change', () => {
+    localStorage.setItem(modelStorageKey(), modelSelect.value);
     localStorage.setItem(MODEL_KEY, modelSelect.value);
+  });
+
+  noticeActionBtn.addEventListener('click', () => {
+    if (typeof pendingNoticeAction === 'function') {
+      pendingNoticeAction();
+    }
   });
 
   webSearchToggle.checked = localStorage.getItem(SEARCH_KEY) === 'true';
