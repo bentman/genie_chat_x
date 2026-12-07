@@ -166,13 +166,27 @@ def compute_prompt_char_budget(context_tokens: int, *, enable_think: bool = Fals
 def compute_max_tokens(
     *,
     context_tokens: int,
-    api_messages: list[dict[str, str]],
+    api_messages: list[dict[str, object]],
     enable_think: bool,
 ) -> int:
     """Compute generation max_tokens from live context headroom and Think mode."""
     ctx = max(1024, int(context_tokens or 4096))
-    prompt_chars = sum(len(str(m.get("content") or "")) + 24 for m in api_messages)
-    est_prompt_tokens = max(1, int(prompt_chars / 3.5))
+    prompt_chars = 0
+    image_tokens = 0
+    for m in api_messages:
+        prompt_chars += 24
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    prompt_chars += len(str(part.get("text") or ""))
+                elif part.get("type") == "image_url":
+                    image_tokens += 512
+        else:
+            prompt_chars += len(str(content or ""))
+    est_prompt_tokens = max(1, int(prompt_chars / 3.5) + image_tokens)
     remaining = max(256, ctx - est_prompt_tokens - 128)
 
     if enable_think:
@@ -203,15 +217,30 @@ def budget_context(
         disclosures.append(f"Current prompt was truncated to {max_user_only:,} characters.")
     remaining -= len(clean_prompt)
 
-    # Reserve up to 42% of remaining budget for attachments, up to 24% for search snippets.
-    att_budget = min(4_200, int(remaining * 0.55)) if attachments else 0
+    # Separate text documents from image attachments.
+    text_attachments = [
+        a for a in attachments
+        if isinstance(a, dict) and str(a.get("kind") or "text") != "image"
+    ]
+    raw_images = [
+        a for a in attachments
+        if isinstance(a, dict)
+        and str(a.get("kind") or "") == "image"
+        and str(a.get("dataUrl") or "").startswith("data:image/")
+    ]
+    kept_images = raw_images[:3]
+    if len(raw_images) > 3:
+        disclosures.append(f"Omitted {len(raw_images) - 3} extra image(s); max 3 images per message.")
+
+    # Reserve up to 42% of remaining budget for text attachments, up to 24% for search snippets.
+    att_budget = min(4_200, int(remaining * 0.55)) if text_attachments else 0
     search_budget = min(2_200, int(remaining * 0.35)) if search_context else 0
 
     attachment_blocks: list[str] = []
-    if attachments and att_budget > 120:
-        per_file = max(200, att_budget // len(attachments))
+    if text_attachments and att_budget > 120:
+        per_file = max(200, att_budget // len(text_attachments))
         used_att = 0
-        for att in attachments:
+        for att in text_attachments:
             name = str(att.get("filename") or "file")
             text = str(att.get("text") or "")
             if att.get("truncated"):
@@ -227,7 +256,7 @@ def budget_context(
             attachment_blocks.append(block)
             used_att += len(block)
         remaining = max(0, remaining - used_att)
-    elif attachments:
+    elif text_attachments:
         disclosures.append("Attached files were omitted because the prompt consumed the context budget.")
 
     trimmed_search = ""
@@ -279,11 +308,24 @@ def budget_context(
     active_sys_prompt = _SEARCH_SYSTEM_PROMPT if trimmed_search else _BASE_SYSTEM_PROMPT
     sys_msg = {"role": "system", "content": active_sys_prompt}
 
-    api_messages = [sys_msg, *kept_prior, {"role": "user", "content": "\n\n".join(current_parts)}]
+    user_text = "\n\n".join(current_parts)
+    if kept_images:
+        user_content: object = [
+            {"type": "text", "text": user_text},
+            *[
+                {"type": "image_url", "image_url": {"url": str(img["dataUrl"])}}
+                for img in kept_images
+            ],
+        ]
+    else:
+        user_content = user_text
+
+    api_messages = [sys_msg, *kept_prior, {"role": "user", "content": user_content}]
     return {
         "apiMessages": api_messages,
         "truncated": len(disclosures) > 0,
         "disclosures": disclosures,
+        "hasImages": bool(kept_images),
     }
 
 
@@ -368,12 +410,52 @@ def _open_chat_upstream(base_url: str, payload_dict: dict[str, object]) -> objec
     return urllib.request.urlopen(req, timeout=120)
 
 
+def _extract_stream_error(chunk: dict[str, object]) -> str | None:
+    err = chunk.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("error") or err)
+        code = chunk.get("code") or err.get("code")
+        return f"{msg} (code {code})" if code is not None and str(code) not in msg else msg
+    code = chunk.get("code")
+    return f"{err} (code {code})" if code is not None else str(err)
+
+
+def _extract_stream_stats(chunk: dict[str, object]) -> dict[str, object] | None:
+    timings = chunk.get("timings")
+    usage = chunk.get("usage")
+    if not isinstance(timings, dict) and not isinstance(usage, dict):
+        return None
+    stats: dict[str, object] = {}
+    if isinstance(timings, dict):
+        pred_tps = timings.get("predicted_per_second")
+        prompt_tps = timings.get("prompt_per_second")
+        if isinstance(pred_tps, (int, float)) and pred_tps > 0:
+            stats["decodeTokPerSec"] = round(float(pred_tps), 1)
+        if isinstance(prompt_tps, (int, float)) and prompt_tps > 0:
+            stats["promptTokPerSec"] = round(float(prompt_tps), 1)
+        if isinstance(timings.get("predicted_n"), int):
+            stats["completionTokens"] = int(timings["predicted_n"])
+        if isinstance(timings.get("prompt_n"), int):
+            stats["promptTokens"] = int(timings["prompt_n"])
+    if isinstance(usage, dict):
+        if isinstance(usage.get("completion_tokens"), int):
+            stats["completionTokens"] = int(usage["completion_tokens"])
+        if isinstance(usage.get("prompt_tokens"), int):
+            stats["promptTokens"] = int(usage["prompt_tokens"])
+        ptd = usage.get("prompt_tokens_details")
+        if isinstance(ptd, dict) and isinstance(ptd.get("cached_tokens"), int):
+            stats["cachedTokens"] = int(ptd["cached_tokens"])
+    return stats or None
+
+
 def proxy_chat_stream(
     handler: BaseHTTPRequestHandler,
     *,
     base_url: str = GENIEX_BASE_URL,
     model: str,
-    api_messages: list[dict[str, str]],
+    api_messages: list[dict[str, object]],
     enable_think: bool,
     disclosures: list[str],
     max_tokens: int = 1536,
@@ -385,6 +467,7 @@ def proxy_chat_stream(
         "model": model,
         "messages": api_messages,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "enable_think": bool(enable_think),
         "max_tokens": max_tokens,
     }
@@ -440,6 +523,17 @@ def proxy_chat_stream(
                 chunk = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
+
+            stream_err = _extract_stream_error(chunk)
+            if stream_err:
+                _send_sse_event(handler.wfile, "error", {"error": stream_err})
+                return
+
+            stream_stats = _extract_stream_stats(chunk)
+            if stream_stats:
+                _send_sse_event(handler.wfile, "stats", stream_stats)
 
             choice = (chunk.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}

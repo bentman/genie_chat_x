@@ -15,6 +15,7 @@ from pathlib import Path
 
 GENIEX_HOST = os.environ.get("GENIEX_HOST", "127.0.0.1:18181")
 GENIEX_BASE_URL = f"http://{GENIEX_HOST}"
+DEFAULT_KEEPALIVE_SECONDS = 900
 
 
 class _MemoryStatusEx(ctypes.Structure):
@@ -117,6 +118,35 @@ class GenieXManager:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
             return False, []
 
+    def get_server_status(self, timeout: float = 1.2) -> dict[str, object] | None:
+        """Probe /status on geniex serve; returns parsed JSON or None when unavailable."""
+        req = urllib.request.Request(
+            f"{self.base_url}/status",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload if isinstance(payload, dict) else None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            return None
+
+    def is_loading_model(self, timeout: float = 1.0) -> bool:
+        """Return True if /health reports 503 Loading model."""
+        req = urllib.request.Request(
+            f"{self.base_url}/health",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout):
+                return False
+        except urllib.error.HTTPError as exc:
+            return exc.code == 503
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
     def is_owned_running(self) -> bool:
         """Return True only if this process spawned a still-running geniex serve."""
         with self._lock:
@@ -144,6 +174,7 @@ class GenieXManager:
         *,
         app_origin: str | None = None,
         wait_seconds: float = 15.0,
+        keepalive_seconds: int = DEFAULT_KEEPALIVE_SECONDS,
     ) -> dict[str, object]:
         """Start `geniex serve` only if offline; never replaces an external listener."""
         online, _ = self.health_check()
@@ -156,7 +187,8 @@ class GenieXManager:
                 "geniex.exe was not found on PATH or in %LOCALAPPDATA%\\GenieX CLI"
             )
 
-        cmd = [binary, "serve", "--host", GENIEX_HOST]
+        ka = max(60, min(86400, int(keepalive_seconds or DEFAULT_KEEPALIVE_SECONDS)))
+        cmd = [binary, "serve", "--host", GENIEX_HOST, "--keepalive", str(ka)]
         if app_origin:
             cmd.extend(["--origins", app_origin])
 

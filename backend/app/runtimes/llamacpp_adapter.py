@@ -584,7 +584,9 @@ class LlamaCppAdapter(RuntimeAdapter):
             "runtimeBaseUrl": self.base_url,
             "servingModels": external_models if external else ([self._loaded_model] if self._loaded_model and ready else []),
             "loadedModel": (external_models[0] if (external and external_models) else self._loaded_model),
+            "loadedDevice": ("CUDA" if self.mode == "cuda" else "CPU") if (reachable and ready) else None,
             "contextLength": self._active_ctx_len or self.context_override,
+            "keepAliveSeconds": None,
             "loadState": load_state,
             "lastError": self._last_error,
             "gpu": nv_gpu,
@@ -897,13 +899,25 @@ class LlamaCppAdapter(RuntimeAdapter):
             self.stop_owned()
         return self.gguf_store.remove_model(target, allow_whole_model=allow_whole_model)
 
+    def supports_vision(self, model: str) -> bool | None:
+        entry = self.gguf_store.get_entry(model)
+        if not entry:
+            return None
+        mmproj = entry.get("mmprojPath")
+        if mmproj and Path(str(mmproj)).is_file():
+            return True
+        if str(entry.get("type") or "").lower() == "vlm":
+            return bool(mmproj and Path(str(mmproj)).is_file())
+        return False
+
     def build_chat_request(
         self,
         *,
         model: str,
-        api_messages: list[dict[str, str]],
+        api_messages: list[dict[str, object]],
         enable_think: bool,
         max_tokens: int,
+        context_tokens: int | None = None,
     ) -> dict[str, Any]:
         base_payload: dict[str, Any] = {
             "model": model,
@@ -913,13 +927,19 @@ class LlamaCppAdapter(RuntimeAdapter):
         }
         primary_payload = dict(base_payload)
         primary_payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_think)}
+        primary_payload["stream_options"] = {"include_usage": True}
         return {
             "baseUrl": self.base_url,
             "payload": primary_payload,
             "fallbackPayload": base_payload,
         }
 
-    def effective_context_tokens(self, env_report: dict[str, Any] | None = None) -> int:
+    def effective_context_tokens(
+        self,
+        env_report: dict[str, Any] | None = None,
+        *,
+        model: str | None = None,
+    ) -> int:
         live_ctx = self._probe_live_context()
         if live_ctx is not None:
             return live_ctx

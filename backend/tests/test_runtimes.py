@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -22,7 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.api.chat import ThinkTagStreamParser, compute_max_tokens, compute_prompt_char_budget
 from app.api.models import ModelActionError, PullJobManager, estimate_llama_fit
-from app.runtimes import GenieXAdapter, GgufModelStore, LlamaCppAdapter, read_gguf_metadata, suggest_replacement_model
+from app.runtimes import GenieXAdapter, GgufModelStore, LlamaCppAdapter, RuntimeConfigStore, read_gguf_metadata, suggest_replacement_model
 from app.server import create_http_server, create_services
 
 
@@ -185,7 +186,63 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(compute_prompt_char_budget(4096), 10_500)
         self.assertEqual(compute_prompt_char_budget(8192), 16_000)
         self.assertGreater(compute_prompt_char_budget(16384), 16_000)
-        self.assertEqual(GenieXAdapter().effective_context_tokens(), 4096)
+
+        gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200)
+        with patch.object(
+            gx,
+            "list_installed_models",
+            return_value=[
+                {"name": "qualcomm/Qwen3-0.6B", "runtime": "qairt", "type": "llm", "precisions": ["W4A16"]},
+                {"name": "unsloth/Qwen3.5-4B-GGUF", "runtime": "llama_cpp", "type": "vlm", "precisions": ["Q4_0"]},
+            ],
+        ):
+            self.assertEqual(GenieXAdapter().effective_context_tokens(), 4096)
+            self.assertEqual(gx.effective_context_tokens(model="qualcomm/Qwen3-0.6B:W4A16"), 4096)
+            self.assertEqual(gx.effective_context_tokens(model="unsloth/Qwen3.5-4B-GGUF:Q4_0"), 8192)
+            self.assertFalse(gx.supports_vision("qualcomm/Qwen3-0.6B:W4A16"))
+            self.assertTrue(gx.supports_vision("unsloth/Qwen3.5-4B-GGUF:Q4_0"))
+            req_qairt = gx.build_chat_request(
+                model="qualcomm/Qwen3-0.6B:W4A16",
+                api_messages=[{"role": "user", "content": "hi"}],
+                enable_think=False,
+                max_tokens=512,
+                context_tokens=4096,
+            )
+            self.assertNotIn("nctx", req_qairt["payload"])
+            self.assertEqual(req_qairt["payload"]["stream_options"], {"include_usage": True})
+            req_gguf = gx.build_chat_request(
+                model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
+                api_messages=[{"role": "user", "content": "hi"}],
+                enable_think=False,
+                max_tokens=512,
+                context_tokens=8192,
+            )
+            self.assertEqual(req_gguf["payload"]["nctx"], 8192)
+
+        with (
+            patch.object(gx.manager, "get_status", return_value={"geniexInstalled": True, "serverRunning": True, "ownedByApp": True}),
+            patch.object(
+                gx.manager,
+                "get_server_status",
+                return_value={
+                    "alive": True,
+                    "keepalive_seconds": 1200,
+                    "models": [{"id": "unsloth/Qwen3.5-4B-GGUF:Q4_0", "device": "HTP0", "state": "idle"}],
+                },
+            ),
+        ):
+            st = gx.get_status()
+            self.assertEqual(st["loadedModel"], "unsloth/Qwen3.5-4B-GGUF:Q4_0")
+            self.assertEqual(st["loadedDevice"], "HTP0")
+            self.assertEqual(st["keepAliveSeconds"], 1200)
+
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            cfg_store = RuntimeConfigStore(Path(tmp_cfg) / "rt.json")
+            updated = cfg_store.update({"keepAliveSeconds": 1800, "contextSize": 8192})
+            self.assertEqual(updated["keepAliveSeconds"], 1800)
+            self.assertEqual(updated["contextSize"], 8192)
+            with self.assertRaises(ValueError):
+                cfg_store.update({"keepAliveSeconds": 10})
 
 
 class GgufStoreAndDownloadTests(unittest.TestCase):
@@ -386,10 +443,21 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                         state["aborted"] = True
                     return
 
+                if "ERROR_STREAM" in prompt_text:
+                    err_ev = {"error": {"message": "Context limit exceeded", "code": 400}}
+                    self.wfile.write(f"data: {json.dumps(err_ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    return
+
                 events = [
                     {"choices": [{"delta": {"content": "<thi"}}]},
                     {"choices": [{"delta": {"content": "nk>plan</think>\nHello "}}]},
                     {"choices": [{"delta": {"content": "NVIDIA"}, "finish_reason": "stop"}]},
+                    {
+                        "choices": [],
+                        "usage": {"completion_tokens": 12, "prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 8}},
+                        "timings": {"predicted_per_second": 55.4, "prompt_per_second": 420.0},
+                    },
                 ]
                 for ev in events:
                     self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
@@ -462,12 +530,27 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 self.assertIn('"reasoning": "plan"', sse_body)
                 self.assertIn('"content": "Hello "', sse_body)
                 self.assertIn('"content": "NVIDIA"', sse_body)
+                self.assertIn("event: stats", sse_body)
+                self.assertIn('"decodeTokPerSec": 55.4', sse_body)
                 self.assertIn("event: done", sse_body)
                 self.assertEqual(len(state["requests"]), 2)
                 self.assertIn("chat_template_kwargs", state["requests"][0])
                 self.assertNotIn("chat_template_kwargs", state["requests"][1])
                 self.assertEqual(state["requests"][0]["max_tokens"], 4096)
                 self.assertEqual(svc.runtimes.get_active().effective_context_tokens(svc.environment), 8192)
+
+                # 4b. Verify mid-stream error JSON event forwards as event: error without event: done
+                err_req = urllib.request.Request(
+                    f"{app_url}/api/chat",
+                    data=json.dumps({"model": "external-qwen3-4b", "prompt": "ERROR_STREAM"}).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(err_req) as resp:
+                    err_sse = resp.read().decode("utf-8")
+                self.assertIn("event: error", err_sse)
+                self.assertIn("Context limit exceeded", err_sse)
+                self.assertNotIn("event: done", err_sse)
 
                 # 5. Verify Stop / client disconnect closes upstream stream promptly
                 slow_req = urllib.request.Request(

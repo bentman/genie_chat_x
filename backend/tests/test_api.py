@@ -18,7 +18,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api.chat import ConversationStore, budget_context
+from app.api.chat import ConversationStore, budget_context, compute_max_tokens
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
 from app.api.models import (
@@ -103,6 +103,14 @@ class FileExtractorTests(unittest.TestCase):
             extract_file_text("bad.exe", b"MZ")
         with self.assertRaises(FileExtractionError):
             extract_file_text("empty.txt", b"   \n  ")
+
+    def test_extracts_valid_image_and_rejects_corrupt_image(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 32)
+        res = extract_file_text("photo.png", png_bytes)
+        self.assertEqual(res["kind"], "image")
+        self.assertTrue(str(res["dataUrl"]).startswith("data:image/png;base64,"))
+        with self.assertRaises(FileExtractionError):
+            extract_file_text("bad.png", b"not-a-png")
 
 
 class SearchTests(unittest.TestCase):
@@ -327,6 +335,29 @@ class ChatAndBudgetTests(unittest.TestCase):
             self.assertEqual(len(loaded["messages"]), 1)
             self.assertTrue(s2.delete_conversation(c["id"]))
             self.assertEqual(s2.list_conversations(), [])
+
+    def test_multimodal_image_budget_and_cap(self) -> None:
+        imgs = [
+            {
+                "filename": f"img{i}.png",
+                "kind": "image",
+                "dataUrl": "data:image/png;base64," + ("A" * 20_000),
+            }
+            for i in range(4)
+        ]
+        res = budget_context(
+            history=[],
+            attachments=imgs,
+            search_context="",
+            user_prompt="What is in these images?",
+        )
+        self.assertTrue(res["hasImages"])
+        content = res["apiMessages"][-1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(len(content), 4)  # 1 text part + 3 capped image_url parts
+        self.assertTrue(any("max 3 images" in d.lower() for d in res["disclosures"]))
+        mt = compute_max_tokens(context_tokens=4096, api_messages=res["apiMessages"], enable_think=False)
+        self.assertEqual(mt, 1536)
 
 
 class ServerSecurityAndRoutingTests(unittest.TestCase):

@@ -30,6 +30,7 @@ class RuntimeCapabilities:
     supportsThink: bool
     supportsGpuOffload: bool
     supportsContextOverride: bool
+    supportsVision: bool = True
 
     def to_dict(self) -> dict[str, bool]:
         return asdict(self)
@@ -79,9 +80,10 @@ class RuntimeAdapter(ABC):
         self,
         *,
         model: str,
-        api_messages: list[dict[str, str]],
+        api_messages: list[dict[str, object]],
         enable_think: bool,
         max_tokens: int,
+        context_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Return chat completions URL, primary JSON payload, and optional fallback payload."""
 
@@ -90,5 +92,14 @@ class RuntimeAdapter(ABC):
         """Return safe prompt char budget for context budgeting."""
 
     @abstractmethod
-    def effective_context_tokens(self, env_report: dict[str, Any] | None = None) -> int:
+    def effective_context_tokens(
+        self,
+        env_report: dict[str, Any] | None = None,
+        *,
+        model: str | None = None,
+    ) -> int:
         """Return the runtime's effective allocated context window in tokens."""
+
+    def supports_vision(self, model: str) -> bool | None:
+        """Return True if model supports images, False if text-only, None if unknown."""
+        return None

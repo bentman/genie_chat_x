@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from app.api.geniex import GenieXManager
+from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager
 from app.environment import app_data_dir, default_gguf_models_dir, detect_environment
 from app.runtimes.base import RuntimeAdapter
 from app.runtimes.geniex_adapter import GenieXAdapter
@@ -31,6 +31,7 @@ class RuntimeConfigStore:
             "llamaServerPath": "",
             "modelsDir": "",
             "contextSize": None,
+            "keepAliveSeconds": DEFAULT_KEEPALIVE_SECONDS,
         }
 
     def get(self) -> dict[str, Any]:
@@ -51,6 +52,10 @@ class RuntimeConfigStore:
         cfg["modelsDir"] = str(cfg.get("modelsDir") or "").strip()
         ctx = cfg.get("contextSize")
         cfg["contextSize"] = int(ctx) if isinstance(ctx, int) and 1024 <= ctx <= 131072 else None
+        ka = cfg.get("keepAliveSeconds")
+        cfg["keepAliveSeconds"] = (
+            int(ka) if isinstance(ka, int) and 60 <= ka <= 86400 else DEFAULT_KEEPALIVE_SECONDS
+        )
         return cfg
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -85,6 +90,19 @@ class RuntimeConfigStore:
                 if not (1024 <= val <= 131072):
                     raise ValueError("contextSize must be between 1024 and 131072.")
                 current["contextSize"] = val
+
+        if "keepAliveSeconds" in patch:
+            raw_ka = patch["keepAliveSeconds"]
+            if raw_ka is None or raw_ka == "":
+                current["keepAliveSeconds"] = DEFAULT_KEEPALIVE_SECONDS
+            else:
+                try:
+                    ka_val = int(raw_ka)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("keepAliveSeconds must be an integer between 60 and 86400.") from exc
+                if not (60 <= ka_val <= 86400):
+                    raise ValueError("keepAliveSeconds must be between 60 and 86400.")
+                current["keepAliveSeconds"] = ka_val
 
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,7 +164,11 @@ class RuntimeRegistry:
         self.geniex_manager = geniex_manager or GenieXManager()
 
         self.adapters: dict[str, RuntimeAdapter] = {
-            "geniex": GenieXAdapter(manager=self.geniex_manager),
+            "geniex": GenieXAdapter(
+                manager=self.geniex_manager,
+                context_override=cfg["contextSize"],
+                keepalive_seconds=cfg["keepAliveSeconds"],
+            ),
             "llama-cuda": LlamaCppAdapter(
                 mode="cuda",
                 gguf_store=self.gguf_store,
@@ -188,6 +210,10 @@ class RuntimeRegistry:
             custom_llama_path=cfg["llamaServerPath"] or None,
             llama_base_url=llama_cuda.base_url,
         )
+        geniex_adapter = self.adapters["geniex"]
+        if isinstance(geniex_adapter, GenieXAdapter):
+            geniex_adapter.context_override = cfg["contextSize"]
+            geniex_adapter.keepalive_seconds = cfg["keepAliveSeconds"]
         for rid in ("llama-cuda", "llama-cpu"):
             adapter = self.adapters[rid]
             if isinstance(adapter, LlamaCppAdapter):

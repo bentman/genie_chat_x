@@ -1,7 +1,8 @@
-"""Local document text extraction (.pdf, .docx, plain text) without OCR or vector DB."""
+"""Local document text & image attachment preparation (.pdf, .docx, plain text, images)."""
 
 from __future__ import annotations
 
+import base64
 import io
 import zipfile
 import xml.etree.ElementTree as ET
@@ -28,6 +29,14 @@ TEXT_EXTENSIONS = {
     ".css",
 }
 
+IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
 DEFAULT_MAX_EXTRACT_CHARS = 24_000
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -94,16 +103,48 @@ def _extract_pdf(data: bytes) -> str:
     return combined
 
 
+def _extract_image(clean_name: str, ext: str, data: bytes) -> dict[str, object]:
+    if not data:
+        raise FileExtractionError(f"'{clean_name}' is empty.")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise FileExtractionError(
+            f"Image '{clean_name}' exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB per-image limit."
+        )
+    valid = (
+        (ext == ".png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (ext in (".jpg", ".jpeg") and data.startswith(b"\xff\xd8\xff"))
+        or (ext == ".gif" and (data.startswith(b"GIF87a") or data.startswith(b"GIF89a")))
+        or (ext == ".webp" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    )
+    if not valid:
+        raise FileExtractionError(f"'{clean_name}' is not a valid {ext} image file.")
+    mime = IMAGE_MIME_TYPES[ext]
+    b64 = base64.b64encode(data).decode("ascii")
+    return {
+        "filename": clean_name,
+        "kind": "image",
+        "mimeType": mime,
+        "dataUrl": f"data:{mime};base64,{b64}",
+        "bytes": len(data),
+        "chars": 0,
+        "returnedChars": 0,
+        "truncated": False,
+        "text": "",
+    }
+
+
 def extract_file_text(
     filename: str,
     data: bytes,
     *,
     max_chars: int = DEFAULT_MAX_EXTRACT_CHARS,
 ) -> dict[str, object]:
-    """Extract normalized text from a supported uploaded file."""
+    """Extract normalized text or prepare an image attachment from a supported uploaded file."""
     clean_name = Path(filename or "untitled.txt").name
     ext = Path(clean_name).suffix.lower()
 
+    if ext in IMAGE_MIME_TYPES:
+        return _extract_image(clean_name, ext, data)
     if ext in TEXT_EXTENSIONS:
         raw_text = _decode_text_bytes(data)
     elif ext == ".docx":
@@ -111,7 +152,7 @@ def extract_file_text(
     elif ext == ".pdf":
         raw_text = _extract_pdf(data)
     else:
-        supported = ", ".join(sorted(TEXT_EXTENSIONS | {".docx", ".pdf"}))
+        supported = ", ".join(sorted(TEXT_EXTENSIONS | {".docx", ".pdf"} | set(IMAGE_MIME_TYPES)))
         raise FileExtractionError(
             f"Unsupported file type '{ext or '(none)'}'. Supported: {supported}"
         )
@@ -125,6 +166,7 @@ def extract_file_text(
 
     return {
         "filename": clean_name,
+        "kind": "text",
         "chars": len(normalized),
         "returnedChars": len(returned_text),
         "truncated": truncated,

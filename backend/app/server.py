@@ -36,7 +36,7 @@ from app.runtimes import GgufModelStore, LlamaCppAdapter, RuntimeConfigStore, Ru
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = REPO_ROOT / "frontend"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
 
 STATIC_ASSETS: dict[str, tuple[Path, str]] = {
     "/": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
@@ -669,7 +669,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
 
-            ctx_tokens = active.effective_context_tokens(services.environment)
+            ctx_tokens = active.effective_context_tokens(services.environment, model=model)
             max_prompt_chars = compute_prompt_char_budget(ctx_tokens, enable_think=enable_think)
             budgeted = budget_context(
                 history=history,
@@ -678,6 +678,17 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 user_prompt=prompt,
                 max_prompt_chars=max_prompt_chars,
             )
+            if budgeted.get("hasImages") and active.supports_vision(model) is False:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": (
+                            f"Model '{model}' is text-only (no vision support / mmproj projector). "
+                            "Select a VLM model (such as Qwen3.5-4B or Ministral-3-3B) or remove the image."
+                        )
+                    },
+                )
+                return
             max_tokens = compute_max_tokens(
                 context_tokens=ctx_tokens,
                 api_messages=budgeted["apiMessages"],
@@ -688,6 +699,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 api_messages=budgeted["apiMessages"],
                 enable_think=enable_think,
                 max_tokens=max_tokens,
+                context_tokens=ctx_tokens,
             )
             try:
                 proxy_chat_stream(

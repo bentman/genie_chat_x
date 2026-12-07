@@ -56,8 +56,11 @@
   const envSummaryBadge = document.getElementById('envSummaryBadge');
   const envContent = document.getElementById('envContent');
   const runtimeConfigForm = document.getElementById('runtimeConfigForm');
+  const cfgLlamaPathField = document.getElementById('cfgLlamaPathField');
   const cfgLlamaPath = document.getElementById('cfgLlamaPath');
   const cfgContextSize = document.getElementById('cfgContextSize');
+  const cfgKeepAliveField = document.getElementById('cfgKeepAliveField');
+  const cfgKeepAlive = document.getElementById('cfgKeepAlive');
   const rescanEnvBtn = document.getElementById('rescanEnvBtn');
   const runtimeCfgStatus = document.getElementById('runtimeCfgStatus');
 
@@ -272,6 +275,21 @@
     }
   }
 
+  function formatStatsText(stats) {
+    if (!stats || typeof stats !== 'object') return '';
+    const parts = [];
+    if (typeof stats.decodeTokPerSec === 'number' && stats.decodeTokPerSec > 0) {
+      parts.push(`${stats.decodeTokPerSec.toFixed(1)} tok/s`);
+    }
+    if (typeof stats.completionTokens === 'number' && stats.completionTokens > 0) {
+      parts.push(`${stats.completionTokens} tokens`);
+    }
+    if (typeof stats.cachedTokens === 'number' && stats.cachedTokens > 0) {
+      parts.push(`${stats.cachedTokens} cached`);
+    }
+    return parts.join(' • ');
+  }
+
   function createMessageNode(msg) {
     const article = document.createElement('article');
     article.className = `msg ${msg.role === 'user' ? 'msg-user' : 'msg-assistant'}`;
@@ -284,11 +302,21 @@
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       const attWrap = document.createElement('div');
       attWrap.className = 'msg-attachments';
+      const payloads = Array.isArray(msg.attachmentPayloads) ? msg.attachmentPayloads : [];
       for (const name of msg.attachments) {
         const tag = document.createElement('span');
         tag.className = 'msg-file-tag';
         tag.textContent = name;
         attWrap.appendChild(tag);
+      }
+      for (const p of payloads) {
+        if (p && p.kind === 'image' && typeof p.dataUrl === 'string' && p.dataUrl.startsWith('data:image/')) {
+          const img = document.createElement('img');
+          img.className = 'msg-thumb';
+          img.src = p.dataUrl;
+          img.alt = p.filename || 'Attached image';
+          attWrap.appendChild(img);
+        }
       }
       article.appendChild(attWrap);
     }
@@ -327,6 +355,13 @@
       disc.textContent = (msg.disclosures || []).join(' ');
       article.appendChild(disc);
       article._disclosure = disc;
+
+      const statsEl = document.createElement('div');
+      const statsText = formatStatsText(msg.stats);
+      statsEl.className = statsText ? 'msg-stats' : 'msg-stats hidden';
+      statsEl.textContent = statsText;
+      article.appendChild(statsEl);
+      article._statsEl = statsEl;
     }
 
     return article;
@@ -355,15 +390,28 @@
       return;
     }
     attachmentsBar.classList.remove('hidden');
-    quickActions.classList.remove('hidden');
+    const hasTextAtt = attachments.some((a) => (a.kind || 'text') !== 'image');
+    quickActions.classList.toggle('hidden', !hasTextAtt);
 
     for (let i = 0; i < attachments.length; i += 1) {
       const a = attachments[i];
       const chip = document.createElement('span');
       chip.className = 'file-chip';
+      if (a.kind === 'image' && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/')) {
+        const thumb = document.createElement('img');
+        thumb.className = 'chip-thumb';
+        thumb.src = a.dataUrl;
+        thumb.alt = a.filename || 'image';
+        chip.appendChild(thumb);
+      }
       const lbl = document.createElement('span');
-      const k = `${Math.max(1, Math.round(a.returnedChars / 100) / 10)}k chars`;
-      lbl.textContent = a.truncated ? `${a.filename} (${k}, pre-truncated)` : `${a.filename} (${k})`;
+      if (a.kind === 'image') {
+        const kb = Math.max(1, Math.round((a.bytes || 0) / 1024));
+        lbl.textContent = `${a.filename} (${kb} KB image)`;
+      } else {
+        const k = `${Math.max(1, Math.round(a.returnedChars / 100) / 10)}k chars`;
+        lbl.textContent = a.truncated ? `${a.filename} (${k}, pre-truncated)` : `${a.filename} (${k})`;
+      }
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = '×';
@@ -623,7 +671,10 @@
       envContent.appendChild(ul);
     }
 
-    runtimeConfigForm.classList.toggle('hidden', os.nativeArch === 'arm64');
+    const isArm64 = os.nativeArch === 'arm64';
+    cfgLlamaPathField.classList.toggle('hidden', isArm64);
+    cfgKeepAliveField.classList.toggle('hidden', !isArm64);
+    runtimeConfigForm.classList.remove('hidden');
   }
 
   async function loadEnvironment(refresh = false) {
@@ -692,10 +743,15 @@
       statusDot.classList.remove('online', 'offline');
       if (status.serverRunning) {
         statusDot.classList.add('online');
-        const detail = isGeniex
-          ? (status.cliVersion || 'ready')
-          : (status.loadedModel ? `loaded: ${status.loadedModel}` : 'ready');
-        statusText.textContent = `${status.runtimeLabel} Connected (${detail})`;
+        if (status.loadState === 'loading') {
+          statusText.textContent = `${status.runtimeLabel} Loading model…`;
+        } else {
+          const loadedDesc = status.loadedModel
+            ? `loaded: ${status.loadedModel}${status.loadedDevice ? ` (${status.loadedDevice})` : ''}`
+            : null;
+          const detail = loadedDesc || (isGeniex ? (status.cliVersion || 'ready') : 'ready');
+          statusText.textContent = `${status.runtimeLabel} Connected (${detail})`;
+        }
         startGeniexBtn.classList.add('hidden');
       } else if (status.loadState === 'loading') {
         statusText.textContent = `${status.runtimeLabel} Loading model…`;
@@ -751,6 +807,7 @@
       if (status.runtimeConfig) {
         cfgLlamaPath.value = status.runtimeConfig.llamaServerPath || '';
         cfgContextSize.value = status.runtimeConfig.contextSize ? String(status.runtimeConfig.contextSize) : '';
+        cfgKeepAlive.value = status.runtimeConfig.keepAliveSeconds ? String(status.runtimeConfig.keepAliveSeconds) : '900';
       }
 
       if (status.setupRequired) {
@@ -850,6 +907,7 @@
       reasoning: '',
       sources: [],
       disclosures: [],
+      stats: null,
       error: false,
     };
     activeMessages.push(assistantMsg);
@@ -945,7 +1003,16 @@
             continue;
           }
 
-          if (currentEvent === 'budget' && Array.isArray(payload.disclosures)) {
+          if (currentEvent === 'error') {
+            throw new Error(payload.error || 'Runtime error during generation');
+          } else if (currentEvent === 'stats') {
+            assistantMsg.stats = Object.assign({}, assistantMsg.stats || {}, payload);
+            const txt = formatStatsText(assistantMsg.stats);
+            if (txt) {
+              assistantNode._statsEl.textContent = txt;
+              assistantNode._statsEl.classList.remove('hidden');
+            }
+          } else if (currentEvent === 'budget' && Array.isArray(payload.disclosures)) {
             assistantMsg.disclosures = payload.disclosures;
             assistantNode._disclosure.textContent = payload.disclosures.join(' ');
             assistantNode._disclosure.classList.remove('hidden');
@@ -994,7 +1061,6 @@
       promptInput.focus();
       if (
         currentStatus
-        && currentStatus.activeRuntime !== 'geniex'
         && (!currentStatus.serverRunning || currentStatus.loadedModel !== model)
       ) {
         void refreshStatusAndInstalled();
@@ -1386,12 +1452,14 @@
     runtimeCfgStatus.textContent = 'Saving…';
     try {
       const ctxVal = cfgContextSize.value.trim();
+      const kaVal = cfgKeepAlive.value.trim();
       await apiJson('/api/runtime/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           llamaServerPath: cfgLlamaPath.value.trim(),
           contextSize: ctxVal ? Number(ctxVal) : null,
+          keepAliveSeconds: kaVal ? Number(kaVal) : null,
         }),
       });
       runtimeCfgStatus.textContent = 'Saved.';

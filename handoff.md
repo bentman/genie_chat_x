@@ -1,6 +1,27 @@
 # genie_chat_x — Multi-Runtime Handoff
 
-## What We Did
+## 2026-12-07 — Windows 11 ARM64 / Qualcomm Snapdragon X (`X1P64100`, 15.6 GiB RAM, `geniex` v0.12.1)
+
+### Changes & Additions
+- **Mid-stream SSE errors (`backend/app/api/chat.py`, `frontend/app.js`)**: Parse upstream SSE `{"error": ...}` chunks on both `geniex` and `llama-server`, emit `event: error` (omitting `done`), and surface in chat.
+- **Active model & speed telemetry (`backend/app/api/geniex.py`, `backend/app/runtimes/geniex_adapter.py`, `llamacpp_adapter.py`, `chat.py`, `frontend/app.js`, `styles.css`)**:
+  - Poll `GET /status` + `GET /health` (`503`) on GenieX for `loadedModel`, `loadedDevice` (`HTP0`), `loadState`, and `keepAliveSeconds`; `LlamaCppAdapter` exposes matching `loadedDevice` (`CUDA` / `CPU`).
+  - Pass `stream_options: {"include_usage": true}` (fallback preserved on `llama.cpp`), emit `event: stats`, and render `tok/s • tokens • cached` below replies.
+- **GGUF `nctx` override on GenieX (`geniex_adapter.py`, `base.py`, `registry.py`, `server.py`, `frontend/index.html`, `app.js`)**: QAIRT models stay at `4096`; `llama_cpp` GGUFs default to `8192` (or `contextSize`) with per-request `"nctx"`. Context setting exposed on ARM64 while hiding custom `llama.exe` path.
+- **Image attachments for VLM models (`files.py`, `chat.py`, `server.py`, adapters, `frontend/*`)**: Accept `.png/.jpg/.jpeg/.webp/.gif` (`<= 6 MiB`, magic-byte check, max 3/msg), emit OpenAI `image_url` parts, render thumbnails, raise `MAX_JSON_BYTES` to `16 MiB`, and reject (`HTTP 400`) images sent to text-only models on both runtimes.
+- **Keepalive tuning (`geniex.py`, `registry.py`, `frontend/*`)**: Raised default `geniex serve --keepalive` from `300s` to `900s` (`keepAliveSeconds`, `60–86400s`, configurable on ARM64).
+
+### Validated Results
+- `run.py --check` / `--check --json`: native `arm64`, `geniex` `v0.12.1` (`detected`, `defaultRuntime`), `llama-cuda`/`llama-cpu` `incompatible`, `backend\.venv` Python `3.13.17` (`arm64`, `pypdf==6.21.4`, `ddgs==9.16.1`).
+- `.\backend\.venv\Scripts\python.exe -X utf8=0 -m unittest discover -s .\backend\tests -v`: **34 / 34 passed (`6.276s` — `OK`)**, including mock `llama-server` `stats`, mid-stream `event: error`, image budget, and `GenieXAdapter` `/status`/`nctx` tests.
+- Live Snapdragon X ARM64 run against `geniex.exe`: verified owned start/stop + external server preservation, `21` AI Hub models, HF inspect (`Q4_0`), bare-delete `HTTP 400` guard, empty-PDF `HTTP 400` guard, `auto` + SearXNG (`http://192.168.0.89`) search, conversations CRUD, QAIRT SSE (`qualcomm/Qwen3-0.6B:W4A16`), GGUF NPU SSE + stats (`unsloth/Ministral-3-3B-Instruct-2512-GGUF:Q4_0`, `21.0 tok/s`, `/status` `HTP0`, `keepalive=900`), PNG VLM chat (`'Dark blue'`) + text-only LLM image `HTTP 400` guard, `POST /api/runtime/config` (`contextSize: 8192`, `keepAliveSeconds: 1200`), and Stop cancel.
+- **Not run on this host**: live x64 CUDA GPU inference and `localfs` / live variant deletion against `%USERPROFILE%\.cache\geniex\models` (both covered by unit tests).
+
+---
+
+## Prior Entry — Windows 11 x64 / NVIDIA CUDA (`i9-12900K`, `RTX 3060 12 GiB CC 8.6`, `llama-cuda`)
+
+### What We Did
 Extended `genie_chat_x` from a Qualcomm ARM64 (`geniex`) desktop app into a single-codebase multi-runtime Windows app supporting:
 - **Qualcomm ARM64 (`geniex`)** — preserved unchanged.
 - **Windows x64 NVIDIA CUDA (`llama-cuda`)** — via official `llama.exe` (`llama serve` from `llama.app`) or `llama-server.exe`.

@@ -59,8 +59,8 @@
       <div class="chat-main" id="dropTarget">
         <div class="drop-overlay hidden" id="dropOverlay">
           <div class="drop-card">
-            <strong>Drop files to attach</strong>
-            <span>Supports .pdf (selectable text), .docx, .txt, .md, .csv, .json</span>
+            <strong>Drop files or images to attach</strong>
+            <span>Supports .pdf (selectable text), .docx, text/code, and .png / .jpg / .webp / .gif (VLM models)</span>
           </div>
         </div>
 
@@ -94,8 +94,8 @@
           </div>
 
           <form class="composer" id="chatForm">
-            <input type="file" id="fileInput" class="hidden" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.tsv,.json,.log,.xml,.yaml,.yml,.ini,.cfg,.py,.js,.ts,.ps1,.html,.css" />
-            <button class="btn btn-secondary" id="attachBtn" type="button" title="Attach .pdf, .docx, or text file">+ File</button>
+            <input type="file" id="fileInput" class="hidden" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.tsv,.json,.log,.xml,.yaml,.yml,.ini,.cfg,.py,.js,.ts,.ps1,.html,.css,.png,.jpg,.jpeg,.webp,.gif" />
+            <button class="btn btn-secondary" id="attachBtn" type="button" title="Attach .pdf, .docx, text file, or image (VLM)">+ File</button>
             <textarea id="promptInput" rows="1" placeholder="Message local AI or drop a file… (Enter to send, Shift+Enter for new line)"></textarea>
             <button class="btn btn-secondary hidden" id="retryBtn" type="button" title="Regenerate last response">Retry</button>
             <button class="btn btn-primary" id="sendBtn" type="submit">Send</button>
@@ -134,20 +134,24 @@
           <span class="badge" id="envSummaryBadge">Checking…</span>
         </summary>
         <div id="envContent" class="env-content"></div>
-        <form class="runtime-config-form hidden" id="runtimeConfigForm">
+        <form class="runtime-config-form" id="runtimeConfigForm">
           <hr class="divider" />
           <div class="form-grid">
-            <label class="field">
+            <label class="field" id="cfgLlamaPathField">
               <span>Custom llama.exe / llama-server.exe Path (optional)</span>
               <input type="text" id="cfgLlamaPath" placeholder="Auto-detected from PATH (llama.exe / llama-server.exe) or %LOCALAPPDATA%\GenieChatX\runtimes" />
             </label>
-            <label class="field">
-              <span>Context Length Override (optional, e.g. 4096 / 8192)</span>
-              <input type="number" id="cfgContextSize" min="1024" max="131072" step="1024" placeholder="Auto from VRAM/RAM" />
+            <label class="field" id="cfgContextSizeField">
+              <span>Context Length (optional GGUF override, e.g. 4096 / 8192)</span>
+              <input type="number" id="cfgContextSize" min="1024" max="131072" step="1024" placeholder="Auto (GGUF: 8192)" />
+            </label>
+            <label class="field" id="cfgKeepAliveField">
+              <span>Keep Model Warm (GenieX idle seconds, takes effect on start)</span>
+              <input type="number" id="cfgKeepAlive" min="60" max="86400" step="60" placeholder="900" />
             </label>
           </div>
           <div class="inline-row">
-            <button class="btn btn-secondary btn-sm" type="submit">Save Runtime Paths</button>
+            <button class="btn btn-secondary btn-sm" type="submit">Save Runtime Settings</button>
             <button class="btn btn-secondary btn-sm" id="rescanEnvBtn" type="button">Re-scan Hardware</button>
             <span class="subtitle" id="runtimeCfgStatus"></span>
           </div>
