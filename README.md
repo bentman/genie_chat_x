@@ -54,6 +54,7 @@ First launch sets up automatically and opens the app window.
 1. **Models tab — Add a model:**
    * **Snapdragon X:** Install from **Qualcomm AI Hub**, download GGUF models from **Hugging Face**, or import a local folder/`.zip`.
    * **Windows x64:** Search and download GGUF models from **Hugging Face** (with GPU memory guidance), or link local `.gguf` files in place without copying.
+   * Context length and GPU offload auto-size to your hardware by default; click **Profile** beside any installed model to adjust memory controls (context, GPU layers, Flash Attention, KV cache), sampling, Think behavior, or system prompt (built-in family presets apply automatically and can be toggled on/off).
    * Optional runtime settings (context length, GenieX keep-warm time so the model doesn't wander off while you grab coffee, or a custom `llama.exe` path) live under **Models → Hardware & Setup**.
 2. **Chat tab — Ask & attach:**
    * Pick a model from the top bar and type a message (per-reply speed stats included for bragging rights).

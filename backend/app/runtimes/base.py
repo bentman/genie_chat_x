@@ -64,7 +64,13 @@ class RuntimeAdapter(ABC):
         """Stop runtime process only if spawned by this app."""
 
     @abstractmethod
-    def prepare_model(self, model: str, *, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
+    def prepare_model(
+        self,
+        model: str,
+        *,
+        env_report: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Ensure the requested model is loaded and ready for chat."""
 
     @abstractmethod
@@ -84,8 +90,9 @@ class RuntimeAdapter(ABC):
         enable_think: bool,
         max_tokens: int,
         context_tokens: int | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Return chat completions URL, primary JSON payload, and optional fallback payload."""
+        """Return chat completions URL, primary JSON payload, optional fallbacks, and disclosures."""
 
     @abstractmethod
     def default_prompt_char_budget(self, env_report: dict[str, Any] | None = None) -> int:
@@ -97,6 +104,7 @@ class RuntimeAdapter(ABC):
         env_report: dict[str, Any] | None = None,
         *,
         model: str | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> int:
         """Return the runtime's effective allocated context window in tokens."""
 

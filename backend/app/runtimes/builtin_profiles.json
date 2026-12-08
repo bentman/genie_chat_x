@@ -1,0 +1,128 @@
+{
+  "qwen3.5": {
+    "name": "Qwen 3.5",
+    "match": ["*qwen3.5-*", "*qwen3.5_*"],
+    "sourceUrl": "https://huggingface.co/Qwen/Qwen3.5-4B",
+    "sampling": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": false,
+      "thinkSampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "repeat_penalty": 1.0
+      }
+    }
+  },
+  "ministral-3-reasoning": {
+    "name": "Ministral 3 Reasoning",
+    "match": ["*ministral-3-*-reasoning*"],
+    "sourceUrl": "https://huggingface.co/mistralai/Ministral-3-8B-Reasoning-2512",
+    "sampling": {
+      "temperature": 0.7,
+      "top_p": 0.95
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": true
+    }
+  },
+  "minicpm5": {
+    "name": "MiniCPM5",
+    "match": ["*minicpm5-*", "*minicpm-5-*"],
+    "sourceUrl": "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF",
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "min_p": 0.0,
+      "repeat_penalty": 1.0
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": false,
+      "thinkSampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0
+      }
+    }
+  },
+  "lfm3-vl": {
+    "name": "LFM3-VL",
+    "match": ["*lfm3-vl-*"],
+    "sourceUrl": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+    "sampling": {
+      "temperature": 0.1,
+      "top_p": 1.0,
+      "top_k": 50,
+      "min_p": 0.0,
+      "repeat_penalty": 1.1
+    },
+    "think": {
+      "supported": false
+    }
+  },
+  "lfm3": {
+    "name": "LFM3",
+    "match": ["*lfm3-*"],
+    "sourceUrl": "https://huggingface.co/LiquidAI/LFM3-1.7B",
+    "sampling": {
+      "temperature": 0.1,
+      "top_k": 50,
+      "repeat_penalty": 1.1
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": true
+    }
+  },
+  "lfm2.5": {
+    "name": "LFM2.5",
+    "match": ["*lfm2.5-*"],
+    "sourceUrl": "https://huggingface.co/LiquidAI/LFM2.5-2.6B",
+    "sampling": {
+      "temperature": 0.1,
+      "top_k": 50,
+      "repeat_penalty": 1.1
+    },
+    "think": {}
+  },
+  "granite-4.2": {
+    "name": "Granite 4.2",
+    "match": ["*granite-4.2-*"],
+    "sourceUrl": "https://huggingface.co/ibm-granite/granite-4.2-8b",
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": false
+    }
+  },
+  "gemma-4": {
+    "name": "Gemma 4",
+    "match": ["*gemma-4-*"],
+    "sourceUrl": "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf",
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 64
+    },
+    "think": {
+      "supported": true,
+      "defaultEnabled": false
+    }
+  }
+}

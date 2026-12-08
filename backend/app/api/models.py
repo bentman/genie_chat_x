@@ -358,10 +358,93 @@ def _infer_param_billions(name: str, model_bytes: int | None, quant: str) -> flo
     return 7.0
 
 
-def _estimate_kv_cache_bytes(param_b: float, context_length: int) -> int:
-    # Conservative FP16 KV-cache footprint heuristic (~100-180 MiB per 1k ctx for 7B-8B GQA, scaled smoothly).
-    mb_per_1k = max(24.0, min(640.0, param_b * 18.0))
-    return int(mb_per_1k * (max(1024, context_length) / 1024.0) * 1024 * 1024)
+def _estimate_kv_cache_bytes(
+    param_b: float,
+    context_length: int,
+    *,
+    architecture: str = "",
+    layer_count: int | None = None,
+    head_count_kv: int | None = None,
+    head_dim_k: int | None = None,
+    head_dim_v: int | None = None,
+    kv_type_k: str | None = None,
+    kv_type_v: str | None = None,
+    model_name: str = "",
+) -> int:
+    """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes."""
+    ctx = max(1024, int(context_length or 4096))
+    k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
+    v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
+    arch = (architecture or "").strip().lower()
+    name_l = (model_name or "").strip().lower()
+    layers = layer_count if isinstance(layer_count, int) and layer_count > 0 else None
+
+    if arch in {"qwen35", "qwen3next"} or "qwen3.5" in name_l:
+        # Hybrid Gated DeltaNet: 1 in 4 layers uses full-attention KV cache; 3 in 4 hold compact fixed state.
+        eff_layers = layers or (24 if param_b <= 3.0 else (32 if param_b <= 12.0 else (64 if param_b <= 36.0 else 48)))
+        full_layers = max(1, eff_layers // 4)
+        d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 256
+        d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
+        kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else (
+            2 if param_b <= 2.5 else (4 if param_b <= 14.0 else 8)
+        )
+        kv = full_layers * kv_heads * (d_k * k_bpe + d_v * v_bpe) * ctx
+        deltanet_state = max(0, eff_layers - full_layers) * 1_600_000
+        return int(kv + deltanet_state)
+
+    if arch.startswith(("lfm2", "lfm3")) or "lfm2" in name_l or "lfm3" in name_l:
+        eff_layers = layers or (16 if param_b <= 2.0 else 24)
+        full_layers = max(2, int(round(eff_layers * 0.35)))
+        d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 64
+        d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
+        kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else 8
+        kv = full_layers * kv_heads * (d_k * k_bpe + d_v * v_bpe) * ctx
+        return int(kv + (16 * 1024 * 1024))
+
+    if arch in {"gemma3", "gemma4"} or "gemma-3" in name_l or "gemma-4" in name_l or "gemma3" in name_l or "gemma4" in name_l:
+        eff_layers = layers or (26 if param_b <= 3.0 else (34 if param_b <= 5.0 else (48 if param_b <= 15.0 else 62)))
+        global_layers = max(1, eff_layers // 6)
+        local_layers = max(0, eff_layers - global_layers)
+        d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 256
+        d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
+        kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else (4 if param_b <= 5.0 else 8)
+        kv = kv_heads * (d_k * k_bpe + d_v * v_bpe) * (global_layers * ctx + local_layers * min(ctx, 1024))
+        return int(kv)
+
+    if layers and isinstance(head_count_kv, int) and head_count_kv > 0:
+        d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 128
+        d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
+        return int(layers * head_count_kv * (d_k * k_bpe + d_v * v_bpe) * ctx)
+
+    kv_scale = (k_bpe + v_bpe) / 4.0
+    mb_per_1k = max(20.0, min(420.0, param_b * 12.0)) * kv_scale
+    return int(mb_per_1k * (ctx / 1024.0) * 1024 * 1024)
+
+
+def _probe_live_nvidia_free_vram() -> int | None:
+    """Return current free VRAM in bytes for GPU[0] via nvidia-smi, or None if unavailable."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.5,
+            creationflags=flags,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    first = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+    try:
+        mib = int(float(first))
+    except ValueError:
+        return None
+    return mib * 1024 * 1024 if mib > 0 else None
 
 
 def estimate_llama_fit(
@@ -376,6 +459,13 @@ def estimate_llama_fit(
     model_name: str = "",
     quant: str = "",
     layer_count: int | None = None,
+    architecture: str = "",
+    param_billions: float | None = None,
+    head_count_kv: int | None = None,
+    head_dim_k: int | None = None,
+    head_dim_v: int | None = None,
+    kv_type_k: str | None = None,
+    kv_type_v: str | None = None,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU."""
     if not estimated_model_bytes or estimated_model_bytes <= 0:
@@ -391,10 +481,29 @@ def estimate_llama_fit(
             "availVramBytes": free_vram_bytes or total_vram_bytes,
         }
 
-    param_b = _infer_param_billions(model_name, estimated_model_bytes, quant)
-    kv_bytes = _estimate_kv_cache_bytes(param_b, context_length)
-    runtime_overhead = (650 if runtime_id == "llama-cuda" else 512) * 1024 * 1024
-    estimated_need = int(estimated_model_bytes * 1.08) + kv_bytes + runtime_overhead
+    param_b = (
+        float(param_billions)
+        if isinstance(param_billions, (int, float)) and 0.2 <= float(param_billions) <= 500.0
+        else _infer_param_billions(model_name, estimated_model_bytes, quant)
+    )
+    kv_bytes = _estimate_kv_cache_bytes(
+        param_b,
+        context_length,
+        architecture=architecture,
+        layer_count=layer_count,
+        head_count_kv=head_count_kv,
+        head_dim_k=head_dim_k,
+        head_dim_v=head_dim_v,
+        kv_type_k=kv_type_k,
+        kv_type_v=kv_type_v,
+        model_name=model_name,
+    )
+    weight_bytes = int(estimated_model_bytes * 1.015)
+    if runtime_id == "llama-cuda":
+        runtime_overhead = int((380 + min(260.0, (max(1024, context_length) / 1024.0) * 20.0)) * 1024 * 1024)
+    else:
+        runtime_overhead = 384 * 1024 * 1024
+    estimated_need = weight_bytes + kv_bytes + runtime_overhead
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
 
     if runtime_id == "llama-cpu":
@@ -437,7 +546,7 @@ def estimate_llama_fit(
             "availVramBytes": None,
         }
 
-    if estimated_need <= int(vram_budget * 0.90):
+    if estimated_need <= int(vram_budget * 0.92):
         return {
             "tier": "comfortable",
             "offloadMode": "full_gpu",
@@ -457,7 +566,7 @@ def estimate_llama_fit(
             "label": f"Tight GPU fit (~{estimated_need / (1024**3):.1f} GiB incl. {context_length} ctx KV cache; close GPU apps)",
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
-            "recommendedContext": min(context_length, 4096),
+            "recommendedContext": context_length if estimated_need <= vram_budget else min(context_length, 4096),
             "recommendedGpuLayers": 99,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
@@ -467,7 +576,7 @@ def estimate_llama_fit(
     spill_bytes = max(0, estimated_need - vram_budget)
     total_layers = layer_count or (32 if param_b <= 9 else (40 if param_b <= 15 else (64 if param_b <= 35 else 80)))
     vram_for_weights = max(0, vram_budget - kv_bytes - runtime_overhead)
-    gpu_fraction = max(0.0, min(0.95, vram_for_weights / max(1, estimated_model_bytes)))
+    gpu_fraction = max(0.0, min(0.95, vram_for_weights / max(1, weight_bytes)))
     est_layers = max(0, min(total_layers - 1, int(total_layers * gpu_fraction)))
     pct = int(round((est_layers / max(1, total_layers)) * 100))
 
@@ -511,6 +620,9 @@ def analyze_hf_siblings(
     runtime_id: str = "geniex",
     env_report: dict[str, object] | None = None,
     repo_name: str = "",
+    architecture: str = "",
+    param_billions: float | None = None,
+    live_free_vram_bytes: int | None = None,
 ) -> dict[str, object]:
     """Group GGUF files (including split shards and projectors) and score quant fit."""
     projectors: list[dict[str, object]] = []
@@ -566,16 +678,23 @@ def analyze_hf_siblings(
         total_download_bytes = model_bytes + projector_bytes
         if is_llama:
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
+            eff_free_vram = (
+                live_free_vram_bytes
+                if live_free_vram_bytes is not None and live_free_vram_bytes > 0
+                else (nv_gpu or {}).get("freeVramBytes")
+            )
             mem_fit = estimate_llama_fit(
                 total_download_bytes,
                 runtime_id=runtime_id,
                 avail_phys_bytes=avail_bytes,
                 total_phys_bytes=total_bytes,
                 total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-                free_vram_bytes=(nv_gpu or {}).get("freeVramBytes") if nv_gpu else None,
+                free_vram_bytes=eff_free_vram if nv_gpu else None,
                 context_length=rec_ctx if runtime_id == "llama-cuda" else 4096,
                 model_name=repo_name,
                 quant=quant,
+                architecture=architecture,
+                param_billions=param_billions,
             )
         else:
             compat = _classify_gguf_compatibility(quant)
@@ -624,6 +743,11 @@ def inspect_hf_repo(
         raise ModelActionError("Unexpected response from Hugging Face.")
 
     siblings = data.get("siblings") or []
+    gguf_info = data.get("gguf") if isinstance(data.get("gguf"), dict) else {}
+    gguf_arch = str(gguf_info.get("architecture") or "")
+    gguf_total = gguf_info.get("total")
+    param_b = (float(gguf_total) / 1_000_000_000) if isinstance(gguf_total, (int, float)) and gguf_total > 0 else None
+    live_free_vram = _probe_live_nvidia_free_vram() if runtime_id == "llama-cuda" else None
     mem = get_memory_info()
     analyzed = analyze_hf_siblings(
         siblings,
@@ -632,6 +756,9 @@ def inspect_hf_repo(
         runtime_id=runtime_id,
         env_report=env_report,
         repo_name=clean_repo,
+        architecture=gguf_arch,
+        param_billions=param_b,
+        live_free_vram_bytes=live_free_vram,
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")

@@ -159,6 +159,93 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(cpu_fit["recommendedGpuLayers"], 0)
         self.assertEqual(cpu_fit["offloadMode"], "cpu_only")
 
+        # unsloth/Qwen3.5-9B-GGUF Q6_K (7.80 GiB incl. mmproj) fits 100% on 12 GiB RTX 3060 (10 GiB free, 8192 ctx)
+        qwen35_fit = estimate_llama_fit(
+            7_458_301_152 + 918_166_080,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=32 * 1024**3,
+            total_phys_bytes=64 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=10 * 1024**3,
+            context_length=8192,
+            model_name="unsloth/Qwen3.5-9B-GGUF",
+            quant="Q6_K",
+            architecture="qwen35",
+            param_billions=8.95,
+        )
+        self.assertEqual(qwen35_fit["tier"], "comfortable")
+        self.assertEqual(qwen35_fit["offloadMode"], "full_gpu")
+        self.assertEqual(qwen35_fit["recommendedGpuLayers"], 99)
+        self.assertLess(qwen35_fit["estimatedNeedBytes"], 9.1 * 1024**3)
+        self.assertGreater(qwen35_fit["estimatedNeedBytes"], 8.4 * 1024**3)
+
+        # Exact GGUF metadata + q8_0 KV quantization reduces KV estimate by ~47% vs FP16
+        kv_fp16 = estimate_llama_fit(
+            2_680_000_000,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=16 * 1024**3,
+            total_phys_bytes=32 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=10 * 1024**3,
+            context_length=8192,
+            model_name="openbmb/MiniCPM5-2B-GGUF",
+            quant="Q8_0",
+            layer_count=42,
+            head_count_kv=2,
+            head_dim_k=128,
+            head_dim_v=128,
+        )
+        kv_q8 = estimate_llama_fit(
+            2_680_000_000,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=16 * 1024**3,
+            total_phys_bytes=32 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=10 * 1024**3,
+            context_length=8192,
+            model_name="openbmb/MiniCPM5-2B-GGUF",
+            quant="Q8_0",
+            layer_count=42,
+            head_count_kv=2,
+            head_dim_k=128,
+            head_dim_v=128,
+            kv_type_k="q8_0",
+            kv_type_v="q8_0",
+        )
+        self.assertLess(kv_q8["estimatedKvBytes"], int(kv_fp16["estimatedKvBytes"] * 0.56))
+
+        # 4 GiB GTX 1650 SUPER: 2.50 GiB MiniCPM5-2B Q8_0 fits full GPU; 7.80 GiB Qwen3.5-9B Q6_K spills to partial
+        gtx_small = estimate_llama_fit(
+            2_680_000_000,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=9 * 1024**3,
+            total_phys_bytes=16 * 1024**3,
+            total_vram_bytes=4 * 1024**3,
+            free_vram_bytes=int(3.5 * 1024**3),
+            context_length=4096,
+            model_name="openbmb/MiniCPM5-2B-GGUF",
+            quant="Q8_0",
+            layer_count=42,
+            head_count_kv=2,
+            head_dim_k=128,
+            head_dim_v=128,
+        )
+        self.assertEqual(gtx_small["offloadMode"], "full_gpu")
+        gtx_large = estimate_llama_fit(
+            7_458_301_152 + 918_166_080,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=9 * 1024**3,
+            total_phys_bytes=16 * 1024**3,
+            total_vram_bytes=4 * 1024**3,
+            free_vram_bytes=int(3.5 * 1024**3),
+            context_length=4096,
+            model_name="unsloth/Qwen3.5-9B-GGUF",
+            quant="Q6_K",
+            architecture="qwen35",
+            param_billions=8.95,
+        )
+        self.assertEqual(gtx_large["offloadMode"], "partial_offload")
+
     def test_think_tag_stream_parser_handles_split_chunks(self) -> None:
         parser = ThinkTagStreamParser()
         chunks = ["<thi", "nk>step ", "1\nstep 2", "</th", "ink>\nFinal ", "answer."]
@@ -601,6 +688,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 search_config_path=root / "search.json",
                 runtime_config_path=root / "rt.json",
                 gguf_catalog_path=root / "gguf.json",
+                model_profiles_path=root / "profiles.json",
                 hf_cache_dir=root / "hf_cache",
                 llama_base_url=llama_url,
                 env_report=_fake_x64_env(),
@@ -752,6 +840,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 search_config_path=root / "search.json",
                 runtime_config_path=root / "rt.json",
                 gguf_catalog_path=root / "gguf.json",
+                model_profiles_path=root / "profiles.json",
                 hf_cache_dir=root / "hf_cache",
                 env_report=_fake_x64_env(),
                 session_token="tok-rt-test",

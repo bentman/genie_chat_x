@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import urllib.error
+import urllib.request
 from typing import Any
 
 from app.api.chat import DEFAULT_PROMPT_CHAR_BUDGET
@@ -10,6 +13,8 @@ from app.api.models import ModelActionError
 from app.api.models import list_installed_models as geniex_list_installed_models
 from app.api.models import remove_model_variant as geniex_remove_model_variant
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities
+
+GENIEX_SUPPORTED_SAMPLERS = ("temperature", "top_p", "top_k", "repeat_penalty")
 
 
 class GenieXAdapter(RuntimeAdapter):
@@ -28,6 +33,7 @@ class GenieXAdapter(RuntimeAdapter):
         self.manager = manager or GenieXManager()
         self.context_override = context_override
         self.keepalive_seconds = keepalive_seconds
+        self._supported_samplers_cache: tuple[str, ...] | None = None
 
     @property
     def base_url(self) -> str:
@@ -137,9 +143,62 @@ class GenieXAdapter(RuntimeAdapter):
         self.manager.stop_owned()
         return self.get_status()
 
-    def prepare_model(self, model: str, *, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _probe_supported_samplers(self) -> tuple[str, ...]:
+        """Inspect GenieX /openapi.json if exposed, falling back to documented GenieX samplers."""
+        if self._supported_samplers_cache is not None:
+            return self._supported_samplers_cache
+        supported: tuple[str, ...] = GENIEX_SUPPORTED_SAMPLERS
+        req = urllib.request.Request(
+            f"{self.manager.base_url}/openapi.json",
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                if resp.status == 200:
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    schemas = ((doc.get("components") or {}).get("schemas") or {}) if isinstance(doc, dict) else {}
+                    # Look for request body schema containing 'messages' and 'model'
+                    for schema in schemas.values():
+                        props = schema.get("properties") if isinstance(schema, dict) else None
+                        if isinstance(props, dict) and "messages" in props and "model" in props:
+                            known = tuple(
+                                k for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
+                                if k in props
+                            )
+                            if known:
+                                supported = known
+                            break
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            pass
+        self._supported_samplers_cache = supported
+        return supported
+
+    def prepare_model(
+        self,
+        model: str,
+        *,
+        env_report: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         # GenieX serves multiple installed models dynamically without restarting `geniex serve`.
-        return {"ready": True, "model": model, "switched": False}
+        disclosures: list[str] = []
+        if isinstance(profile, dict):
+            llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
+            ignored_llama = [k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV") if llama_cfg.get(k) is not None]
+            if ignored_llama:
+                disclosures.append(
+                    "Qualcomm GenieX does not use llama.cpp launch settings ("
+                    + ", ".join(ignored_llama)
+                    + ")."
+                )
+            think_cfg = profile.get("think") if isinstance(profile.get("think"), dict) else {}
+            if think_cfg.get("reasoningBudget") is not None:
+                disclosures.append("Qualcomm GenieX does not support reasoningBudget; ignored.")
+            if profile.get("contextSize") is not None and not self._is_gguf_model(model):
+                disclosures.append(
+                    f"QAIRT model '{model}' uses a fixed 4096 context on GenieX; profile contextSize ({profile['contextSize']}) applies only to GGUF models."
+                )
+        return {"ready": True, "model": model, "switched": False, "disclosures": disclosures}
 
     def list_installed_models(self) -> list[dict[str, Any]]:
         if not find_geniex_binary():
@@ -163,21 +222,88 @@ class GenieXAdapter(RuntimeAdapter):
         enable_think: bool,
         max_tokens: int,
         context_tokens: int | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        disclosures: list[str] = []
+        think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
+        if think_cfg.get("supported") is False:
+            eff_think = False
+            if enable_think:
+                disclosures.append("Thinking is unsupported for this model per profile; sent enable_think=false.")
+        else:
+            eff_think = bool(enable_think)
+
+        raw_active: dict[str, Any] = {}
+        raw_sampling = profile.get("sampling") if isinstance(profile, dict) else None
+        if isinstance(raw_sampling, dict):
+            for k, v in raw_sampling.items():
+                if v is not None:
+                    raw_active[k] = v
+        if eff_think and isinstance(think_cfg.get("thinkSampling"), dict):
+            for k, v in think_cfg["thinkSampling"].items():
+                if v is not None:
+                    raw_active[k] = v
+
+        supported_samplers = set(self._probe_supported_samplers())
+        applied_sampling: dict[str, Any] = {}
+        unsupported_samplers: list[str] = []
+        for k, v in raw_active.items():
+            if k in supported_samplers:
+                applied_sampling[k] = v
+            else:
+                unsupported_samplers.append(k)
+        if unsupported_samplers:
+            disclosures.append(
+                "GenieX does not support sampling parameter(s): "
+                + ", ".join(unsupported_samplers)
+                + "; omitted."
+            )
+
+        base_payload: dict[str, Any] = {
             "model": model,
             "messages": api_messages,
             "stream": True,
-            "stream_options": {"include_usage": True},
-            "enable_think": bool(enable_think),
+            "enable_think": eff_think,
             "max_tokens": max_tokens,
         }
         if self._is_gguf_model(model) and context_tokens and context_tokens > 0:
-            payload["nctx"] = int(context_tokens)
+            base_payload["nctx"] = int(context_tokens)
+
+        payload: dict[str, Any] = {
+            **base_payload,
+            "stream_options": {"include_usage": True},
+            **applied_sampling,
+        }
+
+        fallback_pairs: list[tuple[dict[str, Any], str]] = []
+        # Fallback preserving OpenAI-standard samplers (temperature, top_p) if GenieX rejects top_k/repeat_penalty
+        openai_samplers = {k: v for k, v in applied_sampling.items() if k in ("temperature", "top_p")}
+        dropped_ext = [k for k in applied_sampling if k not in ("temperature", "top_p")]
+        if dropped_ext:
+            fallback_pairs.append(
+                (
+                    {**base_payload, "stream_options": {"include_usage": True}, **openai_samplers},
+                    "GenieX rejected extended sampling parameter(s) ("
+                    + ", ".join(dropped_ext)
+                    + "); retried preserving temperature/top_p.",
+                )
+            )
+        minimal_safe = {**base_payload, **openai_samplers}
+        fallback_pairs.append(
+            (
+                minimal_safe,
+                "GenieX rejected optional request parameters; retried with core parameters (preserving temperature/top_p)."
+                if dropped_ext or openai_samplers
+                else "",
+            )
+        )
+
         return {
             "baseUrl": self.manager.base_url,
             "payload": payload,
-            "fallbackPayload": None,
+            "fallbackPayload": fallback_pairs[0][0],
+            "fallbackPayloads": fallback_pairs,
+            "disclosures": disclosures,
         }
 
     def default_prompt_char_budget(self, env_report: dict[str, Any] | None = None) -> int:
@@ -188,8 +314,11 @@ class GenieXAdapter(RuntimeAdapter):
         env_report: dict[str, Any] | None = None,
         *,
         model: str | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> int:
         # QAIRT AI Hub bundles use a static 4096 context; llama_cpp GGUFs accept per-request nctx.
         if model and self._is_gguf_model(model):
+            if isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0:
+                return int(profile["contextSize"])
             return int(self.context_override or 8192)
         return 4096

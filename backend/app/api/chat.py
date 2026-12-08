@@ -19,11 +19,22 @@ _BASE_SYSTEM_PROMPT = (
     "You are a helpful local assistant running on the user's device. "
     "Answer clearly and concisely."
 )
+_SEARCH_SUFFIX = (
+    "Use the provided search snippets when helpful, and cite sources like [1], [2]. "
+    "Do not add meta-disclaimers; the interface already displays the search source links."
+)
 _SEARCH_SYSTEM_PROMPT = (
     "You are a helpful local assistant running on the user's device. "
-    "Answer clearly and concisely using the provided search snippets when helpful, "
+    f"Answer clearly and concisely using the provided search snippets when helpful, "
     "and cite sources like [1], [2]. Do not add meta-disclaimers; the interface already displays the search source links."
 )
+
+
+def _compose_system_prompt(*, has_search: bool, system_prompt_override: str | None = None) -> str:
+    custom = (system_prompt_override or "").strip()
+    if custom:
+        return f"{custom}\n\n{_SEARCH_SUFFIX}" if has_search else custom
+    return _SEARCH_SYSTEM_PROMPT if has_search else _BASE_SYSTEM_PROMPT
 
 
 class ChatProxyError(RuntimeError):
@@ -168,8 +179,9 @@ def compute_max_tokens(
     context_tokens: int,
     api_messages: list[dict[str, object]],
     enable_think: bool,
+    max_tokens_override: int | None = None,
 ) -> int:
-    """Compute generation max_tokens from live context headroom and Think mode."""
+    """Compute generation max_tokens from live context headroom, Think mode, and optional profile cap."""
     ctx = max(1024, int(context_tokens or 4096))
     prompt_chars = 0
     image_tokens = 0
@@ -189,7 +201,9 @@ def compute_max_tokens(
     est_prompt_tokens = max(1, int(prompt_chars / 3.5) + image_tokens)
     remaining = max(256, ctx - est_prompt_tokens - 128)
 
-    if enable_think:
+    if isinstance(max_tokens_override, int) and max_tokens_override > 0:
+        cap = int(max_tokens_override)
+    elif enable_think:
         cap = 6144 if ctx >= 16384 else (4096 if ctx >= 8192 else 2560)
     else:
         cap = 4096 if ctx >= 16384 else (3072 if ctx >= 8192 else 1536)
@@ -217,10 +231,14 @@ def budget_context(
     search_context: str,
     user_prompt: str,
     max_prompt_chars: int = DEFAULT_PROMPT_CHAR_BUDGET,
+    system_prompt_override: str | None = None,
 ) -> dict[str, object]:
     """Budget system prompt, history, attachments, search snippets, and current prompt together."""
     disclosures: list[str] = []
-    base_sys_prompt = _SEARCH_SYSTEM_PROMPT if (search_context or "").strip() else _BASE_SYSTEM_PROMPT
+    base_sys_prompt = _compose_system_prompt(
+        has_search=bool((search_context or "").strip()),
+        system_prompt_override=system_prompt_override,
+    )
     remaining = max(1_000, max_prompt_chars - len(base_sys_prompt))
 
     clean_prompt = (user_prompt or "").strip()
@@ -313,7 +331,10 @@ def budget_context(
         )
     current_parts.append(clean_prompt)
 
-    active_sys_prompt = _SEARCH_SYSTEM_PROMPT if trimmed_search else _BASE_SYSTEM_PROMPT
+    active_sys_prompt = _compose_system_prompt(
+        has_search=bool(trimmed_search),
+        system_prompt_override=system_prompt_override,
+    )
     sys_msg = {"role": "system", "content": active_sys_prompt}
 
     user_text = "\n\n".join(current_parts)
@@ -469,6 +490,7 @@ def proxy_chat_stream(
     max_tokens: int = 1536,
     payload_override: dict[str, object] | None = None,
     fallback_payload: dict[str, object] | None = None,
+    fallback_payloads: list[tuple[dict[str, object], str]] | None = None,
 ) -> None:
     """Proxy SSE chat completions from active runtime to the browser, handling disconnect/Stop cleanly."""
     primary_payload = payload_override or {
@@ -479,18 +501,36 @@ def proxy_chat_stream(
         "enable_think": bool(enable_think),
         "max_tokens": max_tokens,
     }
+    eff_disclosures = list(disclosures)
+    candidates: list[tuple[dict[str, object], str]] = (
+        list(fallback_payloads)
+        if fallback_payloads is not None
+        else ([(fallback_payload, "")] if fallback_payload is not None else [])
+    )
 
+    upstream = None
     try:
         upstream = _open_chat_upstream(base_url, primary_payload)
     except urllib.error.HTTPError as exc:
-        if exc.code in (400, 422) and fallback_payload is not None:
-            try:
-                upstream = _open_chat_upstream(base_url, fallback_payload)
-            except urllib.error.HTTPError as exc2:
-                err_body = exc2.read().decode("utf-8", errors="replace").strip()
-                raise ChatProxyError(err_body or f"Runtime returned HTTP {exc2.code}") from exc2
-            except (urllib.error.URLError, TimeoutError, OSError) as exc2:
-                raise ChatProxyError(f"Could not reach runtime server: {exc2}") from exc2
+        if exc.code in (400, 422) and candidates:
+            last_exc: urllib.error.HTTPError = exc
+            for cand_payload, cand_note in candidates:
+                try:
+                    upstream = _open_chat_upstream(base_url, cand_payload)
+                    if cand_note and cand_note not in eff_disclosures:
+                        eff_disclosures.append(cand_note)
+                    break
+                except urllib.error.HTTPError as exc2:
+                    last_exc = exc2
+                    if exc2.code in (400, 422):
+                        continue
+                    err_body = exc2.read().decode("utf-8", errors="replace").strip()
+                    raise ChatProxyError(err_body or f"Runtime returned HTTP {exc2.code}") from exc2
+                except (urllib.error.URLError, TimeoutError, OSError) as exc2:
+                    raise ChatProxyError(f"Could not reach runtime server: {exc2}") from exc2
+            if upstream is None:
+                err_body = last_exc.read().decode("utf-8", errors="replace").strip()
+                raise ChatProxyError(err_body or f"Runtime returned HTTP {last_exc.code}") from last_exc
         else:
             err_body = exc.read().decode("utf-8", errors="replace").strip()
             if exc.code == 503:
@@ -508,8 +548,8 @@ def proxy_chat_stream(
     saw_reasoning_field = False
 
     try:
-        if disclosures:
-            _send_sse_event(handler.wfile, "budget", {"disclosures": disclosures})
+        if eff_disclosures:
+            _send_sse_event(handler.wfile, "budget", {"disclosures": eff_disclosures})
 
         for raw_line in upstream:
             line = raw_line.decode("utf-8", errors="replace").strip()

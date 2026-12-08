@@ -517,6 +517,7 @@ th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
 .field input[type="text"],
 .field input[type="password"],
 .field input[type="number"],
+.field textarea,
 .field select {
   font: inherit;
   font-size: 0.86rem;
@@ -528,6 +529,7 @@ th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
   width: 100%;
   max-width: none;
 }
+.field textarea { resize: vertical; }
 .inline-row {
   display: flex;
   align-items: center;

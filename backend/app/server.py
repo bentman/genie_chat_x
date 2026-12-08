@@ -32,7 +32,14 @@ from app.api.models import (
     search_hf_gguf,
 )
 from app.api.search import SearchConfigStore, SearchError, run_search
-from app.runtimes import GgufModelStore, LlamaCppAdapter, RuntimeConfigStore, RuntimeRegistry, suggest_replacement_model
+from app.runtimes import (
+    GgufModelStore,
+    LlamaCppAdapter,
+    ModelProfileStore,
+    RuntimeConfigStore,
+    RuntimeRegistry,
+    suggest_replacement_model,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = REPO_ROOT / "frontend"
@@ -56,6 +63,7 @@ class AppServices:
     pulls: PullJobManager
     conversations: ConversationStore
     search_config: SearchConfigStore
+    profiles: ModelProfileStore
     session_token: str
     port: int
     shutdown_event: threading.Event
@@ -74,6 +82,7 @@ def create_services(
     llama_base_url: str | None = None,
     runtime_config_path: Path | None = None,
     gguf_catalog_path: Path | None = None,
+    model_profiles_path: Path | None = None,
     hf_cache_dir: Path | None = None,
     env_report: dict[str, object] | None = None,
     session_token: str | None = None,
@@ -82,6 +91,7 @@ def create_services(
     manager = GenieXManager(base_url=geniex_base_url) if geniex_base_url else GenieXManager()
     cfg_store = RuntimeConfigStore(path=runtime_config_path)
     gguf_store = GgufModelStore(catalog_path=gguf_catalog_path)
+    profile_store = ModelProfileStore(path=model_profiles_path)
     registry = RuntimeRegistry(
         env_report=env_report,
         config_store=cfg_store,
@@ -96,6 +106,7 @@ def create_services(
         pulls=PullJobManager(),
         conversations=ConversationStore(path=conversations_path),
         search_config=SearchConfigStore(path=search_config_path),
+        profiles=profile_store,
         session_token=session_token or secrets.token_urlsafe(32),
         port=port,
         shutdown_event=threading.Event(),
@@ -280,6 +291,21 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     return
                 self._send_json(HTTPStatus.OK, {"deleted": conv_id})
                 return
+            if parsed.path.startswith("/api/profiles/"):
+                key = urllib.parse.unquote(parsed.path.removeprefix("/api/profiles/"))
+                qs = urllib.parse.parse_qs(parsed.query)
+                scope = (qs.get("scope") or [""])[0].strip().lower()
+                try:
+                    if scope == "model":
+                        res = services.profiles.reset_model(key)
+                    elif scope == "variant" or ":" in key:
+                        res = services.profiles.reset_variant(key)
+                    else:
+                        res = services.profiles.reset_model(key)
+                    self._send_json(HTTPStatus.OK, {**res, "state": services.profiles.get_all()})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def _route_api_get(self, path: str, qs: dict[str, list[str]]) -> None:
@@ -296,9 +322,31 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             if path == "/api/models/installed":
                 active = services.runtimes.get_active()
                 try:
-                    self._send_json(HTTPStatus.OK, {"models": active.list_installed_models()})
+                    installed = active.list_installed_models()
+                    for item in installed:
+                        item["profileSummary"] = services.profiles.summarize(str(item.get("name") or ""))
+                        variants = item.get("variants")
+                        if isinstance(variants, dict):
+                            for prec, vmeta in variants.items():
+                                if not isinstance(vmeta, dict):
+                                    continue
+                                target = str(vmeta.get("id") or f"{item.get('name')}:{prec}")
+                                vmeta["profileSummary"] = services.profiles.summarize(target)
+                    self._send_json(HTTPStatus.OK, {"models": installed})
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+
+            if path == "/api/profiles":
+                self._send_json(HTTPStatus.OK, services.profiles.get_all())
+                return
+
+            if path == "/api/profiles/resolve":
+                model_id = (qs.get("model") or [""])[0]
+                if not model_id.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "model query parameter is required"})
+                    return
+                self._send_json(HTTPStatus.OK, services.profiles.resolve(model_id))
                 return
 
             if path == "/api/models/aihub":
@@ -449,6 +497,41 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
 
+            if path == "/api/profiles":
+                body = self._read_json_body(max_bytes=32_768)
+                if body is None:
+                    return
+                try:
+                    if "useBuiltinPresets" in body and "key" not in body:
+                        state = services.profiles.set_use_builtin_presets(bool(body["useBuiltinPresets"]))
+                        self._send_json(HTTPStatus.OK, {"state": state})
+                        return
+                    key = str(body.get("key") or "").strip()
+                    patch = body.get("profile")
+                    resolved = services.profiles.upsert_profile(key, patch)  # type: ignore[arg-type]
+                    self._send_json(HTTPStatus.OK, {"resolved": resolved, "state": services.profiles.get_all()})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/profiles/reset":
+                body = self._read_json_body(max_bytes=8_192)
+                if body is None:
+                    return
+                target = str(body.get("target") or "").strip()
+                scope = str(body.get("scope") or "variant").strip().lower()
+                try:
+                    if scope == "model":
+                        res = services.profiles.reset_model(target)
+                    elif scope == "variant":
+                        res = services.profiles.reset_variant(target)
+                    else:
+                        raise ValueError("scope must be 'variant' or 'model'.")
+                    self._send_json(HTTPStatus.OK, {**res, "state": services.profiles.get_all()})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path == "/api/models/load":
                 body = self._read_json_body(max_bytes=4_096)
                 if body is None:
@@ -458,8 +541,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "model is required"})
                     return
                 active = services.runtimes.get_active()
+                resolved = services.profiles.resolve(model)
                 try:
-                    res = active.prepare_model(model, env_report=services.environment)
+                    res = active.prepare_model(model, env_report=services.environment, profile=resolved["effective"])
                     self._send_json(HTTPStatus.OK, {"load": res, "status": _build_status_payload(services)})
                 except (ModelActionError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
@@ -668,6 +752,8 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             enable_think = bool(body.get("enableThink", False))
 
             active = services.runtimes.get_active()
+            resolved_profile = services.profiles.resolve(model)
+            eff_profile = resolved_profile["effective"]
             if has_image_attachments(attachments) and active.supports_vision(model) is False:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
@@ -681,12 +767,20 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 return
 
             try:
-                active.prepare_model(model, env_report=services.environment)
+                prep_res = active.prepare_model(
+                    model,
+                    env_report=services.environment,
+                    profile=eff_profile,
+                )
             except (ModelActionError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
                 self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                 return
 
-            ctx_tokens = active.effective_context_tokens(services.environment, model=model)
+            ctx_tokens = active.effective_context_tokens(
+                services.environment,
+                model=model,
+                profile=eff_profile,
+            )
             max_prompt_chars = compute_prompt_char_budget(ctx_tokens, enable_think=enable_think)
             budgeted = budget_context(
                 history=history,
@@ -694,11 +788,13 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 search_context=search_context,
                 user_prompt=prompt,
                 max_prompt_chars=max_prompt_chars,
+                system_prompt_override=eff_profile.get("systemPrompt"),
             )
             max_tokens = compute_max_tokens(
                 context_tokens=ctx_tokens,
                 api_messages=budgeted["apiMessages"],
                 enable_think=enable_think,
+                max_tokens_override=eff_profile.get("maxTokens"),
             )
             req_info = active.build_chat_request(
                 model=model,
@@ -706,7 +802,16 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 enable_think=enable_think,
                 max_tokens=max_tokens,
                 context_tokens=ctx_tokens,
+                profile=eff_profile,
             )
+            combined_disclosures: list[str] = []
+            for d in [
+                *(prep_res.get("disclosures") or []),
+                *(budgeted["disclosures"] or []),
+                *(req_info.get("disclosures") or []),
+            ]:
+                if isinstance(d, str) and d and d not in combined_disclosures:
+                    combined_disclosures.append(d)
             try:
                 proxy_chat_stream(
                     self,
@@ -714,10 +819,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     model=model,
                     api_messages=budgeted["apiMessages"],
                     enable_think=enable_think,
-                    disclosures=budgeted["disclosures"],
+                    disclosures=combined_disclosures,
                     max_tokens=max_tokens,
                     payload_override=req_info["payload"],
                     fallback_payload=req_info.get("fallbackPayload"),
+                    fallback_payloads=req_info.get("fallbackPayloads"),
                 )
             except ChatProxyError as exc:
                 self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})

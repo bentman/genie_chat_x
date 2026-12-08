@@ -124,8 +124,94 @@
       </div>
 
       <div class="card">
-        <h3 id="installedHeading">Installed Models</h3>
+        <div class="toolbar-row" style="justify-content:space-between">
+          <h3 id="installedHeading">Installed Models</h3>
+          <label class="toggle" title="Apply built-in publisher-documented family presets">
+            <input type="checkbox" id="useBuiltinPresetsToggle" checked />
+            <span>Use built-in presets</span>
+          </label>
+        </div>
         <div id="installedList" class="table-wrap"></div>
+      </div>
+
+      <div class="card hidden" id="profileEditorCard">
+        <div class="models-header">
+          <div>
+            <h3 id="profileEditorTitle">Model Profile</h3>
+            <p class="subtitle" id="profileEditorMeta"></p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="closeProfileBtn" type="button">Close</button>
+        </div>
+        <form class="runtime-config-form" id="profileEditorForm">
+          <div class="form-grid">
+            <label class="field">
+              <span>Edit Scope</span>
+              <select id="profScopeSelect"></select>
+            </label>
+            <div class="field">
+              <span>Matched Preset &amp; Source</span>
+              <div class="subtitle" id="profPresetInfo">None</div>
+            </div>
+          </div>
+          <label class="field">
+            <span>Custom System Prompt (optional; search &amp; attachment instructions preserved)</span>
+            <textarea id="profSystemPrompt" rows="2" placeholder="Inherit default local assistant prompt"></textarea>
+          </label>
+          <div class="form-grid">
+            <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" max="131072" step="1024" placeholder="Inherit" /></label>
+            <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" max="32768" step="128" placeholder="Inherit" /></label>
+            <label class="field"><span>Temperature</span><input type="number" id="profTemperature" min="0" max="2" step="0.05" placeholder="Inherit" /></label>
+            <label class="field"><span>Top P</span><input type="number" id="profTopP" min="0" max="1" step="0.05" placeholder="Inherit" /></label>
+            <label class="field"><span>Top K</span><input type="number" id="profTopK" min="0" max="500" step="1" placeholder="Inherit" /></label>
+            <label class="field"><span>Min P</span><input type="number" id="profMinP" min="0" max="1" step="0.01" placeholder="Inherit" /></label>
+            <label class="field"><span>Repeat Penalty</span><input type="number" id="profRepeatPenalty" min="0.5" max="2" step="0.05" placeholder="Inherit" /></label>
+            <label class="field"><span>Presence Penalty</span><input type="number" id="profPresencePenalty" min="-2" max="2" step="0.1" placeholder="Inherit" /></label>
+            <label class="field"><span>Think Support</span>
+              <select id="profThinkSupported">
+                <option value="">Inherit / Unknown</option>
+                <option value="true">Supported</option>
+                <option value="false">Unsupported</option>
+              </select>
+            </label>
+            <label class="field"><span>Default Think State</span>
+              <select id="profThinkDefault">
+                <option value="">Inherit</option>
+                <option value="false">Off</option>
+                <option value="true">On</option>
+              </select>
+            </label>
+            <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" max="32768" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
+            <label class="field" id="profGpuLayersField"><span>GPU Layers (-ngl)</span><input type="number" id="profGpuLayers" min="0" max="999" step="1" placeholder="Inherit auto-fit" /></label>
+            <label class="field" id="profFlashAttnField"><span>Flash Attention (-fa)</span>
+              <select id="profFlashAttn">
+                <option value="">Inherit</option>
+                <option value="auto">auto</option>
+                <option value="on">on</option>
+                <option value="off">off</option>
+              </select>
+            </label>
+            <label class="field" id="profKvKField"><span>KV Cache Type K (-ctk)</span>
+              <select id="profKvK">
+                <option value="">Inherit (f16)</option>
+                <option value="f16">f16</option>
+                <option value="q8_0">q8_0</option>
+              </select>
+            </label>
+            <label class="field" id="profKvVField"><span>KV Cache Type V (-ctv)</span>
+              <select id="profKvV">
+                <option value="">Inherit (f16)</option>
+                <option value="f16">f16</option>
+                <option value="q8_0">q8_0 (requires Flash Attn)</option>
+              </select>
+            </label>
+          </div>
+          <div class="inline-row" style="flex-wrap:wrap">
+            <button class="btn btn-primary btn-sm" id="saveProfileBtn" type="submit">Save Profile</button>
+            <button class="btn btn-secondary btn-sm" id="resetVariantProfileBtn" type="button">Reset Variant</button>
+            <button class="btn btn-danger btn-sm" id="resetModelProfileBtn" type="button">Reset Whole Model</button>
+            <span class="subtitle" id="profileSaveStatus"></span>
+          </div>
+        </form>
       </div>
 
       <details class="card env-card" id="envDetails">

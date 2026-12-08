@@ -11,18 +11,22 @@ from app.runtimes.llamacpp_adapter import (
     read_gguf_metadata,
     remove_hf_cached_model,
 )
+from app.runtimes.profiles import ModelProfileStore, load_builtin_presets, match_builtin_preset
 from app.runtimes.registry import RuntimeConfigStore, RuntimeRegistry, suggest_replacement_model
 
 __all__ = [
     "GenieXAdapter",
     "GgufModelStore",
     "LlamaCppAdapter",
+    "ModelProfileStore",
     "RuntimeAdapter",
     "RuntimeCapabilities",
     "RuntimeConfigStore",
     "RuntimeRegistry",
     "inspect_hf_cache_entry",
     "list_hf_cached_models",
+    "load_builtin_presets",
+    "match_builtin_preset",
     "parse_llama_cache_list",
     "read_gguf_metadata",
     "remove_hf_cached_model",

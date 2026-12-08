@@ -148,6 +148,8 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                     is_target = is_arch_str or (
                         key.endswith(".block_count")
                         or key.endswith(".attention.head_count_kv")
+                        or key.endswith(".attention.key_length")
+                        or key.endswith(".attention.value_length")
                         or key.endswith(".context_length")
                     )
                     val = _skip_gguf_value(
@@ -161,7 +163,13 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         arch_now = str(raw_meta.get("general.architecture") or "").strip()
                         if arch_now and all(
                             f"{arch_now}.{s}" in raw_meta
-                            for s in ("block_count", "attention.head_count_kv", "context_length")
+                            for s in (
+                                "block_count",
+                                "attention.head_count_kv",
+                                "attention.key_length",
+                                "attention.value_length",
+                                "context_length",
+                            )
                         ):
                             break
             except (OSError, EOFError, ValueError, struct.error):
@@ -177,6 +185,8 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
         for suffix, field in (
             ("block_count", "blockCount"),
             ("attention.head_count_kv", "headCountKv"),
+            ("attention.key_length", "headDimK"),
+            ("attention.value_length", "headDimV"),
             ("context_length", "contextLength"),
         ):
             val = raw_meta.get(f"{arch}.{suffix}")
@@ -686,10 +696,14 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._stderr_tail: deque[str] = deque(maxlen=40)
         self._loaded_model: str | None = None
         self._active_ctx_len: int | None = None
+        self._loaded_launch_signature: tuple[Any, ...] | None = None
         self._load_state: str = "idle"
         self._last_error: str | None = None
         self._supports_reasoning_flag: bool | None = None
         self._supports_reasoning_budget: bool | None = None
+        self._supports_flash_attn: bool | None = None
+        self._supports_kv_type_k: bool | None = None
+        self._supports_kv_type_v: bool | None = None
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -820,9 +834,16 @@ class LlamaCppAdapter(RuntimeAdapter):
             "capabilities": self.capabilities().to_dict(),
         }
 
-    def _supports_reasoning_format(self, binary: str) -> bool:
-        if self._supports_reasoning_flag is not None:
-            return self._supports_reasoning_flag
+    def _probe_cli_flags(self, binary: str) -> None:
+        if None not in (
+            self._supports_reasoning_flag,
+            self._supports_reasoning_budget,
+            self._supports_flash_attn,
+            self._supports_kv_type_k,
+            self._supports_kv_type_v,
+        ):
+            return
+        help_text = ""
         try:
             proc = subprocess.run(
                 [*llama_server_command_prefix(binary), "--help"],
@@ -835,12 +856,124 @@ class LlamaCppAdapter(RuntimeAdapter):
                 check=False,
             )
             help_text = proc.stdout or ""
-            self._supports_reasoning_flag = "--reasoning-format" in help_text
-            self._supports_reasoning_budget = "--reasoning-budget" in help_text
         except (OSError, subprocess.SubprocessError):
-            self._supports_reasoning_flag = False
-            self._supports_reasoning_budget = False
-        return self._supports_reasoning_flag
+            help_text = ""
+        if self._supports_reasoning_flag is None:
+            self._supports_reasoning_flag = "--reasoning-format" in help_text
+        if self._supports_reasoning_budget is None:
+            self._supports_reasoning_budget = "--reasoning-budget" in help_text
+        if self._supports_flash_attn is None:
+            self._supports_flash_attn = "--flash-attn" in help_text
+        if self._supports_kv_type_k is None:
+            self._supports_kv_type_k = "--cache-type-k" in help_text
+        if self._supports_kv_type_v is None:
+            self._supports_kv_type_v = "--cache-type-v" in help_text
+
+    def _supports_reasoning_format(self, binary: str) -> bool:
+        self._probe_cli_flags(binary)
+        return bool(self._supports_reasoning_flag)
+
+    def _resolve_launch_flags(
+        self,
+        binary: str,
+        ctx_len: int,
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[list[str], tuple[Any, ...], list[str]]:
+        self._probe_cli_flags(binary)
+        extra: list[str] = []
+        disclosures: list[str] = []
+
+        think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+
+        think_supported = think_cfg.get("supported")
+        prof_budget = think_cfg.get("reasoningBudget")
+        reasoning_fmt_eff: str | None = None
+        reasoning_budget_eff: int | None = None
+
+        if self._supports_reasoning_flag:
+            if think_supported is False:
+                reasoning_fmt_eff = "none"
+                extra.extend(["--reasoning-format", "none"])
+                if isinstance(prof_budget, int):
+                    disclosures.append(
+                        f"reasoningBudget ({prof_budget}) ignored because Think is unsupported for this model."
+                    )
+            else:
+                reasoning_fmt_eff = "auto"
+                extra.extend(["--reasoning-format", "auto"])
+                if self._supports_reasoning_budget:
+                    think_budget = (
+                        int(prof_budget)
+                        if isinstance(prof_budget, int)
+                        else (3072 if ctx_len >= 16384 else (2048 if ctx_len >= 8192 else 1280))
+                    )
+                    reasoning_budget_eff = think_budget
+                    extra.extend(["--reasoning-budget", str(think_budget)])
+                elif isinstance(prof_budget, int):
+                    disclosures.append(
+                        f"Installed llama.exe does not support --reasoning-budget; custom budget ({prof_budget}) was not applied."
+                    )
+        elif isinstance(prof_budget, int):
+            disclosures.append(
+                f"Installed llama.exe does not support --reasoning-budget; custom budget ({prof_budget}) was not applied."
+            )
+
+        flash_cfg = llama_cfg.get("flashAttn")
+        kv_k_cfg = llama_cfg.get("kvCacheTypeK")
+        kv_v_cfg = llama_cfg.get("kvCacheTypeV")
+        flash_eff: str | None = None
+        kv_k_eff: str | None = None
+        kv_v_eff: str | None = None
+
+        kv_v_to_apply = kv_v_cfg if kv_v_cfg in ("f16", "q8_0") else None
+        if kv_v_to_apply == "q8_0" and flash_cfg == "off":
+            disclosures.append(
+                "KV cache V quantization (q8_0) requires Flash Attention; skipped because flashAttn is 'off'."
+            )
+            kv_v_to_apply = None
+
+        if kv_v_to_apply == "q8_0" and flash_cfg in (None, "auto"):
+            if self._supports_flash_attn:
+                flash_to_apply: str | None = "on"
+            else:
+                disclosures.append(
+                    "Installed llama.exe does not support --flash-attn; skipped kvCacheTypeV='q8_0'."
+                )
+                flash_to_apply = None
+                kv_v_to_apply = None
+        else:
+            flash_to_apply = flash_cfg if flash_cfg in ("on", "off") else None
+
+        if flash_to_apply:
+            if self._supports_flash_attn:
+                extra.extend(["-fa", flash_to_apply])
+                flash_eff = flash_to_apply
+            else:
+                disclosures.append(
+                    f"Installed llama.exe does not support --flash-attn; flashAttn='{flash_to_apply}' was not applied."
+                )
+
+        if kv_k_cfg in ("f16", "q8_0"):
+            if self._supports_kv_type_k:
+                extra.extend(["-ctk", str(kv_k_cfg)])
+                kv_k_eff = str(kv_k_cfg)
+            else:
+                disclosures.append(
+                    f"Installed llama.exe does not support --cache-type-k; kvCacheTypeK='{kv_k_cfg}' was not applied."
+                )
+
+        if kv_v_to_apply:
+            if self._supports_kv_type_v:
+                extra.extend(["-ctv", str(kv_v_to_apply)])
+                kv_v_eff = str(kv_v_to_apply)
+            else:
+                disclosures.append(
+                    f"Installed llama.exe does not support --cache-type-v; kvCacheTypeV='{kv_v_to_apply}' was not applied."
+                )
+
+        sig_part = (reasoning_fmt_eff, reasoning_budget_eff, flash_eff, kv_k_eff, kv_v_eff)
+        return extra, sig_part, disclosures
 
     def _build_launch_command(
         self,
@@ -853,6 +986,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         gpu_layers: int,
         threads: int,
         model: str,
+        profile: dict[str, Any] | None = None,
     ) -> list[str]:
         cmd = llama_server_command_prefix(binary)
         if entry.get("source") == "hf_cache":
@@ -878,12 +1012,8 @@ class LlamaCppAdapter(RuntimeAdapter):
                 model,
             ]
         )
-        if self._supports_reasoning_format(binary):
-            cmd.extend(["--reasoning-format", "auto"])
-            if self._supports_reasoning_budget:
-                # Cap thinking so small reasoning models always leave headroom to emit a final reply.
-                think_budget = 3072 if ctx_len >= 16384 else (2048 if ctx_len >= 8192 else 1280)
-                cmd.extend(["--reasoning-budget", str(think_budget)])
+        extra, _, _ = self._resolve_launch_flags(binary, ctx_len, profile)
+        cmd.extend(extra)
         return cmd
 
     def _drain_stderr(self, pipe: Any) -> None:
@@ -904,17 +1034,30 @@ class LlamaCppAdapter(RuntimeAdapter):
         self,
         entry: dict[str, Any],
         env_report: dict[str, Any] | None,
-    ) -> tuple[int, int, int]:
-        """Compute (ctx_len, gpu_layers, threads) from hardware and GGUF size/metadata."""
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[int, int, int, list[str]]:
+        """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile."""
+        disclosures: list[str] = []
         mem = (env_report or {}).get("memory") or get_memory_info()
         gpus = (env_report or {}).get("gpus") or []
         nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
         rec = (env_report or {}).get("recommendation") or {}
-        default_ctx = int(self.context_override or rec.get("recommendedContext") or 4096)
+
+        prof_ctx = profile.get("contextSize") if isinstance(profile, dict) else None
+        has_prof_ctx = isinstance(prof_ctx, int) and prof_ctx > 0
+        default_ctx = int(prof_ctx) if has_prof_ctx else int(self.context_override or rec.get("recommendedContext") or 4096)
+
         meta = entry.get("ggufMeta") or {}
         if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0:
-            default_ctx = min(default_ctx, int(meta["contextLength"]))
+            max_model_ctx = int(meta["contextLength"])
+            if default_ctx > max_model_ctx:
+                if has_prof_ctx:
+                    disclosures.append(
+                        f"Profile contextSize ({default_ctx}) exceeded model maximum ({max_model_ctx}); clamped to {max_model_ctx}."
+                    )
+                default_ctx = max_model_ctx
 
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
         fit = estimate_llama_fit(
             int(entry.get("sizeBytes") or 0),
             runtime_id=self.runtime_id,
@@ -926,15 +1069,36 @@ class LlamaCppAdapter(RuntimeAdapter):
             model_name=str(entry.get("name") or ""),
             quant=str(entry.get("precision") or ""),
             layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
+            architecture=str(meta.get("architecture") or ""),
+            head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
+            head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
+            head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
+            kv_type_k=llama_cfg.get("kvCacheTypeK"),
+            kv_type_v=llama_cfg.get("kvCacheTypeV"),
         )
 
-        ctx_len = int(self.context_override or fit.get("recommendedContext") or default_ctx)
-        gpu_layers = 0 if self.mode == "cpu" else int(fit.get("recommendedGpuLayers") or 0)
+        if has_prof_ctx or self.context_override:
+            ctx_len = default_ctx
+        else:
+            ctx_len = int(fit.get("recommendedContext") or default_ctx)
+
+        prof_ngl = llama_cfg.get("gpuLayers")
+        if self.mode == "cpu":
+            gpu_layers = 0
+            if isinstance(prof_ngl, int) and prof_ngl > 0:
+                disclosures.append(
+                    f"Profile llama.gpuLayers ({prof_ngl}) ignored on CPU runtime (using 0 GPU layers)."
+                )
+        elif isinstance(prof_ngl, int):
+            gpu_layers = prof_ngl
+        else:
+            gpu_layers = int(fit.get("recommendedGpuLayers") or 0)
+
         cpu_info = (env_report or {}).get("cpu") or {}
         physical = cpu_info.get("physicalCores")
         logical = int(cpu_info.get("logicalCores") or os.cpu_count() or 4)
         threads = int(physical) if isinstance(physical, int) and physical > 0 else max(2, min(16, logical // 2 or 2))
-        return ctx_len, gpu_layers, threads
+        return ctx_len, gpu_layers, threads, disclosures
 
     def _format_launch_error(self, code: int | None) -> str:
         tail = " | ".join(list(self._stderr_tail)[-8:])
@@ -980,12 +1144,34 @@ class LlamaCppAdapter(RuntimeAdapter):
         self.prepare_model(model, env_report=env_report)
         return self.get_status(env_report)
 
+    def _describe_unapplied_external_launch_settings(self, profile: dict[str, Any] | None) -> list[str]:
+        if not isinstance(profile, dict):
+            return []
+        unapplied: list[str] = []
+        if profile.get("contextSize") is not None:
+            unapplied.append("contextSize")
+        think_cfg = profile.get("think") if isinstance(profile.get("think"), dict) else {}
+        if think_cfg.get("reasoningBudget") is not None:
+            unapplied.append("reasoningBudget")
+        llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
+        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV"):
+            if llama_cfg.get(field) is not None:
+                unapplied.append(field)
+        if not unapplied:
+            return []
+        return [
+            "Using externally running llama server (never restarted); profile launch settings not applied: "
+            + ", ".join(unapplied)
+            + "."
+        ]
+
     def prepare_model(
         self,
         model: str,
         *,
         env_report: dict[str, Any] | None = None,
         wait_seconds: float = 60.0,
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally)."""
         reachable, ready, external_models = self._probe_health()
@@ -997,10 +1183,8 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "model": external_models[0] if external_models else model,
                 "externalServer": True,
                 "switched": False,
+                "disclosures": self._describe_unapplied_external_launch_settings(profile),
             }
-
-        if self.is_owned_running() and self._loaded_model == model and ready:
-            return {"ready": True, "model": model, "switched": False}
 
         entry = self._lookup_entry(model)
         if not entry:
@@ -1014,23 +1198,56 @@ class LlamaCppAdapter(RuntimeAdapter):
             rt_reason = ((env_report or {}).get("runtimes") or {}).get(self.runtime_id, {}).get("reason")
             raise FileNotFoundError(rt_reason or f"Compatible llama.exe for {self.runtime_id} was not found.")
 
+        ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(
+            entry,
+            env_report,
+            profile=profile,
+        )
+        extra_flags, sig_part, flag_disclosures = self._resolve_launch_flags(binary, ctx_len, profile=profile)
+        launch_disclosures = [*param_disclosures, *flag_disclosures]
+        launch_sig = (model, ctx_len, gpu_layers, sig_part)
+
+        if self.is_owned_running() and self._loaded_launch_signature == launch_sig and ready:
+            return {
+                "ready": True,
+                "model": model,
+                "switched": False,
+                "contextLength": ctx_len,
+                "gpuLayers": gpu_layers,
+                "disclosures": launch_disclosures,
+            }
+
         self.stop_owned()
 
         parsed = urllib.parse.urlsplit(self.base_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 18182
-        ctx_len, gpu_layers, threads = self._compute_launch_params(entry, env_report)
 
-        cmd = self._build_launch_command(
-            binary=binary,
-            entry=entry,
-            host=host,
-            port=port,
-            ctx_len=ctx_len,
-            gpu_layers=gpu_layers,
-            threads=threads,
-            model=model,
+        cmd = llama_server_command_prefix(binary)
+        if entry.get("source") == "hf_cache":
+            cmd.extend(["-hf", model, "--offline"])
+        else:
+            cmd.extend(["-m", str(entry["entryPath"])])
+            mmproj = entry.get("mmprojPath")
+            if mmproj and Path(str(mmproj)).is_file():
+                cmd.extend(["--mmproj", str(mmproj)])
+        cmd.extend(
+            [
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "-c",
+                str(ctx_len),
+                "-ngl",
+                str(gpu_layers),
+                "-t",
+                str(threads),
+                "--alias",
+                model,
+            ]
         )
+        cmd.extend(extra_flags)
 
         self._stderr_tail.clear()
         self._last_error = None
@@ -1062,6 +1279,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             if r_reach and r_ready:
                 self._loaded_model = model
                 self._active_ctx_len = ctx_len
+                self._loaded_launch_signature = launch_sig
                 self._load_state = "ready"
                 return {
                     "ready": True,
@@ -1069,6 +1287,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     "switched": True,
                     "contextLength": ctx_len,
                     "gpuLayers": gpu_layers,
+                    "disclosures": launch_disclosures,
                 }
             if proc.poll() is not None:
                 err = self._format_launch_error(proc.returncode)
@@ -1098,6 +1317,7 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         self._loaded_model = None
         self._active_ctx_len = None
+        self._loaded_launch_signature = None
         if self._load_state != "error":
             self._load_state = "idle"
         return {"stopped": True}
@@ -1220,20 +1440,65 @@ class LlamaCppAdapter(RuntimeAdapter):
         enable_think: bool,
         max_tokens: int,
         context_tokens: int | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        disclosures: list[str] = []
+        think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
+        think_supported = think_cfg.get("supported")
+        if think_supported is False:
+            eff_think = False
+            include_think_kwarg = False
+            if enable_think:
+                disclosures.append("Thinking is unsupported for this model per profile; sent without thinking mode.")
+        else:
+            eff_think = bool(enable_think)
+            include_think_kwarg = True
+
+        active_sampling: dict[str, Any] = {}
+        raw_sampling = profile.get("sampling") if isinstance(profile, dict) else None
+        if isinstance(raw_sampling, dict):
+            for k, v in raw_sampling.items():
+                if v is not None:
+                    active_sampling[k] = v
+        if eff_think and isinstance(think_cfg.get("thinkSampling"), dict):
+            for k, v in think_cfg["thinkSampling"].items():
+                if v is not None:
+                    active_sampling[k] = v
+
         base_payload: dict[str, Any] = {
             "model": model,
             "messages": api_messages,
             "stream": True,
             "max_tokens": max_tokens,
+            **active_sampling,
         }
         primary_payload = dict(base_payload)
-        primary_payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_think)}
+        if include_think_kwarg:
+            primary_payload["chat_template_kwargs"] = {"enable_thinking": eff_think}
         primary_payload["stream_options"] = {"include_usage": True}
+
+        fallback_pairs: list[tuple[dict[str, Any], str]] = [
+            (base_payload, ""),
+        ]
+        llama_only = ("top_k", "min_p", "repeat_penalty")
+        dropped_ext = [k for k in llama_only if k in base_payload]
+        if dropped_ext:
+            openai_safe = {k: v for k, v in base_payload.items() if k not in llama_only}
+            fallback_pairs.append(
+                (
+                    openai_safe,
+                    "Upstream server rejected extended sampling parameters ("
+                    + ", ".join(dropped_ext)
+                    + "); retried preserving standard sampling parameters.",
+                )
+            )
+
         return {
             "baseUrl": self.base_url,
             "payload": primary_payload,
             "fallbackPayload": base_payload,
+            "fallbackPayloads": fallback_pairs,
+            "disclosures": disclosures,
         }
 
     def effective_context_tokens(
@@ -1241,12 +1506,15 @@ class LlamaCppAdapter(RuntimeAdapter):
         env_report: dict[str, Any] | None = None,
         *,
         model: str | None = None,
+        profile: dict[str, Any] | None = None,
     ) -> int:
         live_ctx = self._probe_live_context()
         if live_ctx is not None:
             return live_ctx
         if self._active_ctx_len:
             return self._active_ctx_len
+        if isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0:
+            return int(profile["contextSize"])
         if self.context_override:
             return int(self.context_override)
         rec_ctx = int(((env_report or {}).get("recommendation") or {}).get("recommendedContext") or 4096)

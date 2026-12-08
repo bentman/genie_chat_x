@@ -51,7 +51,40 @@
   const pullBar = document.getElementById('pullBar');
   const pullMsg = document.getElementById('pullMsg');
   const installedHeading = document.getElementById('installedHeading');
+  const useBuiltinPresetsToggle = document.getElementById('useBuiltinPresetsToggle');
   const installedList = document.getElementById('installedList');
+  const profileEditorCard = document.getElementById('profileEditorCard');
+  const profileEditorTitle = document.getElementById('profileEditorTitle');
+  const profileEditorMeta = document.getElementById('profileEditorMeta');
+  const closeProfileBtn = document.getElementById('closeProfileBtn');
+  const profileEditorForm = document.getElementById('profileEditorForm');
+  const profScopeSelect = document.getElementById('profScopeSelect');
+  const profPresetInfo = document.getElementById('profPresetInfo');
+  const profSystemPrompt = document.getElementById('profSystemPrompt');
+  const profContextSize = document.getElementById('profContextSize');
+  const profMaxTokens = document.getElementById('profMaxTokens');
+  const profTemperature = document.getElementById('profTemperature');
+  const profTopP = document.getElementById('profTopP');
+  const profTopK = document.getElementById('profTopK');
+  const profMinP = document.getElementById('profMinP');
+  const profRepeatPenalty = document.getElementById('profRepeatPenalty');
+  const profPresencePenalty = document.getElementById('profPresencePenalty');
+  const profThinkSupported = document.getElementById('profThinkSupported');
+  const profThinkDefault = document.getElementById('profThinkDefault');
+  const profReasoningBudgetField = document.getElementById('profReasoningBudgetField');
+  const profReasoningBudget = document.getElementById('profReasoningBudget');
+  const profGpuLayersField = document.getElementById('profGpuLayersField');
+  const profGpuLayers = document.getElementById('profGpuLayers');
+  const profFlashAttnField = document.getElementById('profFlashAttnField');
+  const profFlashAttn = document.getElementById('profFlashAttn');
+  const profKvKField = document.getElementById('profKvKField');
+  const profKvK = document.getElementById('profKvK');
+  const profKvVField = document.getElementById('profKvVField');
+  const profKvV = document.getElementById('profKvV');
+  const saveProfileBtn = document.getElementById('saveProfileBtn');
+  const resetVariantProfileBtn = document.getElementById('resetVariantProfileBtn');
+  const resetModelProfileBtn = document.getElementById('resetModelProfileBtn');
+  const profileSaveStatus = document.getElementById('profileSaveStatus');
   const envDetails = document.getElementById('envDetails');
   const envSummaryBadge = document.getElementById('envSummaryBadge');
   const envContent = document.getElementById('envContent');
@@ -112,6 +145,10 @@
   let activePullTimer = null;
   let currentStatus = null;
   let currentHubTab = 'aihub';
+  let installedSummaryById = {};
+  let editingProfileTarget = null;
+  let editingResolved = null;
+  const sessionThinkManualByModel = {};
 
   async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -839,6 +876,7 @@
         }
         modelSelect.disabled = false;
       }
+      applyModelThinkState(modelSelect.value);
     } catch (err) {
       statusDot.classList.remove('online');
       statusDot.classList.add('offline');
@@ -1082,8 +1120,154 @@
     return 'badge';
   }
 
+  function applyModelThinkState(modelId) {
+    const label = thinkToggle.closest('label');
+    const summary = modelId ? installedSummaryById[modelId] : null;
+    if (summary && summary.thinkSupported === false) {
+      thinkToggle.checked = false;
+      thinkToggle.disabled = true;
+      if (label) label.title = 'Thinking is unsupported for this model (per model profile).';
+      return;
+    }
+    thinkToggle.disabled = false;
+    if (label) label.title = 'Show model reasoning when supported';
+    if (modelId && !sessionThinkManualByModel[modelId] && summary && summary.thinkDefaultEnabled) {
+      thinkToggle.checked = true;
+    } else {
+      thinkToggle.checked = localStorage.getItem(THINK_KEY) === 'true';
+    }
+  }
+
+  function _readInheritedLayer(resolved, selectedScope) {
+    const isVariant = Boolean(resolved.variantKey && selectedScope === resolved.variantKey);
+    const layer = isVariant ? (resolved.variantProfile || {}) : (resolved.baseProfile || {});
+    const presetProf = (resolved.preset && resolved.preset.profile) || {};
+    const baseProf = resolved.baseProfile || {};
+    const inherited = {};
+    const mergeIn = (src) => {
+      if (!src || typeof src !== 'object') return;
+      for (const [k, v] of Object.entries(src)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          inherited[k] = { ...(inherited[k] || {}), ...v };
+        } else if (v != null) {
+          inherited[k] = v;
+        }
+      }
+    };
+    mergeIn(presetProf);
+    if (isVariant) mergeIn(baseProf);
+    return { layer, inherited, isVariant };
+  }
+
+  function populateProfileFormFromResolved(resolved) {
+    editingResolved = resolved;
+    const isGeniex = currentStatus && currentStatus.activeRuntime === 'geniex';
+    for (const el of [profReasoningBudgetField, profGpuLayersField, profFlashAttnField, profKvKField, profKvVField]) {
+      el.classList.toggle('hidden', isGeniex);
+    }
+
+    profileEditorTitle.textContent = `Profile — ${resolved.model || resolved.baseRepo}`;
+    const layers = (resolved.sources || []).map((s) => (s.kind === 'preset' ? `Preset: ${s.name}` : (s.kind === 'base' ? 'Base Override' : 'Variant Override')));
+    profileEditorMeta.textContent = layers.length ? `Active layers: ${layers.join(' → ')}` : 'Using runtime defaults (no preset or overrides)';
+
+    profPresetInfo.innerHTML = '';
+    if (resolved.preset) {
+      const span = document.createElement('span');
+      span.textContent = `${resolved.preset.name} `;
+      profPresetInfo.appendChild(span);
+      if (resolved.preset.sourceUrl && resolved.preset.sourceUrl.startsWith('https://')) {
+        const a = document.createElement('a');
+        a.href = resolved.preset.sourceUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = '(publisher card)';
+        profPresetInfo.appendChild(a);
+      }
+    } else {
+      profPresetInfo.textContent = resolved.useBuiltinPresets ? 'No built-in preset matched' : 'Built-in presets disabled';
+    }
+
+    const prevScope = profScopeSelect.value;
+    profScopeSelect.innerHTML = '';
+    if (resolved.variantKey) {
+      const optV = document.createElement('option');
+      optV.value = resolved.variantKey;
+      optV.textContent = `This variant only (${resolved.variantKey})`;
+      profScopeSelect.appendChild(optV);
+    }
+    if (resolved.baseRepo) {
+      const optB = document.createElement('option');
+      optB.value = resolved.baseRepo;
+      optB.textContent = `All variants (${resolved.baseRepo})`;
+      profScopeSelect.appendChild(optB);
+    }
+    if (prevScope && [...profScopeSelect.options].some((o) => o.value === prevScope)) {
+      profScopeSelect.value = prevScope;
+    }
+
+    renderProfileInputsForScope();
+    resetVariantProfileBtn.disabled = !resolved.variantKey || !resolved.hasVariantCustom;
+    resetModelProfileBtn.disabled = !resolved.hasCustom;
+  }
+
+  function renderProfileInputsForScope() {
+    if (!editingResolved) return;
+    const { layer, inherited } = _readInheritedLayer(editingResolved, profScopeSelect.value);
+    const lSamp = layer.sampling || {};
+    const iSamp = inherited.sampling || {};
+    const lThink = layer.think || {};
+    const iThink = inherited.think || {};
+    const lLlama = layer.llama || {};
+    const iLlama = inherited.llama || {};
+
+    const numVal = (v) => (v == null ? '' : String(v));
+    const phVal = (v, fallback = 'Inherit') => (v == null ? fallback : `Inherit (${v})`);
+
+    profSystemPrompt.value = layer.systemPrompt || '';
+    profSystemPrompt.placeholder = inherited.systemPrompt ? `Inherit (${String(inherited.systemPrompt).slice(0, 60)}…)` : 'Inherit default local assistant prompt';
+    profContextSize.value = numVal(layer.contextSize);
+    profContextSize.placeholder = phVal(inherited.contextSize);
+    profMaxTokens.value = numVal(layer.maxTokens);
+    profMaxTokens.placeholder = phVal(inherited.maxTokens);
+    profTemperature.value = numVal(lSamp.temperature);
+    profTemperature.placeholder = phVal(iSamp.temperature);
+    profTopP.value = numVal(lSamp.top_p);
+    profTopP.placeholder = phVal(iSamp.top_p);
+    profTopK.value = numVal(lSamp.top_k);
+    profTopK.placeholder = phVal(iSamp.top_k);
+    profMinP.value = numVal(lSamp.min_p);
+    profMinP.placeholder = phVal(iSamp.min_p);
+    profRepeatPenalty.value = numVal(lSamp.repeat_penalty);
+    profRepeatPenalty.placeholder = phVal(iSamp.repeat_penalty);
+    profPresencePenalty.value = numVal(lSamp.presence_penalty);
+    profPresencePenalty.placeholder = phVal(iSamp.presence_penalty);
+
+    profThinkSupported.value = lThink.supported === true ? 'true' : (lThink.supported === false ? 'false' : '');
+    profThinkDefault.value = lThink.defaultEnabled === true ? 'true' : (lThink.defaultEnabled === false ? 'false' : '');
+    profReasoningBudget.value = numVal(lThink.reasoningBudget);
+    profReasoningBudget.placeholder = phVal(iThink.reasoningBudget, 'Inherit (-1 = unrestricted)');
+
+    profGpuLayers.value = numVal(lLlama.gpuLayers);
+    profGpuLayers.placeholder = phVal(iLlama.gpuLayers, 'Inherit auto-fit');
+    profFlashAttn.value = lLlama.flashAttn || '';
+    profKvK.value = lLlama.kvCacheTypeK || '';
+    profKvV.value = lLlama.kvCacheTypeV || '';
+  }
+
+  async function openProfileEditor(target) {
+    editingProfileTarget = target;
+    profileSaveStatus.textContent = '';
+    profScopeSelect.innerHTML = '';
+    const resolved = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(target)}`);
+    useBuiltinPresetsToggle.checked = Boolean(resolved.useBuiltinPresets);
+    populateProfileFormFromResolved(resolved);
+    profileEditorCard.classList.remove('hidden');
+    profileEditorCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   function renderInstalledTable(models) {
     installedList.innerHTML = '';
+    installedSummaryById = {};
     if (!models.length) {
       installedList.textContent = 'No models installed yet.';
       return;
@@ -1111,6 +1295,8 @@
         const variantMeta = (m.variants && m.variants[p]) || {};
         const isExternal = Boolean(variantMeta.external || m.externalModelId);
         const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
+        const summary = variantMeta.profileSummary || m.profileSummary || {};
+        installedSummaryById[target] = summary;
         const isLinked = isLlama && !isExternal && variantMeta.managed === false;
         const isLoaded = isLlama && (currentStatus?.loadedModel === target || isExternal) && currentStatus?.serverRunning;
 
@@ -1135,6 +1321,13 @@
           loadBadge.style.marginRight = '6px';
           tdAct.appendChild(loadBadge);
         }
+        if (summary.hasCustom || summary.presetName) {
+          const profBadge = document.createElement('span');
+          profBadge.className = summary.hasCustom ? 'badge badge-ok' : 'badge';
+          profBadge.textContent = summary.hasCustom ? 'Custom Profile' : summary.presetName;
+          profBadge.style.marginRight = '6px';
+          tdAct.appendChild(profBadge);
+        }
 
         const useBtn = document.createElement('button');
         useBtn.type = 'button';
@@ -1143,10 +1336,20 @@
         useBtn.addEventListener('click', () => {
           modelSelect.value = target;
           localStorage.setItem(modelStorageKey(), target);
+          applyModelThinkState(target);
           switchTab('chat');
         });
 
         tdAct.appendChild(useBtn);
+
+        const profBtn = document.createElement('button');
+        profBtn.type = 'button';
+        profBtn.className = 'btn btn-secondary btn-sm';
+        profBtn.textContent = 'Profile';
+        profBtn.style.marginLeft = '6px';
+        profBtn.addEventListener('click', () => void openProfileEditor(target));
+        tdAct.appendChild(profBtn);
+
         if (!isExternal) {
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
@@ -1546,6 +1749,123 @@
   modelSelect.addEventListener('change', () => {
     localStorage.setItem(modelStorageKey(), modelSelect.value);
     localStorage.setItem(MODEL_KEY, modelSelect.value);
+    applyModelThinkState(modelSelect.value);
+  });
+
+  useBuiltinPresetsToggle.addEventListener('change', async () => {
+    try {
+      await apiJson('/api/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useBuiltinPresets: useBuiltinPresetsToggle.checked }),
+      });
+      await refreshStatusAndInstalled();
+      if (editingProfileTarget && !profileEditorCard.classList.contains('hidden')) {
+        await openProfileEditor(editingProfileTarget);
+      }
+    } catch (err) {
+      showNotice(err.message);
+    }
+  });
+
+  closeProfileBtn.addEventListener('click', () => {
+    profileEditorCard.classList.add('hidden');
+    editingProfileTarget = null;
+  });
+
+  profScopeSelect.addEventListener('change', () => {
+    renderProfileInputsForScope();
+  });
+
+  profileEditorForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const key = profScopeSelect.value;
+    if (!key) return;
+    profileSaveStatus.textContent = 'Saving…';
+    saveProfileBtn.disabled = true;
+    const numOrNull = (el) => (el.value.trim() === '' ? null : Number(el.value.trim()));
+    const boolOrNull = (el) => (el.value === 'true' ? true : (el.value === 'false' ? false : null));
+    const strOrNull = (el) => (el.value.trim() === '' ? null : el.value.trim());
+
+    const patch = {
+      systemPrompt: strOrNull(profSystemPrompt),
+      contextSize: numOrNull(profContextSize),
+      maxTokens: numOrNull(profMaxTokens),
+      sampling: {
+        temperature: numOrNull(profTemperature),
+        top_p: numOrNull(profTopP),
+        top_k: numOrNull(profTopK),
+        min_p: numOrNull(profMinP),
+        repeat_penalty: numOrNull(profRepeatPenalty),
+        presence_penalty: numOrNull(profPresencePenalty),
+      },
+      think: {
+        supported: boolOrNull(profThinkSupported),
+        defaultEnabled: boolOrNull(profThinkDefault),
+        reasoningBudget: profReasoningBudgetField.classList.contains('hidden') ? null : numOrNull(profReasoningBudget),
+      },
+      llama: profGpuLayersField.classList.contains('hidden')
+        ? {}
+        : {
+            gpuLayers: numOrNull(profGpuLayers),
+            flashAttn: strOrNull(profFlashAttn),
+            kvCacheTypeK: strOrNull(profKvK),
+            kvCacheTypeV: strOrNull(profKvV),
+          },
+    };
+    try {
+      await apiJson('/api/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, profile: patch }),
+      });
+      profileSaveStatus.textContent = 'Saved.';
+      await refreshStatusAndInstalled();
+      if (editingProfileTarget) {
+        const refreshed = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(editingProfileTarget)}`);
+        populateProfileFormFromResolved(refreshed);
+      }
+    } catch (err) {
+      profileSaveStatus.textContent = err.message;
+    } finally {
+      saveProfileBtn.disabled = false;
+    }
+  });
+
+  resetVariantProfileBtn.addEventListener('click', async () => {
+    if (!editingResolved?.variantKey) return;
+    profileSaveStatus.textContent = 'Resetting variant…';
+    try {
+      const data = await apiJson('/api/profiles/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: editingResolved.variantKey, scope: 'variant' }),
+      });
+      profileSaveStatus.textContent = 'Variant override cleared.';
+      await refreshStatusAndInstalled();
+      if (data.resolved) populateProfileFormFromResolved(data.resolved);
+    } catch (err) {
+      profileSaveStatus.textContent = err.message;
+    }
+  });
+
+  resetModelProfileBtn.addEventListener('click', async () => {
+    if (!editingResolved?.baseRepo) return;
+    const baseName = editingResolved.baseRepo;
+    if (!window.confirm(`Reset ALL profile overrides (base model and every variant) for "${baseName}"?`)) return;
+    profileSaveStatus.textContent = 'Resetting model…';
+    try {
+      const data = await apiJson('/api/profiles/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: editingProfileTarget || baseName, scope: 'model' }),
+      });
+      profileSaveStatus.textContent = 'All model overrides cleared.';
+      await refreshStatusAndInstalled();
+      if (data.resolved) populateProfileFormFromResolved(data.resolved);
+    } catch (err) {
+      profileSaveStatus.textContent = err.message;
+    }
   });
 
   noticeActionBtn.addEventListener('click', () => {
@@ -1662,6 +1982,9 @@
 
   thinkToggle.checked = localStorage.getItem(THINK_KEY) === 'true';
   thinkToggle.addEventListener('change', () => {
+    if (modelSelect.value) {
+      sessionThinkManualByModel[modelSelect.value] = true;
+    }
     localStorage.setItem(THINK_KEY, String(thinkToggle.checked));
   });
 
@@ -1754,5 +2077,14 @@
     });
   }
 
-  void refreshStatusAndInstalled().then(() => Promise.all([loadConversations(), loadSearchConfig()]));
+  async function loadProfilesSettings() {
+    try {
+      const data = await apiJson('/api/profiles');
+      useBuiltinPresetsToggle.checked = Boolean(data.useBuiltinPresets);
+    } catch {
+      // Non-fatal on initial load.
+    }
+  }
+
+  void refreshStatusAndInstalled().then(() => Promise.all([loadConversations(), loadSearchConfig(), loadProfilesSettings()]));
 })();
