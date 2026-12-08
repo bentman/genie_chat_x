@@ -695,28 +695,18 @@
     }
 
     if (isGeniex) {
-      installedHeading.textContent = 'Installed Models (geniex list --format json)';
-      localImportHint.textContent = 'Importing via localfs copies your model folder or AI Hub .zip archive into GenieX cache.';
+      installedHeading.textContent = 'Installed Models — Qualcomm GenieX';
+      localImportHint.textContent = 'Copy a local model folder or .zip into GenieX.';
       localSubmitBtn.textContent = 'Import Copy';
-      emptySubtitle.innerHTML = 'Powered locally on your Snapdragon X laptop via GenieX. Drop a file here, toggle <strong>Web Search</strong> for fresh snippets, or manage models in the <strong>Models</strong> tab.';
-      promptInput.placeholder = 'Message GenieX or drop a file… (Enter to send, Shift+Enter for new line)';
+      emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
+      promptInput.placeholder = 'Message GenieX or drop a file/image… (Enter to send, Shift+Enter for new line)';
       quitAppBtn.title = 'Stop app and any owned GenieX server';
     } else {
-      installedHeading.textContent = 'Installed Models (llama serve --cache-list)';
-      localImportHint.textContent = 'Link an existing .gguf file or split-shard folder in place (zero disk copy; removing a link never deletes your files).';
+      installedHeading.textContent = `Installed Models — ${status.runtimeLabel || 'llama.cpp'}`;
+      localImportHint.textContent = 'Link an existing .gguf file or folder in place (no copy; removing never deletes your files).';
       localSubmitBtn.textContent = 'Link Local GGUF';
-      emptySubtitle.textContent = '';
-      emptySubtitle.append('Powered locally via ');
-      const strongRt = document.createElement('strong');
-      strongRt.textContent = status.runtimeLabel || 'llama.cpp';
-      emptySubtitle.append(strongRt, '. Drop a file here, toggle ');
-      const strongWs = document.createElement('strong');
-      strongWs.textContent = 'Web Search';
-      emptySubtitle.append(strongWs, ' for fresh snippets, or manage GGUF models in the ');
-      const strongMd = document.createElement('strong');
-      strongMd.textContent = 'Models';
-      emptySubtitle.append(strongMd, ' tab.');
-      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'} or drop a file… (Enter to send, Shift+Enter for new line)`;
+      emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
+      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'} or drop a file/image… (Enter to send, Shift+Enter for new line)`;
       quitAppBtn.title = 'Stop app and any owned llama serve process';
     }
   }

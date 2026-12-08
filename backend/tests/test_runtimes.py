@@ -197,6 +197,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(compute_prompt_char_budget(8192), 16_000)
         self.assertGreater(compute_prompt_char_budget(16384), 16_000)
 
+    def test_geniex_adapter_context_vision_status_and_config(self) -> None:
         gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200)
         with patch.object(
             gx,

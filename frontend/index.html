@@ -66,8 +66,8 @@
 
         <div class="messages" id="messages" aria-live="polite">
           <div class="empty-state" id="emptyState">
-            <h2>Local Chat, Documents &amp; Web Search</h2>
-            <p id="emptySubtitle">Private on-device AI chat. Drop a file here, toggle <strong>Web Search</strong> for fresh snippets, or manage models in the <strong>Models</strong> tab.</p>
+            <h2>Local AI Chat</h2>
+            <p id="emptySubtitle">Ask a question, drop a file or image, or turn on <strong>Web Search</strong>.</p>
             <div class="starter-grid">
               <button class="starter-btn" type="button" data-prompt="Rewrite this draft so it is polite, clear, and concise: ">Rewrite a draft</button>
               <button class="starter-btn" type="button" data-prompt="Turn these notes into a prioritized checklist: ">Organize notes</button>
@@ -108,8 +108,8 @@
     <section class="view-models hidden" id="modelsView">
       <div class="models-header">
         <div>
-          <h2>Models &amp; Quant Advisor</h2>
-          <p class="subtitle" id="hostStatsText">Checking host memory and disk…</p>
+          <h2>Models</h2>
+          <p class="subtitle" id="hostStatsText">Checking memory and disk…</p>
         </div>
         <button class="btn btn-secondary" id="refreshModelsBtn" type="button">Refresh</button>
       </div>
@@ -130,7 +130,7 @@
 
       <details class="card env-card" id="envDetails">
         <summary>
-          <span>Environment, Hardware &amp; Setup Diagnostics</span>
+          <span>Hardware &amp; Setup</span>
           <span class="badge" id="envSummaryBadge">Checking…</span>
         </summary>
         <div id="envContent" class="env-content"></div>
@@ -161,7 +161,7 @@
       <div class="card">
         <div class="subtabs">
           <button class="subtab-btn active" id="hubAihubBtn" type="button">Qualcomm AI Hub (NPU)</button>
-          <button class="subtab-btn" id="hubHfBtn" type="button">Hugging Face (GGUF + Quant Advisor)</button>
+          <button class="subtab-btn" id="hubHfBtn" type="button">Hugging Face (GGUF)</button>
           <button class="subtab-btn" id="hubLocalBtn" type="button">Local Models</button>
         </div>
 
@@ -190,7 +190,7 @@
         </div>
 
         <div id="panelLocal" class="hidden">
-          <p class="subtitle" id="localImportHint">Importing via <code>localfs</code> <strong>copies</strong> your model folder or AI Hub <code>.zip</code> archive into GenieX's model cache.</p>
+          <p class="subtitle" id="localImportHint">Copy a local model folder or <code>.zip</code> into GenieX.</p>
           <form class="local-form" id="localImportForm">
             <input type="text" id="localNameInput" placeholder="Model name (e.g., my-qwen-4b)" required />
             <input type="text" id="localPathInput" placeholder="Folder or .gguf / .zip path" required />
@@ -207,23 +207,23 @@
     <section class="view-models hidden" id="searchView">
       <div class="models-header">
         <div>
-          <h2>External Search Providers</h2>
-          <p class="subtitle">Choose free web search (DDGS auto meta-search or Google via <code>ddgs</code>), local SearXNG, or Tavily.</p>
+          <h2>Web Search</h2>
+          <p class="subtitle">Use free built-in search or connect local SearXNG / Tavily.</p>
         </div>
       </div>
 
       <div class="card">
-        <h3>Default Search Settings</h3>
+        <h3>Search Settings</h3>
         <form class="search-config-form" id="searchConfigForm">
           <div class="form-grid">
             <label class="field">
               <span>Default Provider</span>
               <select id="cfgDefaultProvider">
-                <option value="auto">Auto (ddgs meta → Google → Bing/Yahoo → Wikipedia)</option>
-                <option value="google_free">Google (Free via ddgs)</option>
-                <option value="ddgs">DDGS (Auto Meta-Search)</option>
-                <option value="searxng">SearXNG (Local / Self-hosted)</option>
-                <option value="tavily">Tavily (API or Local Endpoint)</option>
+                <option value="auto">Auto (Free)</option>
+                <option value="google_free">Google (Free)</option>
+                <option value="ddgs">DDGS (Auto Meta)</option>
+                <option value="searxng">SearXNG (Local)</option>
+                <option value="tavily">Tavily</option>
               </select>
             </label>
             <label class="field">
@@ -233,12 +233,12 @@
           </div>
           <label class="toggle">
             <input type="checkbox" id="cfgIncludeWiki" checked />
-            <span>Supplement free web search (Auto / DDGS / Google) with Wikipedia</span>
+            <span>Include Wikipedia results</span>
           </label>
 
           <hr class="divider" />
-          <h3>Provider Endpoints &amp; Keys</h3>
-          <p class="subtitle"><strong>DDGS (Auto Meta-Search)</strong> and <strong>Google (Free)</strong> run locally via <code>ddgs</code> with no API keys. Configure SearXNG or Tavily below if used.</p>
+          <h3>SearXNG &amp; Tavily (Optional)</h3>
+          <p class="subtitle">Free providers need no setup. Fill these in only if using SearXNG or Tavily.</p>
 
           <label class="field">
             <span>SearXNG URL (local or self-hosted, requires <code>format=json</code> enabled)</span>

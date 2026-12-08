@@ -20,7 +20,6 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.api.chat import ConversationStore, budget_context, compute_max_tokens
 from app.api.files import FileExtractionError, extract_file_text
-from app.api.geniex import GenieXManager
 from app.api.models import (
     ModelActionError,
     PullJobManager,
