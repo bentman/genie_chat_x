@@ -15,23 +15,27 @@ Private, local AI chat for Windows 11—no cloud account required.
 All PCs use **Microsoft Edge** (built into Windows 11) and **Python 3.12+**:
 
 ```powershell
-winget install Python.Python.3.12
+winget install Python.Python.3.13
 ```
-*(Python 3.13 works too — e.g. `Python.Python.3.13`.)*
+*Python 3.12 works too — e.g. `Python.Python.3.13`* 👍 *& maybe `Python.Python.3.14`* 🤷‍♂️
 
 ### Snapdragon X (ARM64)
-1. Install **Qualcomm GenieX CLI**:
+1. Update your graphics and NPU drivers using **Snapdragon Control Panel** (Microsoft Store → Software Update).
+
+2. Install **Qualcomm GenieX CLI**:
    ```powershell
    winget install Qualcomm.GenieX.CLI
    ```
-2. Keep your graphics and NPU drivers updated using **Snapdragon Control Panel** (Microsoft Store → Software Update).
 
 ### Windows x64 (NVIDIA GPU or CPU)
 1. Install `llama.exe` in PowerShell:
    ```powershell
    irm https://llama.app/install.ps1 | iex
    ```
-2. **NVIDIA GPU users:** Keep your NVIDIA graphics driver up to date. *(AMD and Intel graphics currently run in CPU mode.)*
+
+2. **NVIDIA GPU users:** Keep your NVIDIA graphics driver up to date. 
+
+3. AMD and Intel graphics currently run in CPU mode ("best-effort" suport is coming soon).
 
 ---
 
