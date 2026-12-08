@@ -446,6 +446,52 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertEqual(st2["status"], "failed")
             self.assertIn("hf auth login", str(st2["error"]).lower())
 
+    def test_read_gguf_metadata_skips_large_arrays_and_preserves_partial_fields(self) -> None:
+        def _s(text: str) -> bytes:
+            b = text.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf_path = root / "with_arrays.gguf"
+            float_arr = struct.pack("<IQ", 6, 3000) + (struct.pack("<f", 0.5) * 3000)
+            str_elem = _s("tok")
+            str_arr = struct.pack("<IQ", 8, 3000) + (str_elem * 3000)
+            huge_template = _s("x" * 70_000)
+            kv_items = [
+                ("general.architecture", 8, _s("qwen35")),
+                ("tokenizer.ggml.scores", 9, float_arr),
+                ("tokenizer.ggml.tokens", 9, str_arr),
+                ("tokenizer.chat_template", 8, huge_template),
+                ("qwen35.block_count", 4, struct.pack("<I", 24)),
+                ("qwen35.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                ("qwen35.context_length", 4, struct.pack("<I", 262144)),
+            ]
+            buf = bytearray(b"GGUF")
+            buf.extend(struct.pack("<IQQ", 3, 0, len(kv_items)))
+            for k, vtype, payload in kv_items:
+                buf.extend(_s(k))
+                buf.extend(struct.pack("<I", vtype))
+                buf.extend(payload)
+            gguf_path.write_bytes(bytes(buf))
+
+            meta = read_gguf_metadata(gguf_path)
+            self.assertEqual(meta["architecture"], "qwen35")
+            self.assertEqual(meta["blockCount"], 24)
+            self.assertEqual(meta["headCountKv"], 4)
+            self.assertEqual(meta["contextLength"], 262144)
+
+            partial_path = root / "partial.gguf"
+            p_buf = bytearray(b"GGUF")
+            p_buf.extend(struct.pack("<IQQ", 3, 0, 3))
+            p_buf.extend(_s("general.architecture") + struct.pack("<I", 8) + _s("minicpm"))
+            p_buf.extend(_s("minicpm.block_count") + struct.pack("<I", 4) + struct.pack("<I", 40))
+            p_buf.extend(_s("truncated.key") + struct.pack("<I", 99))
+            partial_path.write_bytes(bytes(p_buf))
+
+            partial_meta = read_gguf_metadata(partial_path)
+            self.assertEqual(partial_meta, {"architecture": "minicpm", "blockCount": 40})
+
 
 class LlamaServerProxyAndSecurityTests(unittest.TestCase):
     def test_streaming_fallback_cancel_external_lifecycle_and_security(self) -> None:

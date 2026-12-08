@@ -53,11 +53,16 @@ _GGUF_SCALAR_SIZES = {
 }
 
 
-def _read_gguf_str(fh: Any) -> str:
+def _read_gguf_str(fh: Any, *, file_size: int | None = None, decode: bool = True) -> str:
     raw_len = fh.read(8)
     if len(raw_len) < 8:
         raise EOFError
     length = struct.unpack("<Q", raw_len)[0]
+    if file_size is not None and fh.tell() + length > file_size:
+        raise EOFError
+    if not decode:
+        fh.seek(length, os.SEEK_CUR)
+        return ""
     if length > 65_536:
         raise ValueError("GGUF string too long")
     data = fh.read(length)
@@ -66,28 +71,49 @@ def _read_gguf_str(fh: Any) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _skip_gguf_value(fh: Any, vtype: int) -> Any:
+def _skip_gguf_value(
+    fh: Any,
+    vtype: int,
+    *,
+    file_size: int | None = None,
+    decode_str: bool = False,
+    depth: int = 0,
+) -> Any:
     if vtype in _GGUF_SCALAR_SIZES:
         size = _GGUF_SCALAR_SIZES[vtype]
-        raw = fh.read(size)
-        if len(raw) < size:
-            raise EOFError
         if vtype in (4, 5, 10, 11):
+            raw = fh.read(size)
+            if len(raw) < size:
+                raise EOFError
             fmt = {4: "<I", 5: "<i", 10: "<Q", 11: "<q"}[vtype]
             return struct.unpack(fmt, raw)[0]
+        if file_size is not None and fh.tell() + size > file_size:
+            raise EOFError
+        fh.seek(size, os.SEEK_CUR)
         return None
     if vtype == 8:  # string
-        return _read_gguf_str(fh)
+        return _read_gguf_str(fh, file_size=file_size, decode=decode_str)
     if vtype == 9:  # array
+        if depth >= 8:
+            raise ValueError("GGUF nested array depth exceeded")
         hdr = fh.read(12)
         if len(hdr) < 12:
             raise EOFError
         elem_type, count = struct.unpack("<IQ", hdr)
-        if count > 2048:
-            # Avoid scanning large tokenizer/merge arrays; stop metadata scan cleanly.
-            raise StopIteration
+        if elem_type in _GGUF_SCALAR_SIZES:
+            byte_len = count * _GGUF_SCALAR_SIZES[elem_type]
+            if file_size is not None and fh.tell() + byte_len > file_size:
+                raise EOFError
+            fh.seek(byte_len, os.SEEK_CUR)
+            return None
+        if count > 2_000_000:
+            raise ValueError("GGUF array count too large")
+        if elem_type == 8:
+            for _ in range(count):
+                _read_gguf_str(fh, file_size=file_size, decode=False)
+            return None
         for _ in range(count):
-            _skip_gguf_value(fh, elem_type)
+            _skip_gguf_value(fh, elem_type, file_size=file_size, decode_str=False, depth=depth + 1)
         return None
     raise ValueError(f"Unsupported GGUF value type {vtype}")
 
@@ -97,7 +123,9 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
     target = Path(path)
     if not target.is_file():
         return {}
+    raw_meta: dict[str, Any] = {}
     try:
+        file_size = target.stat().st_size
         with target.open("rb") as fh:
             magic = fh.read(4)
             if magic != b"GGUF":
@@ -109,23 +137,38 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
             if version not in (2, 3):
                 return {}
 
-            raw_meta: dict[str, Any] = {}
-            for _ in range(min(kv_count, 128)):
-                key = _read_gguf_str(fh)
-                raw_type = fh.read(4)
-                if len(raw_type) < 4:
-                    break
-                vtype = struct.unpack("<I", raw_type)[0]
-                val = _skip_gguf_value(fh, vtype)
-                if val is not None and (
-                    key == "general.architecture"
-                    or key.endswith(".block_count")
-                    or key.endswith(".attention.head_count_kv")
-                    or key.endswith(".context_length")
-                ):
-                    raw_meta[key] = val
-    except (OSError, EOFError, ValueError, StopIteration, struct.error):
-        return {}
+            try:
+                for _ in range(min(kv_count, 4096)):
+                    key = _read_gguf_str(fh, file_size=file_size, decode=True)
+                    raw_type = fh.read(4)
+                    if len(raw_type) < 4:
+                        break
+                    vtype = struct.unpack("<I", raw_type)[0]
+                    is_arch_str = key == "general.architecture"
+                    is_target = is_arch_str or (
+                        key.endswith(".block_count")
+                        or key.endswith(".attention.head_count_kv")
+                        or key.endswith(".context_length")
+                    )
+                    val = _skip_gguf_value(
+                        fh,
+                        vtype,
+                        file_size=file_size,
+                        decode_str=is_arch_str,
+                    )
+                    if val is not None and is_target:
+                        raw_meta[key] = val
+                        arch_now = str(raw_meta.get("general.architecture") or "").strip()
+                        if arch_now and all(
+                            f"{arch_now}.{s}" in raw_meta
+                            for s in ("block_count", "attention.head_count_kv", "context_length")
+                        ):
+                            break
+            except (OSError, EOFError, ValueError, struct.error):
+                # Preserve any already-parsed metadata if scanning encounters truncation or unsupported entries.
+                pass
+    except (OSError, EOFError, struct.error):
+        pass
 
     arch = str(raw_meta.get("general.architecture") or "").strip()
     out: dict[str, Any] = {}
