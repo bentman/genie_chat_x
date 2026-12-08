@@ -5,7 +5,7 @@ Private, local AI chat for Windows 11—no cloud account required.
 * No Electron runtime pretending a chat box needs 400 MB of RAM before loading a model.
 * No cloud account, vector database, or manual terminal juggling every time you want to ask a question.
 
-> Copilot+ PCs promised effortless on-device AI.  
+> Copilot+ PCs on ARM64 promised effortless on-device AI.  
 > Turns out the silicon arrived before the desktop software did—so here we are.
 
 ---
@@ -28,14 +28,16 @@ winget install Python.Python.3.13
    ```
 
 ### Windows x64 (NVIDIA GPU or CPU)
-1. Install `llama.exe` in PowerShell:
+1. **NVIDIA GPU users:** Keep your NVIDIA graphics driver up to date and install the CUDA Toolkit **first** (then open a new PowerShell window):
+   ```powershell
+   winget install Nvidia.CUDA
+   ```
+   *(Skip for CPU-only PCs. AMD and Intel graphics currently run in CPU mode — "best-effort" support is coming soon.)*
+
+2. Install `llama.exe` in PowerShell:
    ```powershell
    irm https://llama.app/install.ps1 | iex
    ```
-
-2. **NVIDIA GPU users:** Keep your NVIDIA graphics driver up to date. 
-
-3. AMD and Intel graphics currently run in CPU mode ("best-effort" suport is coming soon).
 
 ---
 
