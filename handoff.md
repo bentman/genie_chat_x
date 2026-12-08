@@ -25,7 +25,7 @@
   - `geniex serve --keepalive` defaults to `900s` (configurable `60–86400s` on ARM64).
   - Polls `GET /status` and `GET /health` (`503`) for `loadedModel`, `loadedDevice` (`HTP0`), `loadState`, and `keepAliveSeconds`.
   - QAIRT models use `4096` context; `llama_cpp` GGUFs default to `8192` (or profile/runtime `contextSize`) via per-request `nctx`.
-  - Verifies sampler compatibility against `GENIEX_SUPPORTED_SAMPLERS` (`temperature`, `top_p`, `top_k`, `repeat_penalty`) and `/openapi.json` when available; discloses unsupported/ignored settings and preserves `temperature`/`top_p` on 400/422 fallbacks.
+  - Verifies sampler compatibility against GenieX v0.12.1 `/docs/swagger.yaml` (`GENIEX_SUPPORTED_SAMPLERS`: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`), translates profile `repeat_penalty` → `repetition_penalty`, discloses unsupported/ignored settings, and preserves `temperature`/`top_p`/`presence_penalty` on 400/422 fallbacks.
 - **x64 (`LlamaCppAdapter`, `backend/app/runtimes/llamacpp_adapter.py`)**:
   - HF pulls run `llama download -hf <repo>:<quant>` (`PullJobManager.start_llama_pull`) with live progress polled from `blobs/*.downloadInProgress` and subprocess cleanup on app shutdown (`PullJobManager.stop_all`).
   - Discovery uses `llama serve --cache-list` enriched from `~\.cache\huggingface\hub`; `read_gguf_metadata()` skips large scalar/string arrays (`O(1)` seek for scalar arrays) and preserves partially parsed fields.
@@ -49,6 +49,6 @@
   - Previously verified `run.py --check`, owned start/stop + external preservation, `21` AI Hub models, HF inspect (`Q4_0`), bare-delete & empty-PDF `HTTP 400` guards, `auto` (`ddgs_auto`) + SearXNG search, conversations CRUD, QAIRT & GGUF NPU SSE + stats (`20.3 tok/s`, `HTP0`, `keepalive=900`), PNG VLM chat (`'Dark blue'`) + text-only image `HTTP 400` guard, `contextSize`/`keepAliveSeconds` config, Think SSE (`Qwen3.5-4B:Q4_0`), and Stop cancel (predates model profiles).
 
 ## Untested Configurations / Next Targets
-- **Windows 11 ARM64 (`Snapdragon X`)**: Live smoke test of `GenieXAdapter` sampler `/openapi.json` verification, per-model profile disclosures, and UI Profile card after model-profile changes.
+- **Windows 11 ARM64 (`Snapdragon X`)**: Live smoke test of `GenieXAdapter` `/docs/swagger.yaml` sampler verification, `repetition_penalty` / `min_p` / `presence_penalty` forwarding, per-model profile disclosures, and UI Profile card after model-profile changes.
 - **Low-VRAM x64 GPUs (`GTX 1650 SUPER 4 GiB`, `RTX 2060 6 GiB`)**: Live partial-offload + `-fa on -ctk q8_0 -ctv q8_0` verification on tight 4–6 GiB VRAM budgets (as well as Pascal CC 6.1 / Blackwell CC 12.0).
 - **Other `MODEL_EXAMPLES.md` families**: Live hardware sampling checks on `LFM3`, `LFM3-VL`, `LFM2.5`, `Ministral-3-Reasoning`, `Granite 4.2`, and `Gemma 4`.

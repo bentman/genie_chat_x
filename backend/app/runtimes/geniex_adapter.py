@@ -14,7 +14,59 @@ from app.api.models import list_installed_models as geniex_list_installed_models
 from app.api.models import remove_model_variant as geniex_remove_model_variant
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities
 
-GENIEX_SUPPORTED_SAMPLERS = ("temperature", "top_p", "top_k", "repeat_penalty")
+GENIEX_SUPPORTED_SAMPLERS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+)
+_GENIEX_SAMPLER_WIRE_MAP = {
+    "repeat_penalty": "repetition_penalty",
+}
+_OPENAI_CORE_SAMPLERS = ("temperature", "top_p", "presence_penalty")
+
+
+def _parse_swagger_yaml_samplers(yaml_text: str) -> tuple[str, ...]:
+    """Extract supported wire sampler keys from GenieX /docs/swagger.yaml ChatCompletionRequest."""
+    in_chat_req = False
+    base_indent = 0
+    in_props = False
+    props_indent = 0
+    field_indent: int | None = None
+    found: set[str] = set()
+    allowed = set(GENIEX_SUPPORTED_SAMPLERS)
+
+    for raw_line in (yaml_text or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_chat_req:
+            if stripped == "ChatCompletionRequest:":
+                in_chat_req = True
+                base_indent = indent
+            continue
+        if indent <= base_indent:
+            break
+        if not in_props:
+            if stripped == "properties:" and indent > base_indent:
+                in_props = True
+                props_indent = indent
+                field_indent = None
+            continue
+        if indent <= props_indent:
+            in_props = False
+            continue
+        if field_indent is None:
+            field_indent = indent
+        if indent == field_indent and ":" in stripped:
+            key = stripped.split(":", 1)[0].strip()
+            if key in allowed:
+                found.add(key)
+
+    return tuple(k for k in GENIEX_SUPPORTED_SAMPLERS if k in found)
 
 
 class GenieXAdapter(RuntimeAdapter):
@@ -144,32 +196,46 @@ class GenieXAdapter(RuntimeAdapter):
         return self.get_status()
 
     def _probe_supported_samplers(self) -> tuple[str, ...]:
-        """Inspect GenieX /openapi.json if exposed, falling back to documented GenieX samplers."""
+        """Inspect GenieX /docs/swagger.yaml (or /openapi.json fallback), defaulting to GenieX v0.12.1 samplers."""
         if self._supported_samplers_cache is not None:
             return self._supported_samplers_cache
         supported: tuple[str, ...] = GENIEX_SUPPORTED_SAMPLERS
-        req = urllib.request.Request(
-            f"{self.manager.base_url}/openapi.json",
-            headers={"Accept": "application/json"},
+
+        swagger_req = urllib.request.Request(
+            f"{self.manager.base_url}/docs/swagger.yaml",
+            headers={"Accept": "application/yaml, text/yaml, text/plain, */*"},
         )
+        probed_from_swagger = False
         try:
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
+            with urllib.request.urlopen(swagger_req, timeout=0.6) as resp:
                 if resp.status == 200:
-                    doc = json.loads(resp.read().decode("utf-8"))
-                    schemas = ((doc.get("components") or {}).get("schemas") or {}) if isinstance(doc, dict) else {}
-                    # Look for request body schema containing 'messages' and 'model'
-                    for schema in schemas.values():
-                        props = schema.get("properties") if isinstance(schema, dict) else None
-                        if isinstance(props, dict) and "messages" in props and "model" in props:
-                            known = tuple(
-                                k for k in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
-                                if k in props
-                            )
-                            if known:
-                                supported = known
-                            break
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                    parsed = _parse_swagger_yaml_samplers(resp.read().decode("utf-8", errors="replace"))
+                    if parsed:
+                        supported = parsed
+                        probed_from_swagger = True
+        except (urllib.error.URLError, TimeoutError, OSError):
             pass
+
+        if not probed_from_swagger:
+            req = urllib.request.Request(
+                f"{self.manager.base_url}/openapi.json",
+                headers={"Accept": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=0.6) as resp:
+                    if resp.status == 200:
+                        doc = json.loads(resp.read().decode("utf-8"))
+                        schemas = ((doc.get("components") or {}).get("schemas") or {}) if isinstance(doc, dict) else {}
+                        for schema in schemas.values():
+                            props = schema.get("properties") if isinstance(schema, dict) else None
+                            if isinstance(props, dict) and "messages" in props and "model" in props:
+                                known = tuple(k for k in GENIEX_SUPPORTED_SAMPLERS if k in props)
+                                if known:
+                                    supported = known
+                                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                pass
+
         self._supported_samplers_cache = supported
         return supported
 
@@ -248,8 +314,9 @@ class GenieXAdapter(RuntimeAdapter):
         applied_sampling: dict[str, Any] = {}
         unsupported_samplers: list[str] = []
         for k, v in raw_active.items():
-            if k in supported_samplers:
-                applied_sampling[k] = v
+            wire_k = _GENIEX_SAMPLER_WIRE_MAP.get(k, k)
+            if wire_k in supported_samplers:
+                applied_sampling[wire_k] = v
             else:
                 unsupported_samplers.append(k)
         if unsupported_samplers:
@@ -276,24 +343,24 @@ class GenieXAdapter(RuntimeAdapter):
         }
 
         fallback_pairs: list[tuple[dict[str, Any], str]] = []
-        # Fallback preserving OpenAI-standard samplers (temperature, top_p) if GenieX rejects top_k/repeat_penalty
-        openai_samplers = {k: v for k, v in applied_sampling.items() if k in ("temperature", "top_p")}
-        dropped_ext = [k for k in applied_sampling if k not in ("temperature", "top_p")]
+        # Fallback preserving core OpenAI samplers (temperature, top_p, presence_penalty)
+        core_samplers = {k: v for k, v in applied_sampling.items() if k in _OPENAI_CORE_SAMPLERS}
+        dropped_ext = [k for k in applied_sampling if k not in _OPENAI_CORE_SAMPLERS]
         if dropped_ext:
             fallback_pairs.append(
                 (
-                    {**base_payload, "stream_options": {"include_usage": True}, **openai_samplers},
+                    {**base_payload, "stream_options": {"include_usage": True}, **core_samplers},
                     "GenieX rejected extended sampling parameter(s) ("
                     + ", ".join(dropped_ext)
-                    + "); retried preserving temperature/top_p.",
+                    + "); retried preserving temperature/top_p/presence_penalty.",
                 )
             )
-        minimal_safe = {**base_payload, **openai_samplers}
+        minimal_safe = {**base_payload, **core_samplers}
         fallback_pairs.append(
             (
                 minimal_safe,
-                "GenieX rejected optional request parameters; retried with core parameters (preserving temperature/top_p)."
-                if dropped_ext or openai_samplers
+                "GenieX rejected optional request parameters; retried with core parameters (preserving temperature/top_p/presence_penalty)."
+                if dropped_ext or core_samplers
                 else "",
             )
         )
