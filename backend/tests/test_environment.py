@@ -21,6 +21,8 @@ from app.environment import (
     detect_python_and_venv,
     evaluate_nvidia_cuda_compatibility,
     inspect_llama_binary,
+    llama_download_command_prefix,
+    llama_hf_cache_dir,
     llama_server_command_prefix,
     read_pe_machine,
     select_recommended_python,
@@ -166,7 +168,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             repo = Path(tmp)
             cuda_dir = repo / "runtimes" / "llama-cuda"
             cuda_dir.mkdir(parents=True)
-            _write_synthetic_pe(cuda_dir / "llama-server.exe", 0x8664)
+            _write_synthetic_pe(cuda_dir / "llama.exe", 0x8664)
             (cuda_dir / "cudart64_12.dll").write_bytes(b"")
 
             fake_gpus = [
@@ -210,7 +212,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
                 patch("app.environment.find_geniex_binary", return_value=None),
                 patch("app.environment._probe_http_models", return_value=(False, [])),
                 patch("app.environment.inspect_llama_binary", return_value={
-                    "path": str(cuda_dir / "llama-server.exe"),
+                    "path": str(cuda_dir / "llama.exe"),
                     "arch": "x64",
                     "kind": "cuda",
                     "cudaMajor": 12,
@@ -255,7 +257,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
                 patch("app.environment.find_geniex_binary", return_value=None),
                 patch("app.environment._probe_http_models", return_value=(False, [])),
                 patch("app.environment.inspect_llama_binary", return_value={
-                    "path": str(cuda_dir / "llama-server.exe"),
+                    "path": str(cuda_dir / "llama.exe"),
                     "arch": "x64",
                     "kind": "cpu",
                     "cudaMajor": None,
@@ -322,16 +324,23 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             self.assertEqual(missing_res["status"], "missing")
             self.assertIsNone(missing_res["active"])
 
-    def test_unified_llama_exe_serve_prefix_and_cuda_device_probe(self) -> None:
+    def test_llama_exe_prefixes_hf_cache_and_cuda_device_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             llama_exe = root / "llama.exe"
-            server_exe = root / "llama-server.exe"
             _write_synthetic_pe(llama_exe, 0x8664)
-            _write_synthetic_pe(server_exe, 0x8664)
 
             self.assertEqual(llama_server_command_prefix(llama_exe), [str(llama_exe), "serve"])
-            self.assertEqual(llama_server_command_prefix(server_exe), [str(server_exe)])
+            self.assertEqual(llama_download_command_prefix(llama_exe), [str(llama_exe), "download"])
+
+            with patch.dict("os.environ", {"HF_HOME": str(root / "hf_home")}, clear=True):
+                self.assertEqual(llama_hf_cache_dir(), root / "hf_home" / "hub")
+            with patch.dict("os.environ", {"HF_HUB_CACHE": str(root / "hf_hub"), "HF_HOME": str(root / "hf_home")}, clear=True):
+                self.assertEqual(llama_hf_cache_dir(), root / "hf_hub")
+            with patch.dict("os.environ", {"LLAMA_CACHE": str(root / "llama_cache"), "HF_HUB_CACHE": str(root / "hf_hub")}, clear=True):
+                self.assertEqual(llama_hf_cache_dir(), root / "llama_cache")
+            with patch.dict("os.environ", {"USERPROFILE": str(root)}, clear=True):
+                self.assertEqual(llama_hf_cache_dir(), root / ".cache" / "huggingface" / "hub")
 
             def fake_probe(cmd: list[str], **_kwargs: object) -> tuple[int, str, str]:
                 if cmd[-1] == "--version":

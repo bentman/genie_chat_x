@@ -69,12 +69,16 @@ def app_data_dir() -> Path:
     return Path(local_app) / "GenieChatX"
 
 
-def default_gguf_models_dir() -> Path:
-    """Return the managed GGUF download/cache directory."""
-    env_dir = os.environ.get("GENIE_CHAT_X_MODELS_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    return app_data_dir() / "models" / "gguf"
+def llama_hf_cache_dir() -> Path:
+    """Return llama.exe's Hugging Face Hub cache directory (matching HF_HUB_CACHE / ~/.cache/huggingface/hub)."""
+    for var in ("LLAMA_CACHE", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
 
 
 def normalize_arch(raw: str | None) -> str:
@@ -564,7 +568,7 @@ def evaluate_nvidia_cuda_compatibility(
                 "recommendedBuild": "Windows x64 CUDA 12.x-compatible llama.cpp release (or update NVIDIA driver)",
                 "reason": (
                     f"{name}: installed NVIDIA driver {driver_ver or '?'} supports up to CUDA {driver_cuda_str}, "
-                    f"which is older than the detected CUDA {bin_major}.x llama-server build."
+                    f"which is older than the detected CUDA {bin_major}.x llama.exe build."
                 ),
             }
         return {
@@ -632,7 +636,7 @@ def evaluate_nvidia_cuda_compatibility(
                 "recommendedBuild": required_guidance,
                 "reason": (
                     f"{name} (Pascal, CC {cc_str}) is incompatible with the detected CUDA {bin_major}.x "
-                    "llama-server build because CUDA 13 dropped Pascal support. Use a CUDA 12.4-compatible build."
+                    "llama.exe build because CUDA 13 dropped Pascal support. Use a CUDA 12.4-compatible build."
                 ),
             }
         if arch_family == "Blackwell" and bin_ver < (12, 8):
@@ -641,7 +645,7 @@ def evaluate_nvidia_cuda_compatibility(
                 "archFamily": arch_family,
                 "recommendedBuild": required_guidance,
                 "reason": (
-                    f"{name} (Blackwell, CC {cc_str}) requires a CUDA 12.8+ / 13.x llama-server build; "
+                    f"{name} (Blackwell, CC {cc_str}) requires a CUDA 12.8+ / 13.x llama.exe build; "
                     f"the detected CUDA {bin_major}.{bin_minor or 0} build is too old."
                 ),
             }
@@ -652,7 +656,7 @@ def evaluate_nvidia_cuda_compatibility(
                 "recommendedBuild": f"Update NVIDIA driver for CUDA {bin_major}.x or use a CUDA {driver_cuda_str}-compatible llama.cpp build",
                 "reason": (
                     f"Installed NVIDIA driver {driver_ver or '?'} supports up to CUDA {driver_cuda_str}, "
-                    f"which is older than the detected CUDA {bin_major}.x llama-server build."
+                    f"which is older than the detected CUDA {bin_major}.x llama.exe build."
                 ),
             }
         if not driver_cuda_tuple:
@@ -1177,11 +1181,22 @@ def build_cuda_subprocess_env(cuda_toolkit: dict[str, Any] | None) -> dict[str, 
 
 
 def llama_server_command_prefix(path: str | Path) -> list[str]:
-    """Return command prefix to run server mode for unified llama.exe (`llama serve`) or llama-server.exe."""
-    exe = Path(path)
-    if exe.stem.lower() == "llama":
-        return [str(exe), "serve"]
-    return [str(exe)]
+    """Return command prefix to run server mode (`llama.exe serve`)."""
+    return [str(Path(path)), "serve"]
+
+
+def llama_download_command_prefix(path: str | Path) -> list[str]:
+    """Return command prefix to run Hugging Face model downloads (`llama.exe download`)."""
+    return [str(Path(path)), "download"]
+
+
+def find_llama_binary(custom_path: str | None = None, repo_root: Path | None = None) -> str | None:
+    """Locate llama.exe using explicit config, PATH, WindowsApps, or runtime folders."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    for cand in _candidate_llama_paths(root, custom_path=custom_path):
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def inspect_llama_binary(
@@ -1189,7 +1204,7 @@ def inspect_llama_binary(
     *,
     cuda_toolkit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect a llama-server.exe or unified llama.exe binary's architecture, backend, and devices."""
+    """Inspect a llama.exe binary's architecture, backend, and devices."""
     exe = Path(path)
     arch = read_pe_machine(exe) or "unknown"
     parent = exe.parent
@@ -1264,22 +1279,21 @@ def _candidate_llama_paths(repo_root: Path, custom_path: str | None = None) -> l
     base_local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     candidates: list[Path] = []
 
-    for raw in (custom_path, os.environ.get("LLAMA_SERVER_PATH")):
+    for raw in (custom_path, os.environ.get("LLAMA_PATH"), os.environ.get("LLAMA_SERVER_PATH")):
         if raw and str(raw).strip():
             candidates.append(Path(str(raw).strip()))
 
-    for sub in ("llama-cuda", "llama-cpu", ""):
-        for exe_name in ("llama-server.exe", "llama.exe"):
-            p_local = local_app / "runtimes" / sub / exe_name if sub else local_app / "runtimes" / exe_name
-            p_repo = repo_root / "runtimes" / sub / exe_name if sub else repo_root / "runtimes" / exe_name
-            candidates.extend([p_local, p_repo])
-
-    candidates.append(base_local / "llama.cpp" / "llama-server.exe")
-    candidates.append(base_local / "Microsoft" / "WindowsApps" / "llama.exe")
-    for name in ("llama-server", "llama-server.exe", "llama", "llama.exe"):
+    for name in ("llama", "llama.exe"):
         found = shutil.which(name)
         if found:
             candidates.append(Path(found))
+
+    candidates.append(base_local / "Microsoft" / "WindowsApps" / "llama.exe")
+
+    for sub in ("llama-cuda", "llama-cpu", ""):
+        p_local = local_app / "runtimes" / sub / "llama.exe" if sub else local_app / "runtimes" / "llama.exe"
+        p_repo = repo_root / "runtimes" / sub / "llama.exe" if sub else repo_root / "runtimes" / "llama.exe"
+        candidates.extend([p_local, p_repo])
 
     unique: list[Path] = []
     seen: set[str] = set()
@@ -1300,7 +1314,7 @@ def detect_llama_runtimes(
     llama_base_url: str | None = None,
     cuda_toolkit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Discover llama-server.exe builds and classify llama-cuda / llama-cpu / deferred-vulkan status."""
+    """Discover llama.exe builds and classify llama-cuda / llama-cpu / deferred-vulkan status."""
     native_arch = str(os_info.get("nativeArch") or "unknown")
     host = os.environ.get("LLAMA_SERVER_HOST", "127.0.0.1:18182")
     base_url = (llama_base_url or f"http://{host}").rstrip("/")
@@ -1335,13 +1349,13 @@ def detect_llama_runtimes(
         cuda_bin = None
         active_tk = (cuda_toolkit or {}).get("active") if isinstance(cuda_toolkit, dict) else None
         tk_prefix = (
-            f"CUDA Toolkit v{active_tk['version']} detected ({active_tk['path']}), but no CUDA llama.exe / llama-server.exe was found. "
+            f"CUDA Toolkit v{active_tk['version']} detected ({active_tk['path']}), but no CUDA llama.exe was found. "
             if isinstance(active_tk, dict)
             else ""
         )
         cuda_reason = (
-            f"{tk_prefix}{cuda_compat['reason']} Install llama.app or place a {cuda_compat['recommendedBuild']} into "
-            f"{app_data_dir() / 'runtimes' / 'llama-cuda'}\\llama-server.exe (or set Custom llama Path in Models)."
+            f"{tk_prefix}{cuda_compat['reason']} Install llama.exe via `irm https://llama.app/install.ps1 | iex` "
+            "(or set Custom llama.exe Path in Models)."
         )
     else:
         # Prefer first x64 CUDA binary that matches GPU+driver; otherwise surface mismatch clearly.
@@ -1352,7 +1366,7 @@ def detect_llama_runtimes(
                 best_bin = b
                 best_compat = {
                     "status": "incompatible",
-                    "recommendedBuild": "Windows x64 CUDA llama.cpp build",
+                    "recommendedBuild": "Windows x64 CUDA llama.exe build",
                     "reason": f"Found {b['path']} ({b['arch']}), which does not match x64 Windows.",
                 }
                 continue
@@ -1373,11 +1387,11 @@ def detect_llama_runtimes(
         cpu_bin = None
     else:
         chosen_cpu = next((b for b in cpu_bins if b["arch"] == "x64"), None)
-        # Note: a compatible CUDA llama-server.exe can also run in CPU-only mode (-ngl 0) if no separate CPU binary exists.
+        # Note: a compatible CUDA llama.exe can also run in CPU-only mode (-ngl 0) if no separate CPU binary exists.
         if chosen_cpu:
             cpu_bin = chosen_cpu
             cpu_status = "detected"
-            cpu_reason = f"CPU llama-server.exe detected ({chosen_cpu['version'] or chosen_cpu['path']})."
+            cpu_reason = f"CPU llama.exe detected ({chosen_cpu['version'] or chosen_cpu['path']})."
         elif cuda_status == "detected" and cuda_bin is not None:
             cpu_bin = cuda_bin
             cpu_status = "detected"
@@ -1390,8 +1404,8 @@ def detect_llama_runtimes(
             cpu_bin = None
             cpu_status = "missing"
             cpu_reason = (
-                "No Windows x64 llama.exe or llama-server.exe found. Install llama.app or place an official Windows x64 CPU (or CUDA) "
-                f"llama.cpp release in {app_data_dir() / 'runtimes' / 'llama-cpu'}\\llama-server.exe or on PATH."
+                "No Windows x64 llama.exe found. Install llama.exe via `irm https://llama.app/install.ps1 | iex` "
+                "or set Custom llama.exe Path in Models."
             )
 
     # Report Vulkan / non-NVIDIA GPU status explicitly as deferred (leaving room for future update)
@@ -1403,7 +1417,7 @@ def detect_llama_runtimes(
         )
     elif vulkan_bins:
         vulkan_note = (
-            f"Found Vulkan llama-server.exe at {vulkan_bins[0]['path']}, but Vulkan runtime execution is deferred "
+            f"Found Vulkan llama.exe at {vulkan_bins[0]['path']}, but Vulkan runtime execution is deferred "
             "in this update (CUDA and CPU runtimes are active)."
         )
 
@@ -1499,7 +1513,7 @@ def _build_recommendations(
                 summary = f"NVIDIA GPU detected ({nvidia_gpu['name']}), but CUDA runtime is {cuda_rt['status']}; defaulting to llama-cpu."
             else:
                 default_runtime = "llama-cuda" if cuda_rt["status"] == "missing" else "llama-cpu"
-                summary = f"NVIDIA GPU detected ({nvidia_gpu['name']}); CUDA llama-server.exe is {cuda_rt['status']}."
+                summary = f"NVIDIA GPU detected ({nvidia_gpu['name']}); CUDA llama.exe is {cuda_rt['status']}."
                 setup_steps.append(str(cpu_rt["reason"]))
         elif cpu_rt["status"] == "detected":
             default_runtime = "llama-cpu"
@@ -1542,7 +1556,7 @@ def detect_environment(
     memory = get_memory_info()
     disk = {
         "geniexCache": get_disk_info(Path.home() / ".cache"),
-        "ggufCache": get_disk_info(default_gguf_models_dir()),
+        "ggufCache": get_disk_info(llama_hf_cache_dir()),
     }
     gpus = detect_gpus()
     cuda_toolkit = detect_cuda_toolkit() if os_info.get("nativeArch") == "x64" else {

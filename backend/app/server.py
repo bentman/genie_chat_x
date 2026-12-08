@@ -19,6 +19,7 @@ from app.api.chat import (
     budget_context,
     compute_max_tokens,
     compute_prompt_char_budget,
+    has_image_attachments,
     proxy_chat_stream,
 )
 from app.api.files import FileExtractionError, extract_file_text
@@ -73,19 +74,20 @@ def create_services(
     llama_base_url: str | None = None,
     runtime_config_path: Path | None = None,
     gguf_catalog_path: Path | None = None,
-    gguf_models_dir: Path | None = None,
+    hf_cache_dir: Path | None = None,
     env_report: dict[str, object] | None = None,
     session_token: str | None = None,
 ) -> AppServices:
     """Create initialized AppServices container."""
     manager = GenieXManager(base_url=geniex_base_url) if geniex_base_url else GenieXManager()
     cfg_store = RuntimeConfigStore(path=runtime_config_path)
-    gguf_store = GgufModelStore(catalog_path=gguf_catalog_path, managed_dir=gguf_models_dir)
+    gguf_store = GgufModelStore(catalog_path=gguf_catalog_path)
     registry = RuntimeRegistry(
         env_report=env_report,
         config_store=cfg_store,
         geniex_manager=manager,
         gguf_store=gguf_store,
+        hf_cache_dir=hf_cache_dir,
         llama_base_url=llama_base_url or "http://127.0.0.1:18182",
     )
     return AppServices(
@@ -442,6 +444,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             if path == "/api/app/shutdown":
                 self._send_json(HTTPStatus.OK, {"shuttingDown": True})
                 services.shutdown_event.set()
+                services.pulls.stop_all()
                 services.runtimes.stop_all_owned()
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
@@ -500,12 +503,16 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 try:
                     if isinstance(active, LlamaCppAdapter):
                         if hub == "hf":
-                            job = services.pulls.start_hf_gguf_download(
-                                repo=str(body.get("model") or ""),
+                            binary = active._resolve_binary(services.environment)
+                            if not binary:
+                                raise ModelActionError("llama.exe not found.")
+                            job = services.pulls.start_llama_pull(
+                                model=str(body.get("model") or ""),
                                 precision=str(body.get("precision") or ""),
-                                gguf_store=active.gguf_store,
-                                runtime_id=active.runtime_id,
-                                env_report=services.environment,
+                                binary=binary,
+                                cache_dir=active.hf_cache_dir,
+                                use_cache_env=active._custom_hf_cache_dir is not None,
+                                expected_bytes=int(body.get("expectedBytes") or 0),
                             )
                             self._send_json(HTTPStatus.ACCEPTED, job)
                             return
@@ -513,10 +520,8 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             entry = active.gguf_store.register_local(
                                 name=str(body.get("model") or ""),
                                 local_path=str(body.get("localPath") or ""),
-                                copy_to_managed=bool(body.get("copyToManaged", False)),
                                 model_type=str(body.get("modelType") or "llm"),
                             )
-                            action_word = "Copied" if entry.get("managed") else "Linked"
                             self._send_json(
                                 HTTPStatus.OK,
                                 {
@@ -525,7 +530,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                     "hub": hub,
                                     "status": "completed",
                                     "percent": 100,
-                                    "message": f"{action_word} local GGUF: {entry['id']}",
+                                    "message": f"Linked local GGUF: {entry['id']}",
                                     "entry": entry,
                                 },
                             )
@@ -663,6 +668,18 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             enable_think = bool(body.get("enableThink", False))
 
             active = services.runtimes.get_active()
+            if has_image_attachments(attachments) and active.supports_vision(model) is False:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": (
+                            f"Model '{model}' is text-only (no vision support / mmproj projector). "
+                            "Select a VLM model (such as Qwen3.5-4B or Ministral-3-3B) or remove the image."
+                        )
+                    },
+                )
+                return
+
             try:
                 active.prepare_model(model, env_report=services.environment)
             except (ModelActionError, FileNotFoundError, RuntimeError, TimeoutError) as exc:
@@ -678,17 +695,6 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 user_prompt=prompt,
                 max_prompt_chars=max_prompt_chars,
             )
-            if budgeted.get("hasImages") and active.supports_vision(model) is False:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {
-                        "error": (
-                            f"Model '{model}' is text-only (no vision support / mmproj projector). "
-                            "Select a VLM model (such as Qwen3.5-4B or Ministral-3-3B) or remove the image."
-                        )
-                    },
-                )
-                return
             max_tokens = compute_max_tokens(
                 context_tokens=ctx_tokens,
                 api_messages=budgeted["apiMessages"],

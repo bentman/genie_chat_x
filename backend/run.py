@@ -123,6 +123,7 @@ def launch_desktop_window(url: str) -> None:
 
 def _register_shutdown_hooks(server, services) -> None:
     def _shutdown() -> None:
+        services.pulls.stop_all()
         services.runtimes.stop_all_owned()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
@@ -194,6 +195,7 @@ def main() -> None:
     inst_file = _instance_file()
 
     def _cleanup() -> None:
+        services.pulls.stop_all()
         services.runtimes.stop_all_owned()
         try:
             if inst_file.is_file():

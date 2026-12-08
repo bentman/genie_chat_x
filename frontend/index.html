@@ -138,8 +138,8 @@
           <hr class="divider" />
           <div class="form-grid">
             <label class="field" id="cfgLlamaPathField">
-              <span>Custom llama.exe / llama-server.exe Path (optional)</span>
-              <input type="text" id="cfgLlamaPath" placeholder="Auto-detected from PATH (llama.exe / llama-server.exe) or %LOCALAPPDATA%\GenieChatX\runtimes" />
+              <span>Custom llama.exe Path (optional)</span>
+              <input type="text" id="cfgLlamaPath" placeholder="Auto-detected from PATH (install via: irm https://llama.app/install.ps1 | iex)" />
             </label>
             <label class="field" id="cfgContextSizeField">
               <span>Context Length (optional GGUF override, e.g. 4096 / 8192)</span>
@@ -151,7 +151,7 @@
             </label>
           </div>
           <div class="inline-row">
-            <button class="btn btn-secondary btn-sm" type="submit">Save Runtime Settings</button>
+            <button class="btn btn-secondary btn-sm" id="saveRuntimeCfgBtn" type="submit">Save Runtime Settings</button>
             <button class="btn btn-secondary btn-sm" id="rescanEnvBtn" type="button">Re-scan Hardware</button>
             <span class="subtitle" id="runtimeCfgStatus"></span>
           </div>
@@ -198,10 +198,6 @@
               <option value="llm">LLM (Text)</option>
               <option value="vlm">VLM (Vision)</option>
             </select>
-            <label class="toggle hidden" id="localCopyWrap" title="Unchecked links your existing GGUF in place with zero copy; removing a link never deletes source files">
-              <input type="checkbox" id="localCopyCheckbox" />
-              <span>Copy into managed cache (optional)</span>
-            </label>
             <button class="btn btn-primary" id="localSubmitBtn" type="submit">Import Copy</button>
           </form>
         </div>

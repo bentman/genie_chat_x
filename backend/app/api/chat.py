@@ -197,6 +197,19 @@ def compute_max_tokens(
     return max(256, min(remaining, cap))
 
 
+def _is_valid_image_attachment(item: object) -> bool:
+    return (
+        isinstance(item, dict)
+        and str(item.get("kind") or "") == "image"
+        and str(item.get("dataUrl") or "").startswith("data:image/")
+    )
+
+
+def has_image_attachments(attachments: list[dict[str, object]]) -> bool:
+    """Return True when attachments contain at least one valid image data URL."""
+    return any(_is_valid_image_attachment(a) for a in attachments)
+
+
 def budget_context(
     *,
     history: list[dict[str, object]],
@@ -222,12 +235,7 @@ def budget_context(
         a for a in attachments
         if isinstance(a, dict) and str(a.get("kind") or "text") != "image"
     ]
-    raw_images = [
-        a for a in attachments
-        if isinstance(a, dict)
-        and str(a.get("kind") or "") == "image"
-        and str(a.get("dataUrl") or "").startswith("data:image/")
-    ]
+    raw_images = [a for a in attachments if _is_valid_image_attachment(a)]
     kept_images = raw_images[:3]
     if len(raw_images) > 3:
         disclosures.append(f"Omitted {len(raw_images) - 3} extra image(s); max 3 images per message.")

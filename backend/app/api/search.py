@@ -17,7 +17,9 @@ _USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; {_ARCH_TAG}) GenieChatX/1.0"
 _SPACE_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _CMD_PREFIX_RE = re.compile(
-    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|find(?:\s+me)?|google)\s+",
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:search(?:\s+the\s+web)?(?:\s+(?:for|about|to\s+(?:answer|find|check|explain)))?"
+    r"|look\s+up|find(?:\s+me)?|google)\s+",
     re.IGNORECASE,
 )
 _STOPWORDS = {

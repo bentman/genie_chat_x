@@ -61,6 +61,7 @@
   const cfgContextSize = document.getElementById('cfgContextSize');
   const cfgKeepAliveField = document.getElementById('cfgKeepAliveField');
   const cfgKeepAlive = document.getElementById('cfgKeepAlive');
+  const saveRuntimeCfgBtn = document.getElementById('saveRuntimeCfgBtn');
   const rescanEnvBtn = document.getElementById('rescanEnvBtn');
   const runtimeCfgStatus = document.getElementById('runtimeCfgStatus');
 
@@ -84,8 +85,6 @@
   const localNameInput = document.getElementById('localNameInput');
   const localPathInput = document.getElementById('localPathInput');
   const localTypeSelect = document.getElementById('localTypeSelect');
-  const localCopyWrap = document.getElementById('localCopyWrap');
-  const localCopyCheckbox = document.getElementById('localCopyCheckbox');
   const localSubmitBtn = document.getElementById('localSubmitBtn');
 
   const searchConfigForm = document.getElementById('searchConfigForm');
@@ -698,16 +697,14 @@
     if (isGeniex) {
       installedHeading.textContent = 'Installed Models (geniex list --format json)';
       localImportHint.textContent = 'Importing via localfs copies your model folder or AI Hub .zip archive into GenieX cache.';
-      localCopyWrap.classList.add('hidden');
       localSubmitBtn.textContent = 'Import Copy';
       emptySubtitle.innerHTML = 'Powered locally on your Snapdragon X laptop via GenieX. Drop a file here, toggle <strong>Web Search</strong> for fresh snippets, or manage models in the <strong>Models</strong> tab.';
       promptInput.placeholder = 'Message GenieX or drop a file… (Enter to send, Shift+Enter for new line)';
       quitAppBtn.title = 'Stop app and any owned GenieX server';
     } else {
-      installedHeading.textContent = `Installed Models (${status.runtimeLabel || 'llama.cpp'})`;
-      localImportHint.textContent = 'Link an existing .gguf file or split-shard folder in place (zero disk copy), or check Copy to place a copy in the managed cache.';
-      localCopyWrap.classList.remove('hidden');
-      localSubmitBtn.textContent = localCopyCheckbox.checked ? 'Copy & Register' : 'Link Local GGUF';
+      installedHeading.textContent = 'Installed Models (llama serve --cache-list)';
+      localImportHint.textContent = 'Link an existing .gguf file or split-shard folder in place (zero disk copy; removing a link never deletes your files).';
+      localSubmitBtn.textContent = 'Link Local GGUF';
       emptySubtitle.textContent = '';
       emptySubtitle.append('Powered locally via ');
       const strongRt = document.createElement('strong');
@@ -720,7 +717,7 @@
       strongMd.textContent = 'Models';
       emptySubtitle.append(strongMd, ' tab.');
       promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'} or drop a file… (Enter to send, Shift+Enter for new line)`;
-      quitAppBtn.title = 'Stop app and any owned llama-server process';
+      quitAppBtn.title = 'Stop app and any owned llama serve process';
     }
   }
 
@@ -777,7 +774,7 @@
           statusText.textContent = `CUDA ${ver} detected · llama binary not found`;
           if (noticeBanner.classList.contains('hidden')) {
             showNotice(
-              `CUDA Toolkit v${ver} is detected, but llama.exe / llama-server.exe was not found. Open Models to set Custom llama Path or view setup instructions.`,
+              `CUDA Toolkit v${ver} is detected, but llama.exe was not found. Install via \`irm https://llama.app/install.ps1 | iex\` or set Custom llama.exe Path in Models.`,
               false,
               null,
               { label: 'Open Models & Setup', onClick: () => switchTab('models') },
@@ -1288,7 +1285,12 @@
         btn.className = 'btn btn-primary btn-sm';
         btn.textContent = `Download ${v.precision}`;
         btn.addEventListener('click', () => {
-          void startPull({ model: data.repo, precision: v.precision, modelHub: 'hf' });
+          void startPull({
+            model: data.repo,
+            precision: v.precision,
+            modelHub: 'hf',
+            expectedBytes: v.totalBytes || 0,
+          });
         });
         tdA.appendChild(btn);
 
@@ -1449,10 +1451,11 @@
 
   runtimeConfigForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const ctxVal = cfgContextSize.value.trim();
+    const kaVal = cfgKeepAlive.value.trim();
     runtimeCfgStatus.textContent = 'Saving…';
+    saveRuntimeCfgBtn.disabled = true;
     try {
-      const ctxVal = cfgContextSize.value.trim();
-      const kaVal = cfgKeepAlive.value.trim();
       await apiJson('/api/runtime/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1467,17 +1470,13 @@
       await loadEnvironment();
     } catch (err) {
       runtimeCfgStatus.textContent = err.message;
+    } finally {
+      saveRuntimeCfgBtn.disabled = false;
     }
   });
 
   rescanEnvBtn.addEventListener('click', () => {
     void loadEnvironment(true).then(() => refreshStatusAndInstalled());
-  });
-
-  localCopyCheckbox.addEventListener('change', () => {
-    if (currentStatus && currentStatus.activeRuntime !== 'geniex') {
-      localSubmitBtn.textContent = localCopyCheckbox.checked ? 'Copy & Register' : 'Link Local GGUF';
-    }
   });
 
   startGeniexBtn.addEventListener('click', async () => {
@@ -1551,7 +1550,6 @@
       localPath: localPathInput.value.trim(),
       modelType: localTypeSelect.value,
       modelHub: isLlama ? 'local_gguf' : 'localfs',
-      copyToManaged: isLlama ? localCopyCheckbox.checked : true,
     });
   });
 

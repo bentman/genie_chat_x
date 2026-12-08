@@ -119,6 +119,10 @@ class SearchTests(unittest.TestCase):
             distill_search_query("search for a ai chat app that uses qualcomm geniex"),
             "ai chat app qualcomm geniex",
         )
+        self.assertEqual(
+            distill_search_query('search to answer "meaning of life>'),
+            "meaning life",
+        )
         self.assertEqual(extract_keywords("What is Snapdragon X NPU?"), ["snapdragon", "npu"])
 
         with tempfile.TemporaryDirectory() as tmp:

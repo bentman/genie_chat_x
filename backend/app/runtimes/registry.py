@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager
-from app.environment import app_data_dir, default_gguf_models_dir, detect_environment
+from app.environment import app_data_dir, detect_environment
 from app.runtimes.base import RuntimeAdapter
 from app.runtimes.geniex_adapter import GenieXAdapter
 from app.runtimes.llamacpp_adapter import DEFAULT_LLAMA_BASE_URL, GgufModelStore, LlamaCppAdapter
@@ -29,7 +29,6 @@ class RuntimeConfigStore:
         return {
             "preferredRuntime": None,
             "llamaServerPath": "",
-            "modelsDir": "",
             "contextSize": None,
             "keepAliveSeconds": DEFAULT_KEEPALIVE_SECONDS,
         }
@@ -49,7 +48,6 @@ class RuntimeConfigStore:
         if cfg["preferredRuntime"] not in SUPPORTED_RUNTIMES:
             cfg["preferredRuntime"] = None
         cfg["llamaServerPath"] = str(cfg.get("llamaServerPath") or "").strip()
-        cfg["modelsDir"] = str(cfg.get("modelsDir") or "").strip()
         ctx = cfg.get("contextSize")
         cfg["contextSize"] = int(ctx) if isinstance(ctx, int) and 1024 <= ctx <= 131072 else None
         ka = cfg.get("keepAliveSeconds")
@@ -69,14 +67,8 @@ class RuntimeConfigStore:
         if "llamaServerPath" in patch:
             raw_path = str(patch["llamaServerPath"] or "").strip()
             if raw_path and not Path(raw_path).is_file():
-                raise ValueError(f"llama.exe / llama-server.exe not found at: {raw_path}")
+                raise ValueError(f"llama.exe not found at: {raw_path}")
             current["llamaServerPath"] = raw_path
-
-        if "modelsDir" in patch:
-            raw_dir = str(patch["modelsDir"] or "").strip()
-            if raw_dir and not Path(raw_dir).exists():
-                raise ValueError(f"Models directory does not exist: {raw_dir}")
-            current["modelsDir"] = raw_dir
 
         if "contextSize" in patch:
             raw_ctx = patch["contextSize"]
@@ -149,6 +141,7 @@ class RuntimeRegistry:
         config_store: RuntimeConfigStore | None = None,
         geniex_manager: GenieXManager | None = None,
         gguf_store: GgufModelStore | None = None,
+        hf_cache_dir: Path | None = None,
         llama_base_url: str = DEFAULT_LLAMA_BASE_URL,
     ) -> None:
         self.config_store = config_store or RuntimeConfigStore()
@@ -159,8 +152,7 @@ class RuntimeRegistry:
             llama_base_url=llama_base_url,
         )
 
-        models_dir = Path(cfg["modelsDir"]) if cfg["modelsDir"] else default_gguf_models_dir()
-        self.gguf_store = gguf_store or GgufModelStore(managed_dir=models_dir)
+        self.gguf_store = gguf_store or GgufModelStore()
         self.geniex_manager = geniex_manager or GenieXManager()
 
         self.adapters: dict[str, RuntimeAdapter] = {
@@ -172,6 +164,7 @@ class RuntimeRegistry:
             "llama-cuda": LlamaCppAdapter(
                 mode="cuda",
                 gguf_store=self.gguf_store,
+                hf_cache_dir=hf_cache_dir,
                 base_url=llama_base_url,
                 binary_path=cfg["llamaServerPath"] or None,
                 context_override=cfg["contextSize"],
@@ -179,6 +172,7 @@ class RuntimeRegistry:
             "llama-cpu": LlamaCppAdapter(
                 mode="cpu",
                 gguf_store=self.gguf_store,
+                hf_cache_dir=hf_cache_dir,
                 base_url=llama_base_url,
                 binary_path=cfg["llamaServerPath"] or None,
                 context_override=cfg["contextSize"],
@@ -219,8 +213,6 @@ class RuntimeRegistry:
             if isinstance(adapter, LlamaCppAdapter):
                 adapter.binary_path = cfg["llamaServerPath"] or None
                 adapter.context_override = cfg["contextSize"]
-                if cfg["modelsDir"]:
-                    adapter.gguf_store.managed_dir = Path(cfg["modelsDir"])
         return self.environment
 
     def available_runtimes(self) -> list[dict[str, Any]]:

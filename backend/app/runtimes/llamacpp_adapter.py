@@ -1,4 +1,4 @@
-"""llama.cpp (`llama-server.exe`) runtime adapter, GGUF catalog, and VRAM/RAM offload calculator."""
+"""llama.exe runtime adapter, native HF Hub cache manager, link-only GGUF catalog, and VRAM calculator."""
 
 from __future__ import annotations
 
@@ -28,8 +28,9 @@ from app.api.models import (
 from app.environment import (
     app_data_dir,
     build_cuda_subprocess_env,
-    default_gguf_models_dir,
+    find_llama_binary,
     inspect_llama_binary,
+    llama_hf_cache_dir,
     llama_server_command_prefix,
 )
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities, validate_loopback_base_url
@@ -141,17 +142,294 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
     return out
 
 
-class GgufModelStore:
-    """Thread-safe atomic JSON catalog for managed and linked local GGUF models."""
+_CACHE_LIST_RE = re.compile(r"^\s*\d+\.\s+(\S+)\s*$")
 
-    def __init__(
-        self,
-        *,
-        catalog_path: Path | None = None,
-        managed_dir: Path | None = None,
-    ) -> None:
+
+def parse_llama_cache_list(raw_output: str) -> list[str]:
+    """Parse `llama serve --cache-list` numbered model IDs (`<owner>/<repo>:<quant>`)."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for line in (raw_output or "").splitlines():
+        m = _CACHE_LIST_RE.match(line)
+        if not m:
+            continue
+        mid = m.group(1).strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
+    return ids
+
+
+def _hf_quant_for_path(path: Path, snap_dir: Path) -> str:
+    tag = _detect_quant_tag(path.name)
+    if tag == "GGUF" and path.parent != snap_dir:
+        parent_tag = _detect_quant_tag(path.parent.name)
+        if parent_tag != "GGUF":
+            return parent_tag
+    return tag
+
+
+def _resolve_snapshot_dir(repo_dir: Path) -> Path | None:
+    refs_main = repo_dir / "refs" / "main"
+    snapshots_dir = repo_dir / "snapshots"
+    if not snapshots_dir.is_dir():
+        return None
+    if refs_main.is_file():
+        try:
+            rev = refs_main.read_text(encoding="utf-8").strip()
+            if rev:
+                cand = (snapshots_dir / rev).resolve()
+                if cand.is_dir() and cand.is_relative_to(snapshots_dir.resolve()):
+                    return cand
+        except OSError:
+            pass
+    subdirs = [d for d in snapshots_dir.iterdir() if d.is_dir()]
+    subdirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    for sub in subdirs:
+        if any(sub.rglob("*.gguf")):
+            return sub
+    return subdirs[0] if subdirs else None
+
+
+def inspect_hf_cache_entry(
+    model_id: str,
+    *,
+    cache_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve `<owner>/<repo>[:<quant>]` from llama.exe's HF Hub cache (`~/.cache/huggingface/hub`)."""
+    clean = (model_id or "").strip()
+    if not clean or "/" not in clean:
+        return None
+    if ":" in clean:
+        repo, req_prec = clean.rsplit(":", 1)
+    else:
+        repo, req_prec = clean, ""
+    if "/" not in repo:
+        return None
+    owner, repo_name = repo.split("/", 1)
+    if not owner or not repo_name:
+        return None
+
+    root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
+    repo_dir = (root / f"models--{owner}--{repo_name}").resolve()
+    if not repo_dir.is_relative_to(root) or not repo_dir.is_dir():
+        return None
+
+    snap_dir = _resolve_snapshot_dir(repo_dir)
+    if snap_dir is None:
+        return None
+
+    all_ggufs = sorted([p for p in snap_dir.rglob("*.gguf") if p.is_file()], key=lambda p: p.name.lower())
+    proj_files = [p for p in all_ggufs if "mmproj" in p.name.lower()]
+    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower()]
+    if not main_files:
+        return None
+
+    if req_prec:
+        matched = [p for p in main_files if _hf_quant_for_path(p, snap_dir).upper() == req_prec.upper()]
+        if not matched:
+            matched = [p for p in main_files if req_prec.lower() in p.name.lower()]
+        if not matched and req_prec.upper() in {"DEFAULT", "GGUF"}:
+            distinct_tags = {_hf_quant_for_path(p, snap_dir) for p in main_files}
+            if len(distinct_tags) == 1:
+                matched = main_files
+        if not matched:
+            return None
+        precision = req_prec
+    else:
+        first_tag = _hf_quant_for_path(main_files[0], snap_dir)
+        matched = [p for p in main_files if _hf_quant_for_path(p, snap_dir) == first_tag]
+        precision = first_tag
+
+    chosen_mmproj = min(proj_files, key=lambda p: p.stat().st_size) if proj_files else None
+    total_bytes = sum(p.stat().st_size for p in matched) + (chosen_mmproj.stat().st_size if chosen_mmproj else 0)
+    meta = read_gguf_metadata(matched[0])
+    return {
+        "id": f"{repo}:{precision}",
+        "name": repo,
+        "precision": precision,
+        "type": "vlm" if chosen_mmproj else "llm",
+        "runtime": "llama.cpp",
+        "source": "hf_cache",
+        "managed": True,
+        "entryPath": str(matched[0]),
+        "files": [str(p) for p in matched],
+        "mmprojPath": str(chosen_mmproj) if chosen_mmproj else None,
+        "sizeBytes": total_bytes,
+        "ggufMeta": meta,
+        "repoDir": str(repo_dir),
+        "snapshotDir": str(snap_dir),
+    }
+
+
+def _scan_hf_cache_ids(root: Path) -> list[str]:
+    if not root.is_dir():
+        return []
+    ids: list[str] = []
+    for repo_dir in sorted(root.glob("models--*"), key=lambda p: p.name.lower()):
+        if not repo_dir.is_dir():
+            continue
+        rest = repo_dir.name[len("models--"):]
+        if "--" not in rest:
+            continue
+        owner, repo_name = rest.split("--", 1)
+        snap_dir = _resolve_snapshot_dir(repo_dir)
+        if snap_dir is None:
+            continue
+        main_files = sorted(
+            [p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower()],
+            key=lambda p: p.name.lower(),
+        )
+        seen_quants: list[str] = []
+        for p in main_files:
+            q = _hf_quant_for_path(p, snap_dir)
+            if q not in seen_quants:
+                seen_quants.append(q)
+                ids.append(f"{owner}/{repo_name}:{q}")
+    return ids
+
+
+def list_hf_cached_models(
+    binary: str | None = None,
+    *,
+    cache_dir: Path | None = None,
+    use_cache_env: bool = False,
+) -> list[dict[str, Any]]:
+    """List HF-cached GGUF models via `llama serve --cache-list` (with direct HF cache scan fallback)."""
+    root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
+    cached_ids: list[str] = []
+
+    if binary and Path(binary).is_file():
+        env = None
+        if use_cache_env:
+            env = os.environ.copy()
+            env["LLAMA_CACHE"] = str(root)
+        try:
+            proc = subprocess.run(
+                [*llama_server_command_prefix(binary), "--cache-list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                env=env,
+                creationflags=_CREATE_NO_WINDOW,
+                check=False,
+            )
+            if proc.returncode == 0:
+                cached_ids = parse_llama_cache_list(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            cached_ids = []
+
+    if not cached_ids:
+        cached_ids = _scan_hf_cache_ids(root)
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for mid in cached_ids:
+        entry = inspect_hf_cache_entry(mid, cache_dir=root)
+        if not entry:
+            continue
+        name = str(entry["name"])
+        prec = str(entry["precision"])
+        bucket = grouped.setdefault(
+            name,
+            {
+                "name": name,
+                "sizeBytes": 0,
+                "runtime": "llama.cpp",
+                "type": str(entry.get("type") or "llm"),
+                "precisions": [],
+                "variants": {},
+            },
+        )
+        if entry.get("type") == "vlm":
+            bucket["type"] = "vlm"
+        if prec not in bucket["precisions"]:
+            bucket["precisions"].append(prec)
+        bucket["sizeBytes"] += int(entry.get("sizeBytes") or 0)
+        bucket["variants"][prec] = {
+            "id": entry["id"],
+            "managed": True,
+            "source": "hf_cache",
+            "missingOnDisk": False,
+            "entryPath": str(entry["entryPath"]),
+            "sizeBytes": int(entry.get("sizeBytes") or 0),
+            "ggufMeta": entry.get("ggufMeta") or {},
+        }
+    return list(grouped.values())
+
+
+def remove_hf_cached_model(
+    target: str,
+    *,
+    allow_whole_model: bool = False,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Safely remove one `<repo>:<quant>` variant (or whole repo) from the HF Hub cache."""
+    clean = (target or "").strip()
+    if not clean or "/" not in clean:
+        return False
+    repo_part = clean.rsplit(":", 1)[0] if ":" in clean else clean
+    if "/" not in repo_part:
+        return False
+    owner, repo_name = repo_part.split("/", 1)
+    root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
+    repo_dir = (root / f"models--{owner}--{repo_name}").resolve()
+    if not repo_dir.is_relative_to(root) or not repo_dir.is_dir():
+        return False
+
+    if allow_whole_model and ":" not in clean:
+        shutil.rmtree(repo_dir)
+        return True
+
+    entry = inspect_hf_cache_entry(clean, cache_dir=root)
+    if not entry:
+        return False
+
+    snap_dir = Path(str(entry["snapshotDir"]))
+    blobs_dir = (repo_dir / "blobs").resolve()
+    candidate_blobs: set[Path] = set()
+
+    for raw_f in entry.get("files") or []:
+        fp = Path(str(raw_f))
+        try:
+            if fp.is_symlink():
+                resolved_blob = fp.resolve()
+                if resolved_blob.is_relative_to(blobs_dir):
+                    candidate_blobs.add(resolved_blob)
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    remaining_weights = [
+        p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower()
+    ]
+    if not remaining_weights:
+        shutil.rmtree(repo_dir)
+        return True
+
+    if candidate_blobs and (repo_dir / "snapshots").is_dir():
+        still_referenced: set[Path] = set()
+        for other in (repo_dir / "snapshots").rglob("*"):
+            if other.is_symlink():
+                try:
+                    still_referenced.add(other.resolve())
+                except OSError:
+                    pass
+        for blob in candidate_blobs - still_referenced:
+            try:
+                if blob.is_relative_to(blobs_dir):
+                    blob.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return True
+
+
+class GgufModelStore:
+    """Thread-safe link-in-place JSON catalog for optional local GGUF models (never copies or deletes user files)."""
+
+    def __init__(self, *, catalog_path: Path | None = None) -> None:
         self.catalog_path = catalog_path or (app_data_dir() / "gguf_models.json")
-        self.managed_dir = managed_dir or default_gguf_models_dir()
         self._lock = threading.Lock()
 
     def _read_unlocked(self) -> list[dict[str, Any]]:
@@ -179,44 +457,11 @@ class GgufModelStore:
             self._write_unlocked(entries)
         return dict(entry)
 
-    def register_managed(
-        self,
-        *,
-        name: str,
-        precision: str,
-        files: list[Path],
-        mmproj_path: Path | None = None,
-        model_type: str = "llm",
-    ) -> dict[str, Any]:
-        if not files:
-            raise ModelActionError("Cannot register managed GGUF model with no files.")
-        resolved_files = [str(Path(f).resolve()) for f in files]
-        total_size = sum(Path(f).stat().st_size for f in resolved_files if Path(f).is_file())
-        if mmproj_path and Path(mmproj_path).is_file():
-            total_size += Path(mmproj_path).stat().st_size
-        meta = read_gguf_metadata(resolved_files[0])
-        entry = {
-            "id": f"{name}:{precision}",
-            "name": name,
-            "precision": precision,
-            "type": model_type,
-            "runtime": "llama.cpp",
-            "entryPath": resolved_files[0],
-            "files": resolved_files,
-            "mmprojPath": str(Path(mmproj_path).resolve()) if mmproj_path else None,
-            "sizeBytes": total_size,
-            "managed": True,
-            "ggufMeta": meta,
-            "createdAt": time.time(),
-        }
-        return self._upsert(entry)
-
     def register_local(
         self,
         *,
         name: str,
         local_path: str,
-        copy_to_managed: bool = False,
         model_type: str = "llm",
     ) -> dict[str, Any]:
         clean_name = (name or "").strip().strip("/")
@@ -281,38 +526,7 @@ class GgufModelStore:
         if mmproj_file and mtype == "llm":
             mtype = "vlm"
 
-        if copy_to_managed:
-            total_bytes = sum(p.stat().st_size for p in weight_files) + (
-                mmproj_file.stat().st_size if mmproj_file else 0
-            )
-            self.managed_dir.mkdir(parents=True, exist_ok=True)
-            free_bytes = get_disk_info(self.managed_dir)["freeBytes"]
-            if total_bytes + (128 * 1024 * 1024) >= free_bytes:
-                raise ModelActionError("Not enough free disk space to copy GGUF files into managed cache.")
-            safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "__", slug)
-            safe_prec = re.sub(r"[^A-Za-z0-9._-]+", "_", precision)
-            dest_dir = (self.managed_dir.resolve() / safe_slug / safe_prec).resolve()
-            if not dest_dir.is_relative_to(self.managed_dir.resolve()):
-                raise ModelActionError("Invalid managed destination path.")
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            copied: list[Path] = []
-            for p in weight_files:
-                dst = dest_dir / p.name
-                shutil.copy2(p, dst)
-                copied.append(dst)
-            copied_mmproj = None
-            if mmproj_file:
-                copied_mmproj = dest_dir / mmproj_file.name
-                shutil.copy2(mmproj_file, copied_mmproj)
-            return self.register_managed(
-                name=slug,
-                precision=precision,
-                files=copied,
-                mmproj_path=copied_mmproj,
-                model_type=mtype,
-            )
-
-        # Default: link-in-place (zero disk copy; removing never touches user files).
+        # Link-in-place only (zero disk copy; removing never touches user files).
         resolved_files = [str(p.resolve()) for p in weight_files]
         total_size = sum(Path(f).stat().st_size for f in resolved_files) + (
             mmproj_file.stat().st_size if mmproj_file else 0
@@ -353,7 +567,6 @@ class GgufModelStore:
                 continue
             entry_path = Path(str(item.get("entryPath") or ""))
             exists = entry_path.is_file()
-            is_managed = bool(item.get("managed", False))
             bucket = grouped.setdefault(
                 name,
                 {
@@ -370,8 +583,8 @@ class GgufModelStore:
             bucket["sizeBytes"] += int(item.get("sizeBytes") or 0)
             bucket["variants"][prec] = {
                 "id": item["id"],
-                "managed": is_managed,
-                "source": "managed" if is_managed else "linked",
+                "managed": False,
+                "source": "linked",
                 "missingOnDisk": not exists,
                 "entryPath": str(entry_path),
                 "sizeBytes": int(item.get("sizeBytes") or 0),
@@ -379,21 +592,12 @@ class GgufModelStore:
             }
         return list(grouped.values())
 
-    def remove_model(self, target: str, *, allow_whole_model: bool = False) -> dict[str, Any]:
+    def remove_model(self, target: str, *, allow_whole_model: bool = False) -> bool:
+        """Unlink a local GGUF entry without touching files on disk; returns True if removed."""
         clean = (target or "").strip()
         if not clean:
             raise ModelActionError("Model target cannot be empty.")
-        if not allow_whole_model:
-            if ":" not in clean:
-                raise ModelActionError(
-                    "Deletion requires an explicit '<model>:<precision>' identifier to avoid removing other variants."
-                )
-            name_part, prec_part = clean.rsplit(":", 1)
-            if not name_part.strip() or not prec_part.strip():
-                raise ModelActionError("Invalid '<model>:<precision>' target.")
-
-        managed_root = self.managed_dir.resolve()
-        removed_entries: list[dict[str, Any]] = []
+        removed_any = False
         with self._lock:
             entries = self._read_unlocked()
             kept: list[dict[str, Any]] = []
@@ -402,51 +606,23 @@ class GgufModelStore:
                     item.get("id") == clean or item.get("name") == clean
                 )
                 if match:
-                    removed_entries.append(item)
+                    removed_any = True
                 else:
                     kept.append(item)
-            if not removed_entries:
-                raise ModelActionError(f"Model '{clean}' was not found in GGUF catalog.")
-            self._write_unlocked(kept)
-
-        deleted_files = False
-        for item in removed_entries:
-            # Linked local models NEVER delete source files on disk.
-            if not bool(item.get("managed", False)):
-                continue
-            paths_to_check = list(item.get("files") or [])
-            if item.get("mmprojPath"):
-                paths_to_check.append(item["mmprojPath"])
-            for raw_p in paths_to_check:
-                try:
-                    p = Path(str(raw_p)).resolve()
-                    if p.is_relative_to(managed_root) and p.is_file():
-                        p.unlink(missing_ok=True)
-                        deleted_files = True
-                        parent = p.parent
-                        if parent != managed_root and parent.is_relative_to(managed_root):
-                            try:
-                                parent.rmdir()
-                            except OSError:
-                                pass
-                except OSError:
-                    continue
-
-        return {
-            "removed": clean,
-            "deletedFiles": deleted_files,
-            "installed": self.list_installed_models(),
-        }
+            if removed_any:
+                self._write_unlocked(kept)
+        return removed_any
 
 
 class LlamaCppAdapter(RuntimeAdapter):
-    """Runtime adapter for Windows x64 llama-server.exe in CUDA or CPU mode."""
+    """Runtime adapter for Windows x64 llama.exe (`llama serve` / `llama download`) in CUDA or CPU mode."""
 
     def __init__(
         self,
         *,
         mode: str,
         gguf_store: GgufModelStore,
+        hf_cache_dir: Path | None = None,
         base_url: str = DEFAULT_LLAMA_BASE_URL,
         binary_path: str | None = None,
         context_override: int | None = None,
@@ -457,6 +633,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         self.runtime_id = f"llama-{mode}"
         self.display_name = "llama.cpp (NVIDIA CUDA)" if mode == "cuda" else "llama.cpp (x64 CPU)"
         self.gguf_store = gguf_store
+        self._custom_hf_cache_dir = hf_cache_dir
         self.base_url = validate_loopback_base_url(base_url, f"{self.runtime_id} URL")
         self.binary_path = binary_path
         self.context_override = context_override
@@ -469,6 +646,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._load_state: str = "idle"
         self._last_error: str | None = None
         self._supports_reasoning_flag: bool | None = None
+        self._supports_reasoning_budget: bool | None = None
+
+    @property
+    def hf_cache_dir(self) -> Path:
+        return self._custom_hf_cache_dir or llama_hf_cache_dir()
 
     def capabilities(self) -> RuntimeCapabilities:
         return RuntimeCapabilities(
@@ -490,7 +672,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             binary = rt.get("binary") or {}
             if rt.get("status") == "detected" and binary.get("path"):
                 return str(binary["path"])
-        return None
+        return find_llama_binary(self.binary_path)
 
     def _probe_health(self, timeout: float = 1.2) -> tuple[bool, bool, list[str]]:
         """Return (reachable, ready_200, model_ids)."""
@@ -523,7 +705,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         return reachable, ready, models
 
     def _probe_live_context(self, timeout: float = 0.6) -> int | None:
-        """Query llama-server /props for the actual allocated KV-cache n_ctx."""
+        """Query `llama serve` /props for the actual allocated KV-cache n_ctx."""
         try:
             req = urllib.request.Request(f"{self.base_url}/props", headers={"Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -591,7 +773,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             "lastError": self._last_error,
             "gpu": nv_gpu,
             "memory": (env_report or {}).get("memory") or get_memory_info(),
-            "disk": get_disk_info(self.gguf_store.managed_dir),
+            "disk": get_disk_info(self.hf_cache_dir),
             "capabilities": self.capabilities().to_dict(),
         }
 
@@ -609,9 +791,12 @@ class LlamaCppAdapter(RuntimeAdapter):
                 creationflags=_CREATE_NO_WINDOW,
                 check=False,
             )
-            self._supports_reasoning_flag = "--reasoning-format" in (proc.stdout or "")
+            help_text = proc.stdout or ""
+            self._supports_reasoning_flag = "--reasoning-format" in help_text
+            self._supports_reasoning_budget = "--reasoning-budget" in help_text
         except (OSError, subprocess.SubprocessError):
             self._supports_reasoning_flag = False
+            self._supports_reasoning_budget = False
         return self._supports_reasoning_flag
 
     def _build_launch_command(
@@ -626,28 +811,36 @@ class LlamaCppAdapter(RuntimeAdapter):
         threads: int,
         model: str,
     ) -> list[str]:
-        cmd = [
-            *llama_server_command_prefix(binary),
-            "-m",
-            str(entry["entryPath"]),
-            "--host",
-            host,
-            "--port",
-            str(port),
-            "-c",
-            str(ctx_len),
-            "-ngl",
-            str(gpu_layers),
-            "-t",
-            str(threads),
-            "--alias",
-            model,
-        ]
-        mmproj = entry.get("mmprojPath")
-        if mmproj and Path(str(mmproj)).is_file():
-            cmd.extend(["--mmproj", str(mmproj)])
+        cmd = llama_server_command_prefix(binary)
+        if entry.get("source") == "hf_cache":
+            cmd.extend(["-hf", model, "--offline"])
+        else:
+            cmd.extend(["-m", str(entry["entryPath"])])
+            mmproj = entry.get("mmprojPath")
+            if mmproj and Path(str(mmproj)).is_file():
+                cmd.extend(["--mmproj", str(mmproj)])
+        cmd.extend(
+            [
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "-c",
+                str(ctx_len),
+                "-ngl",
+                str(gpu_layers),
+                "-t",
+                str(threads),
+                "--alias",
+                model,
+            ]
+        )
         if self._supports_reasoning_format(binary):
             cmd.extend(["--reasoning-format", "auto"])
+            if self._supports_reasoning_budget:
+                # Cap thinking so small reasoning models always leave headroom to emit a final reply.
+                think_budget = 3072 if ctx_len >= 16384 else (2048 if ctx_len >= 8192 else 1280)
+                cmd.extend(["--reasoning-budget", str(think_budget)])
         return cmd
 
     def _drain_stderr(self, pipe: Any) -> None:
@@ -709,8 +902,15 @@ class LlamaCppAdapter(RuntimeAdapter):
                 f"Try a smaller quant (e.g., Q4_K_M / Q4_K_S) or CPU mode. ({tail})"
             )
         if "cuda" in lower and ("driver" in lower or "no kernel image" in lower or "not supported" in lower):
-            return f"CUDA runtime/driver incompatibility starting llama-server: {tail}"
-        return tail or f"llama-server exited early with code {code}"
+            return f"CUDA runtime/driver incompatibility starting llama serve: {tail}"
+        return tail or f"llama serve exited early with code {code}"
+
+    def _lookup_entry(self, model: str) -> dict[str, Any] | None:
+        # Match list_installed_models() precedence: live HF Hub cache takes priority over linked catalog.
+        return (
+            inspect_hf_cache_entry(model, cache_dir=self.hf_cache_dir)
+            or self.gguf_store.get_entry(model)
+        )
 
     def ensure_started(
         self,
@@ -721,18 +921,18 @@ class LlamaCppAdapter(RuntimeAdapter):
     ) -> dict[str, Any]:
         reachable, ready, external_models = self._probe_health()
         if reachable and not self.is_owned_running():
-            # External llama-server already running — never interrupt or replace it.
+            # External llama.exe server already running — never interrupt or replace it.
             return self.get_status(env_report)
 
         if not model:
-            installed = self.gguf_store.list_installed_models()
+            installed = self.list_installed_models()
             if installed:
                 first = installed[0]
                 precs = first.get("precisions") or []
                 if precs:
                     model = f"{first['name']}:{precs[0]}"
         if not model:
-            raise RuntimeError("Select or download a GGUF model first before starting llama-server.")
+            raise RuntimeError("Select or download a GGUF model first before starting llama.exe serve.")
 
         self.prepare_model(model, env_report=env_report)
         return self.get_status(env_report)
@@ -744,11 +944,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         env_report: dict[str, Any] | None = None,
         wait_seconds: float = 60.0,
     ) -> dict[str, Any]:
-        """Ensure the requested GGUF model is loaded in owned llama-server (or served externally)."""
+        """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally)."""
         reachable, ready, external_models = self._probe_health()
         if reachable and not self.is_owned_running():
             if not ready:
-                raise RuntimeError("External llama-server is currently loading a model; please wait and retry.")
+                raise RuntimeError("External llama serve is currently loading a model; please wait and retry.")
             return {
                 "ready": True,
                 "model": external_models[0] if external_models else model,
@@ -759,9 +959,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         if self.is_owned_running() and self._loaded_model == model and ready:
             return {"ready": True, "model": model, "switched": False}
 
-        entry = self.gguf_store.get_entry(model)
+        entry = self._lookup_entry(model)
         if not entry:
-            raise ModelActionError(f"Model '{model}' is not registered in the GGUF catalog.")
+            raise ModelActionError(f"Model '{model}' is not found in the Hugging Face cache or linked GGUF catalog.")
         entry_path = Path(str(entry.get("entryPath") or ""))
         if not entry_path.is_file():
             raise ModelActionError(f"Model file missing on disk: {entry_path}")
@@ -769,7 +969,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         binary = self._resolve_binary(env_report)
         if not binary:
             rt_reason = ((env_report or {}).get("runtimes") or {}).get(self.runtime_id, {}).get("reason")
-            raise FileNotFoundError(rt_reason or f"Compatible llama.exe / llama-server.exe for {self.runtime_id} was not found.")
+            raise FileNotFoundError(rt_reason or f"Compatible llama.exe for {self.runtime_id} was not found.")
 
         self.stop_owned()
 
@@ -794,6 +994,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._load_state = "loading"
 
         sub_env = build_cuda_subprocess_env((env_report or {}).get("cudaToolkit")) if self.mode == "cuda" else None
+        if self._custom_hf_cache_dir is not None:
+            sub_env = dict(sub_env or os.environ)
+            sub_env["LLAMA_CACHE"] = str(self._custom_hf_cache_dir.resolve())
         bin_parent = Path(binary).parent
         proc_cwd = None if "windowsapps" in str(bin_parent).lower() else str(bin_parent)
         with self._lock:
@@ -833,7 +1036,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             time.sleep(0.35)
 
         self._load_state = "error"
-        self._last_error = "Timed out waiting for llama-server to finish loading the model."
+        self._last_error = "Timed out waiting for llama serve to finish loading the model."
         self.stop_owned()
         raise TimeoutError(self._last_error)
 
@@ -857,7 +1060,37 @@ class LlamaCppAdapter(RuntimeAdapter):
         return {"stopped": True}
 
     def list_installed_models(self) -> list[dict[str, Any]]:
-        models = self.gguf_store.list_installed_models()
+        binary = self._resolve_binary()
+        hf_models = list_hf_cached_models(
+            binary,
+            cache_dir=self.hf_cache_dir,
+            use_cache_env=self._custom_hf_cache_dir is not None,
+        )
+        linked_models = self.gguf_store.list_installed_models()
+
+        by_name: dict[str, dict[str, Any]] = {}
+        models: list[dict[str, Any]] = []
+        for src_list in (hf_models, linked_models):
+            for item in src_list:
+                name = str(item["name"])
+                existing = by_name.get(name)
+                if existing is None:
+                    copied = {
+                        **item,
+                        "precisions": list(item.get("precisions") or []),
+                        "variants": dict(item.get("variants") or {}),
+                    }
+                    by_name[name] = copied
+                    models.append(copied)
+                else:
+                    if item.get("type") == "vlm":
+                        existing["type"] = "vlm"
+                    for p in item.get("precisions") or []:
+                        if p not in existing["precisions"]:
+                            existing["precisions"].append(p)
+                            existing["variants"][p] = item["variants"][p]
+                            existing["sizeBytes"] += int(item["variants"][p].get("sizeBytes") or 0)
+
         reachable, ready, external_models = self._probe_health(timeout=0.6)
         if reachable and ready and not self.is_owned_running() and external_models:
             known_ids = {
@@ -891,16 +1124,42 @@ class LlamaCppAdapter(RuntimeAdapter):
         return models
 
     def remove_model(self, target: str, *, allow_whole_model: bool = False) -> dict[str, Any]:
-        if target.endswith(":external"):
+        clean = (target or "").strip()
+        if not clean:
+            raise ModelActionError("Model target cannot be empty.")
+        if clean.endswith(":external"):
             raise ModelActionError("Externally served models cannot be removed from genie_chat_x.")
+        if not allow_whole_model:
+            if ":" not in clean:
+                raise ModelActionError(
+                    "Deletion requires an explicit '<model>:<precision>' identifier to avoid removing other variants."
+                )
+            name_part, prec_part = clean.rsplit(":", 1)
+            if not name_part.strip() or not prec_part.strip():
+                raise ModelActionError("Invalid '<model>:<precision>' target.")
+
         if self.is_owned_running() and (
-            self._loaded_model == target or (allow_whole_model and self._loaded_model and self._loaded_model.startswith(f"{target}:"))
+            self._loaded_model == clean or (allow_whole_model and self._loaded_model and self._loaded_model.startswith(f"{clean}:"))
         ):
             self.stop_owned()
-        return self.gguf_store.remove_model(target, allow_whole_model=allow_whole_model)
+
+        deleted_hf = remove_hf_cached_model(
+            clean,
+            allow_whole_model=allow_whole_model,
+            cache_dir=self.hf_cache_dir,
+        )
+        unlinked = self.gguf_store.remove_model(clean, allow_whole_model=allow_whole_model)
+        if not unlinked and not deleted_hf:
+            raise ModelActionError(f"Model '{clean}' was not found in HF cache or linked GGUF catalog.")
+
+        return {
+            "removed": clean,
+            "deletedFiles": deleted_hf,
+            "installed": self.list_installed_models(),
+        }
 
     def supports_vision(self, model: str) -> bool | None:
-        entry = self.gguf_store.get_entry(model)
+        entry = self._lookup_entry(model)
         if not entry:
             return None
         mmproj = entry.get("mmprojPath")

@@ -2,7 +2,15 @@
 
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities, validate_loopback_base_url
 from app.runtimes.geniex_adapter import GenieXAdapter
-from app.runtimes.llamacpp_adapter import GgufModelStore, LlamaCppAdapter, read_gguf_metadata
+from app.runtimes.llamacpp_adapter import (
+    GgufModelStore,
+    LlamaCppAdapter,
+    inspect_hf_cache_entry,
+    list_hf_cached_models,
+    parse_llama_cache_list,
+    read_gguf_metadata,
+    remove_hf_cached_model,
+)
 from app.runtimes.registry import RuntimeConfigStore, RuntimeRegistry, suggest_replacement_model
 
 __all__ = [
@@ -13,7 +21,11 @@ __all__ = [
     "RuntimeCapabilities",
     "RuntimeConfigStore",
     "RuntimeRegistry",
+    "inspect_hf_cache_entry",
+    "list_hf_cached_models",
+    "parse_llama_cache_list",
     "read_gguf_metadata",
+    "remove_hf_cached_model",
     "suggest_replacement_model",
     "validate_loopback_base_url",
 ]

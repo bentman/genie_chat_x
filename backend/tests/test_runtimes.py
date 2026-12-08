@@ -1,8 +1,8 @@
-"""Portable unit and loopback mock-server tests for llama.cpp runtime adapter, GGUF catalog, and API routes."""
+"""Portable unit and loopback mock-server tests for llama.exe adapter, HF Hub cache, and API routes."""
 
 from __future__ import annotations
 
-import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -23,7 +23,17 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.api.chat import ThinkTagStreamParser, compute_max_tokens, compute_prompt_char_budget
 from app.api.models import ModelActionError, PullJobManager, estimate_llama_fit
-from app.runtimes import GenieXAdapter, GgufModelStore, LlamaCppAdapter, RuntimeConfigStore, read_gguf_metadata, suggest_replacement_model
+from app.runtimes import (
+    GenieXAdapter,
+    GgufModelStore,
+    LlamaCppAdapter,
+    RuntimeConfigStore,
+    inspect_hf_cache_entry,
+    list_hf_cached_models,
+    parse_llama_cache_list,
+    read_gguf_metadata,
+    suggest_replacement_model,
+)
 from app.server import create_http_server, create_services
 
 
@@ -69,8 +79,8 @@ def _fake_x64_env(total_vram_gb: int = 12, free_vram_gb: int = 10) -> dict[str, 
         "python": {"venv": {"status": "detected"}},
         "runtimes": {
             "geniex": {"id": "geniex", "status": "incompatible", "reason": "x64 host"},
-            "llama-cuda": {"id": "llama-cuda", "status": "detected", "reason": "CUDA ready", "binary": {"path": "C:\\llama\\llama-server.exe", "version": "b5000", "arch": "x64", "kind": "cuda"}},
-            "llama-cpu": {"id": "llama-cpu", "status": "detected", "reason": "CPU ready", "binary": {"path": "C:\\llama\\llama-server.exe", "version": "b5000", "arch": "x64", "kind": "cpu"}},
+            "llama-cuda": {"id": "llama-cuda", "status": "detected", "reason": "CUDA ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b5000", "arch": "x64", "kind": "cuda"}},
+            "llama-cpu": {"id": "llama-cpu", "status": "detected", "reason": "CPU ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b5000", "arch": "x64", "kind": "cpu"}},
             "llama-vulkan": {"id": "llama-vulkan", "status": "deferred", "reason": "Vulkan deferred"},
         },
         "recommendation": {
@@ -246,7 +256,90 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
 
 
 class GgufStoreAndDownloadTests(unittest.TestCase):
-    def test_link_in_place_never_deletes_source_and_managed_deletes_only_managed(self) -> None:
+    def test_hf_hub_cache_list_inspect_vision_and_variant_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "hf_cache"
+            rev = "a" * 40
+            vlm_repo = cache_dir / "models--unsloth--Qwen3.5-4B-GGUF"
+            vlm_snap = vlm_repo / "snapshots" / rev
+            vlm_snap.mkdir(parents=True)
+            (vlm_repo / "refs").mkdir(parents=True)
+            (vlm_repo / "refs" / "main").write_text(rev, encoding="utf-8")
+            q8_file = vlm_snap / "Qwen3.5-4B-Q8_0.gguf"
+            q4_file = vlm_snap / "Qwen3.5-4B-Q4_K_M.gguf"
+            mmproj_file = vlm_snap / "mmproj-F16.gguf"
+            _build_synthetic_gguf(q8_file, blocks=32, kv_heads=8, ctx=8192)
+            _build_synthetic_gguf(q4_file, blocks=32, kv_heads=8, ctx=8192)
+            mmproj_file.write_bytes(b"MMPROJ_DATA")
+
+            txt_repo = cache_dir / "models--bartowski--Llama-3.2-3B-GGUF"
+            txt_snap = txt_repo / "snapshots" / ("b" * 40)
+            txt_snap.mkdir(parents=True)
+            _build_synthetic_gguf(txt_snap / "Llama-3.2-3B-Q4_K_M.gguf")
+
+            parsed = parse_llama_cache_list(
+                "number of models in cache: 2\n  1. unsloth/Qwen3.5-4B-GGUF:Q8_0\n  2. unsloth/Qwen3.5-4B-GGUF:Q4_K_M\n"
+            )
+            self.assertEqual(parsed, ["unsloth/Qwen3.5-4B-GGUF:Q8_0", "unsloth/Qwen3.5-4B-GGUF:Q4_K_M"])
+
+            listed = list_hf_cached_models(None, cache_dir=cache_dir)
+            by_name = {m["name"]: m for m in listed}
+            self.assertEqual(by_name["unsloth/Qwen3.5-4B-GGUF"]["type"], "vlm")
+            self.assertEqual(by_name["bartowski/Llama-3.2-3B-GGUF"]["type"], "llm")
+            self.assertEqual(
+                set(by_name["unsloth/Qwen3.5-4B-GGUF"]["precisions"]),
+                {"Q8_0", "Q4_K_M"},
+            )
+
+            entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=cache_dir)
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry["source"], "hf_cache")
+            self.assertTrue(entry["mmprojPath"])
+
+            store = GgufModelStore(catalog_path=root / "catalog.json")
+            adapter = LlamaCppAdapter(mode="cuda", gguf_store=store, hf_cache_dir=cache_dir)
+            adapter._supports_reasoning_flag = True
+            adapter._supports_reasoning_budget = True
+            looked_up = adapter._lookup_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertIsNotNone(looked_up)
+            assert looked_up is not None
+            self.assertEqual(looked_up["source"], "hf_cache")
+            self.assertTrue(adapter.supports_vision("unsloth/Qwen3.5-4B-GGUF:Q8_0"))
+            self.assertFalse(adapter.supports_vision("bartowski/Llama-3.2-3B-GGUF:Q4_K_M"))
+
+            cmd_hf = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe",
+                entry=entry,
+                host="127.0.0.1",
+                port=18182,
+                ctx_len=8192,
+                gpu_layers=99,
+                threads=8,
+                model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+            )
+            self.assertEqual(cmd_hf[:5], [r"C:\Apps\llama.exe", "serve", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q8_0", "--offline"])
+            self.assertIn("--reasoning-budget", cmd_hf)
+            self.assertEqual(cmd_hf[cmd_hf.index("--reasoning-budget") + 1], "2048")
+
+            # Removing bare name must fail without allow_whole_model
+            with self.assertRaises(ModelActionError):
+                adapter.remove_model("unsloth/Qwen3.5-4B-GGUF")
+
+            # Removing one variant keeps sibling quant and projector intact
+            res1 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertTrue(res1["deletedFiles"])
+            self.assertFalse(q8_file.exists())
+            self.assertTrue(q4_file.is_file())
+            self.assertTrue(mmproj_file.is_file())
+
+            # Removing the final quant removes the whole repo directory from HF cache
+            res2 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q4_K_M")
+            self.assertTrue(res2["deletedFiles"])
+            self.assertFalse(vlm_repo.exists())
+
+    def test_link_in_place_never_deletes_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             user_dir = root / "user_models"
@@ -260,113 +353,97 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertEqual(meta["architecture"], "llama")
             self.assertEqual(meta["blockCount"], 36)
 
-            store = GgufModelStore(
-                catalog_path=root / "catalog.json",
-                managed_dir=root / "managed_gguf",
-            )
-            linked = store.register_local(name="my-demo", local_path=str(shard1), copy_to_managed=False)
+            store = GgufModelStore(catalog_path=root / "catalog.json")
+            adapter = LlamaCppAdapter(mode="cpu", gguf_store=store, hf_cache_dir=root / "empty_hf")
+            linked = store.register_local(name="my-demo", local_path=str(shard1))
             self.assertFalse(linked["managed"])
             self.assertEqual(len(linked["files"]), 2)
             self.assertEqual(linked["id"], "local/my-demo:Q4_K_M")
 
-            # Removing bare name must fail without allow_whole_model
-            with self.assertRaises(ModelActionError):
-                store.remove_model("local/my-demo")
-
             # Unlinking a linked model MUST preserve user files on disk
-            res_unlink = store.remove_model("local/my-demo:Q4_K_M")
+            res_unlink = adapter.remove_model("local/my-demo:Q4_K_M")
             self.assertFalse(res_unlink["deletedFiles"])
             self.assertTrue(shard1.is_file())
             self.assertTrue(shard2.is_file())
 
-            # Optional copy_to_managed creates managed files and removes ONLY managed copy on delete
-            copied = store.register_local(name="my-copy", local_path=str(shard1), copy_to_managed=True)
-            self.assertTrue(copied["managed"])
-            copied_path = Path(copied["entryPath"])
-            self.assertTrue(copied_path.is_file())
+    def test_llama_download_hf_pull_job_success_and_gated_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "hf_cache"
+            fake_bin = root / "llama.exe"
+            fake_bin.write_bytes(b"")
+            pulls = PullJobManager()
 
-            res_del = store.remove_model(copied["id"])
-            self.assertTrue(res_del["deletedFiles"])
-            self.assertFalse(copied_path.exists())
-            self.assertTrue(shard1.is_file())
+            class FakeProc:
+                def __init__(self, output: bytes, rc: int) -> None:
+                    self.stdout = io.BytesIO(output)
+                    self._rc = rc
 
-    def test_direct_hf_gguf_download_with_sha256_verification(self) -> None:
-        payload = b"GGUF_TEST_PAYLOAD_123456"
-        good_sha = hashlib.sha256(payload).hexdigest()
+                def wait(self) -> int:
+                    return self._rc
 
-        class MockHfHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                pass
+            captured_cmds: list[list[str]] = []
+            captured_envs: list[dict[str, str] | None] = []
 
-            def do_GET(self) -> None:  # noqa: N802
-                if self.path.endswith("/good.gguf"):
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                elif self.path.endswith("/bad.gguf"):
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(b"CORRUPTED_DATA_012345678")
-                else:
-                    self.send_response(404)
-                    self.end_headers()
+            def fake_popen(cmd: list[str], **kwargs: object) -> FakeProc:
+                captured_cmds.append(cmd)
+                captured_envs.append(kwargs.get("env"))  # type: ignore[arg-type]
+                return FakeProc(b"downloading model 45%\ndownloading mmproj 100%\n", 0)
 
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockHfHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{srv.server_port}"
+            cached_models = [
+                {
+                    "name": "unsloth/Qwen3.5-4B-GGUF",
+                    "sizeBytes": 1234,
+                    "runtime": "llama.cpp",
+                    "type": "vlm",
+                    "precisions": ["Q8_0"],
+                    "variants": {"Q8_0": {"id": "unsloth/Qwen3.5-4B-GGUF:Q8_0"}},
+                }
+            ]
 
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                store = GgufModelStore(catalog_path=root / "cat.json", managed_dir=root / "gguf")
-                pulls = PullJobManager()
-
-                job = pulls.start_hf_gguf_download(
-                    repo="owner/demo",
-                    precision="Q4_K_M",
-                    gguf_store=store,
-                    hf_resolve_base=base,
-                    variant_override={
-                        "precision": "Q4_K_M",
-                        "files": ["good.gguf"],
-                        "fileDetails": [{"file": "good.gguf", "sizeBytes": len(payload), "oid": good_sha}],
-                    },
+            with (
+                patch.dict("os.environ", {"HF_TOKEN": "hf_test_secret"}, clear=False),
+                patch("app.api.models.subprocess.Popen", side_effect=fake_popen),
+                patch("app.runtimes.llamacpp_adapter.list_hf_cached_models", return_value=cached_models),
+            ):
+                job = pulls.start_llama_pull(
+                    model="unsloth/Qwen3.5-4B-GGUF",
+                    precision="Q8_0",
+                    binary=str(fake_bin),
+                    cache_dir=cache_dir,
+                    use_cache_env=True,
                 )
                 for _ in range(40):
                     st = pulls.get_job(str(job["id"]))
                     if st and st["status"] != "running":
                         break
                     time.sleep(0.05)
-                assert st is not None
-                self.assertEqual(st["status"], "completed")
-                self.assertEqual(len(store.list_installed_models()), 1)
 
-                # SHA256 mismatch fails cleanly and deletes .part file
-                bad_job = pulls.start_hf_gguf_download(
-                    repo="owner/bad",
+            assert st is not None
+            self.assertEqual(st["status"], "completed")
+            self.assertEqual(captured_cmds[0], [str(fake_bin), "download", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q8_0"])
+            assert captured_envs[0] is not None
+            self.assertEqual(captured_envs[0]["LLAMA_CACHE"], str(cache_dir.resolve()))
+            self.assertEqual(captured_envs[0]["HF_TOKEN"], "hf_test_secret")
+
+            def fake_gated_popen(cmd: list[str], **_kwargs: object) -> FakeProc:
+                return FakeProc(b"HTTP 403 Forbidden gated model\n", 1)
+
+            with patch("app.api.models.subprocess.Popen", side_effect=fake_gated_popen):
+                bad_job = pulls.start_llama_pull(
+                    model="meta-llama/Llama-3.2-3B-GGUF",
                     precision="Q4_K_M",
-                    gguf_store=store,
-                    hf_resolve_base=base,
-                    variant_override={
-                        "precision": "Q4_K_M",
-                        "files": ["bad.gguf"],
-                        "fileDetails": [{"file": "bad.gguf", "sizeBytes": len(payload), "oid": good_sha}],
-                    },
+                    binary=str(fake_bin),
                 )
                 for _ in range(40):
                     st2 = pulls.get_job(str(bad_job["id"]))
                     if st2 and st2["status"] != "running":
                         break
                     time.sleep(0.05)
-                assert st2 is not None
-                self.assertEqual(st2["status"], "failed")
-                self.assertIn("sha256", str(st2["error"]).lower())
-                self.assertEqual(list((root / "gguf").rglob("*.part")), [])
-        finally:
-            srv.shutdown()
-            srv.server_close()
+
+            assert st2 is not None
+            self.assertEqual(st2["status"], "failed")
+            self.assertIn("hf auth login", str(st2["error"]).lower())
 
 
 class LlamaServerProxyAndSecurityTests(unittest.TestCase):
@@ -417,7 +494,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 state["requests"].append(body)
 
-                # Simulate an older external llama-server rejecting chat_template_kwargs on first attempt.
+                # Simulate an older external llama.exe server rejecting chat_template_kwargs on first attempt.
                 if "chat_template_kwargs" in body:
                     err = json.dumps({"error": "Unsupported field chat_template_kwargs"}).encode("utf-8")
                     self.send_response(400)
@@ -477,7 +554,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 search_config_path=root / "search.json",
                 runtime_config_path=root / "rt.json",
                 gguf_catalog_path=root / "gguf.json",
-                gguf_models_dir=root / "gguf_dir",
+                hf_cache_dir=root / "hf_cache",
                 llama_base_url=llama_url,
                 env_report=_fake_x64_env(),
                 session_token="tok-rt-test",
@@ -599,7 +676,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 adapter.stop_owned()
                 self.assertIsNotNone(dummy_proc.poll())
 
-                # 9. Unified llama.exe command builder includes `serve` subcommand
+                # 9. Linked local GGUF launch command uses llama.exe serve -m
                 adapter._supports_reasoning_flag = True
                 cmd_unified = adapter._build_launch_command(
                     binary=r"C:\Apps\llama.exe",
@@ -618,6 +695,59 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 server.server_close()
                 llama_srv.shutdown()
                 llama_srv.server_close()
+
+    def test_chat_rejects_image_on_text_only_model_before_prepare_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = create_services(
+                port=0,
+                conversations_path=root / "conv.json",
+                search_config_path=root / "search.json",
+                runtime_config_path=root / "rt.json",
+                gguf_catalog_path=root / "gguf.json",
+                hf_cache_dir=root / "hf_cache",
+                env_report=_fake_x64_env(),
+                session_token="tok-rt-test",
+            )
+            server, svc = create_http_server(port=0, services=svc)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            app_url = f"http://127.0.0.1:{server.server_port}"
+            headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
+            active = svc.runtimes.get_active()
+            try:
+                with (
+                    patch.object(active, "supports_vision", return_value=False),
+                    patch.object(
+                        active,
+                        "prepare_model",
+                        MagicMock(side_effect=AssertionError("prepare_model should not be called")),
+                    ) as prep_mock,
+                ):
+                    req = urllib.request.Request(
+                        f"{app_url}/api/chat",
+                        data=json.dumps({
+                            "model": "local/text-only:Q8_0",
+                            "prompt": "Describe this image",
+                            "attachments": [
+                                {
+                                    "kind": "image",
+                                    "filename": "red.png",
+                                    "dataUrl": "data:image/png;base64,AAAA",
+                                }
+                            ],
+                        }).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(ctx.exception.code, 400)
+                    payload = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertIn("text-only", payload["error"].lower())
+                    self.assertEqual(prep_mock.call_count, 0)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

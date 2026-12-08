@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -16,6 +15,7 @@ import uuid
 from pathlib import Path
 
 from app.api.geniex import find_geniex_binary, get_disk_info, get_memory_info
+from app.environment import llama_download_command_prefix, llama_hf_cache_dir
 
 _HF_API_BASE = "https://huggingface.co/api"
 _USER_AGENT = "GenieChatX/1.0"
@@ -33,8 +33,7 @@ class ModelActionError(RuntimeError):
     """Raised when model listing, inspection, pull, or deletion validation fails."""
 
 
-def _hf_headers() -> dict[str, str]:
-    headers = {"Accept": "application/json", "User-Agent": _USER_AGENT}
+def _resolve_hf_token() -> str | None:
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if not token:
         token_file = Path.home() / ".cache" / "huggingface" / "token"
@@ -43,6 +42,12 @@ def _hf_headers() -> dict[str, str]:
                 token = token_file.read_text(encoding="utf-8").strip()
             except OSError:
                 token = None
+    return token or None
+
+
+def _hf_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json", "User-Agent": _USER_AGENT}
+    token = _resolve_hf_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
@@ -716,12 +721,44 @@ def remove_model_variant(
     return {"removed": clean, "installed": list_installed_models(exe)}
 
 
+def _hf_repo_disk_bytes(repo_dir: Path) -> int:
+    blobs = repo_dir / "blobs"
+    target = blobs if blobs.is_dir() else repo_dir
+    if not target.is_dir():
+        return 0
+    total = 0
+    for p in target.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
 class PullJobManager:
-    """Runs `geniex pull` in background jobs and tracks download progress + verification."""
+    """Runs `geniex pull` / `llama download` in background jobs and tracks progress."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, object]] = {}
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+
+    def stop_all(self) -> None:
+        """Terminate any active background download subprocesses cleanly."""
+        with self._lock:
+            procs = list(self._procs.values())
+            self._procs.clear()
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
 
     def get_job(self, job_id: str) -> dict[str, object] | None:
         with self._lock:
@@ -822,24 +859,27 @@ class PullJobManager:
         thread.start()
         return dict(job)
 
-    def _run_job(
+    def _stream_pull_process(
         self,
         job_id: str,
         cmd: list[str],
-        model_name: str,
-        expected_prec: str,
-        hub: str,
+        *,
+        env: dict[str, str] | None = None,
+        tool_label: str = "pull",
     ) -> None:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         lines: list[str] = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+        with self._lock:
+            self._procs[job_id] = proc
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                creationflags=flags,
-            )
             assert proc.stdout is not None
             buf = b""
             while True:
@@ -862,21 +902,32 @@ class PullJobManager:
                             percent=min(99, int(pct_match.group(1))),
                             message=text[:140],
                         )
-                    elif "fetching" in text.lower() or "copy" in text.lower():
+                    elif any(tok in text.lower() for tok in ("fetching", "copy", "downloading", "manifest", "mmproj")):
                         self._update(job_id, message=text[:140])
 
             code = proc.wait()
-            if code != 0:
-                tail = " ".join(lines[-5:])
-                if any(tok in tail.lower() for tok in ("401", "403", "gated", "unauthorized", "forbidden")):
-                    err = (
-                        "Gated or private Hugging Face model: accept the license on Hugging Face and authenticate locally via `hf auth login` or HF_TOKEN."
-                    )
-                else:
-                    err = tail or f"geniex pull exited with code {code}"
-                self._update(job_id, status="failed", error=err, message=err)
-                return
+        finally:
+            with self._lock:
+                self._procs.pop(job_id, None)
 
+        if code != 0:
+            tail = " ".join(lines[-5:])
+            if any(tok in tail.lower() for tok in ("401", "403", "gated", "unauthorized", "forbidden")):
+                raise ModelActionError(
+                    "Gated or private Hugging Face model: accept the license on Hugging Face and authenticate locally via `hf auth login` or HF_TOKEN."
+                )
+            raise ModelActionError(tail or f"{tool_label} exited with code {code}")
+
+    def _run_job(
+        self,
+        job_id: str,
+        cmd: list[str],
+        model_name: str,
+        expected_prec: str,
+        hub: str,
+    ) -> None:
+        try:
+            self._stream_pull_process(job_id, cmd, tool_label="geniex pull")
             installed = list_installed_models()
             expected_name = model_name if hub != "localfs" or model_name.startswith("local/") else f"local/{model_name}"
             matched = next((m for m in installed if m["name"] == expected_name), None)
@@ -904,67 +955,30 @@ class PullJobManager:
         except Exception as exc:
             self._update(job_id, status="failed", error=str(exc), message=str(exc))
 
-    def start_hf_gguf_download(
+    def start_llama_pull(
         self,
         *,
-        repo: str,
+        model: str,
         precision: str,
-        gguf_store: object,
-        runtime_id: str = "llama-cuda",
-        env_report: dict[str, object] | None = None,
-        hf_resolve_base: str = "https://huggingface.co",
-        variant_override: dict[str, object] | None = None,
-        projector_override: dict[str, object] | None = None,
+        binary: str,
+        cache_dir: Path | None = None,
+        use_cache_env: bool = False,
+        expected_bytes: int = 0,
     ) -> dict[str, object]:
-        """Download GGUF variant (including split shards + optional mmproj) into managed GGUF cache."""
-        clean_repo = (repo or "").strip().strip("/")
+        """Pull a Hugging Face GGUF model (+ optional mmproj) using `llama download -hf`."""
+        clean_repo = (model or "").strip().strip("/")
         clean_prec = (precision or "").strip()
         if "/" not in clean_repo:
             raise ModelActionError("Repository must be in '<owner>/<repo>' format.")
         if not clean_prec:
-            raise ModelActionError("Hugging Face downloads require an explicit quant/precision selection.")
-
-        if variant_override is not None:
-            variant = variant_override
-            projector = projector_override
-            is_vlm = projector is not None
-        else:
-            inspected = inspect_hf_repo(clean_repo, runtime_id=runtime_id, env_report=env_report)
-            variant = next(
-                (v for v in inspected["variants"] if str(v["precision"]).upper() == clean_prec.upper()),
-                None,
+            raise ModelActionError(
+                "Hugging Face downloads require an explicit quant/precision selection."
             )
-            if not variant:
-                raise ModelActionError(f"Precision '{clean_prec}' not found in '{clean_repo}'.")
-            clean_prec = str(variant["precision"])
-            projector = inspected.get("bestProjector")
-            is_vlm = bool(inspected.get("isVlm"))
-
-        file_details = list(variant.get("fileDetails") or [])
-        if not file_details:
-            file_details = [{"file": f, "sizeBytes": 0, "oid": None} for f in (variant.get("files") or [])]
-        if not file_details:
-            raise ModelActionError(f"No downloadable GGUF files listed for '{clean_repo}:{clean_prec}'.")
-
-        all_items: list[dict[str, object]] = [dict(item, isProjector=False) for item in file_details]
-        if projector and projector.get("file"):
-            all_items.append(
-                {
-                    "file": projector["file"],
-                    "sizeBytes": int(projector.get("sizeBytes") or 0),
-                    "oid": projector.get("oid"),
-                    "isProjector": True,
-                }
-            )
-
-        total_expected = sum(int(i.get("sizeBytes") or 0) for i in all_items)
-        managed_dir = Path(getattr(gguf_store, "managed_dir"))
-        managed_dir.mkdir(parents=True, exist_ok=True)
-        free_bytes = get_disk_info(managed_dir)["freeBytes"]
-        if total_expected > 0 and total_expected + (256 * 1024 * 1024) >= free_bytes:
-            raise ModelActionError("Not enough free disk space in managed GGUF cache for this download.")
+        if not binary:
+            raise ModelActionError("llama.exe not found.")
 
         target = f"{clean_repo}:{clean_prec}"
+        cmd = [*llama_download_command_prefix(binary), "-hf", target]
         job_id = uuid.uuid4().hex[:12]
         job = {
             "id": job_id,
@@ -973,7 +987,7 @@ class PullJobManager:
             "expectedPrecision": clean_prec,
             "status": "running",
             "percent": 0,
-            "message": f"Starting GGUF download for {target}…",
+            "message": f"Starting `llama download -hf` for {target}…",
             "error": None,
             "createdAt": time.time(),
         }
@@ -981,132 +995,95 @@ class PullJobManager:
             self._jobs[job_id] = job
 
         thread = threading.Thread(
-            target=self._run_hf_gguf_job,
-            args=(job_id, clean_repo, clean_prec, all_items, gguf_store, is_vlm, hf_resolve_base),
+            target=self._run_llama_job,
+            args=(job_id, cmd, clean_repo, clean_prec, binary, cache_dir, use_cache_env, int(expected_bytes or 0)),
             daemon=True,
         )
         thread.start()
         return dict(job)
 
-    def _run_hf_gguf_job(
+    def _run_llama_job(
         self,
         job_id: str,
-        repo: str,
-        precision: str,
-        items: list[dict[str, object]],
-        gguf_store: object,
-        is_vlm: bool,
-        hf_resolve_base: str,
+        cmd: list[str],
+        repo_name: str,
+        expected_prec: str,
+        binary: str,
+        cache_dir: Path | None,
+        use_cache_env: bool,
+        expected_bytes: int = 0,
     ) -> None:
-        safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "__", repo)
-        safe_prec = re.sub(r"[^A-Za-z0-9._-]+", "_", precision)
-        managed_dir = Path(getattr(gguf_store, "managed_dir")).resolve()
-        dest_dir = (managed_dir / safe_repo / safe_prec).resolve()
-        if not dest_dir.is_relative_to(managed_dir):
-            self._update(job_id, status="failed", error="Invalid target directory.", message="Invalid target directory.")
-            return
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        from app.runtimes.llamacpp_adapter import list_hf_cached_models
 
-        total_expected = sum(int(i.get("sizeBytes") or 0) for i in items)
-        downloaded_total = 0
-        part_files: list[Path] = []
-        final_model_files: list[Path] = []
-        mmproj_final: Path | None = None
-        encoded_repo = urllib.parse.quote(repo, safe="/")
-
+        stop_poll = threading.Event()
+        poll_thread: threading.Thread | None = None
         try:
-            for idx, item in enumerate(items, start=1):
-                rel_file = str(item["file"])
-                expected_size = int(item.get("sizeBytes") or 0)
-                expected_oid = str(item.get("oid") or "").strip().lower() or None
-                is_proj = bool(item.get("isProjector"))
-                filename = Path(rel_file.replace("\\", "/")).name
-                final_path = (dest_dir / filename).resolve()
-                if not final_path.is_relative_to(dest_dir):
-                    raise ModelActionError(f"Unsafe filename '{rel_file}'.")
+            env = None
+            token = _resolve_hf_token()
+            if token or (use_cache_env and cache_dir is not None):
+                env = os.environ.copy()
+                if token and not env.get("HF_TOKEN"):
+                    env["HF_TOKEN"] = token
+                if use_cache_env and cache_dir is not None:
+                    env["LLAMA_CACHE"] = str(cache_dir.resolve())
 
-                part_path = final_path.with_name(final_path.name + ".part")
-                part_files.append(part_path)
+            owner, repo_slug = repo_name.split("/", 1)
+            root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
+            repo_dir = root / f"models--{owner}--{repo_slug}"
+            baseline_bytes = _hf_repo_disk_bytes(repo_dir)
 
-                encoded_file = urllib.parse.quote(rel_file.replace("\\", "/"), safe="/")
-                url = f"{hf_resolve_base.rstrip('/')}/{encoded_repo}/resolve/main/{encoded_file}"
-                headers = _hf_headers()
-                headers["Accept"] = "application/octet-stream"
-                req = urllib.request.Request(url, headers=headers)
-
-                try:
-                    resp = urllib.request.urlopen(req, timeout=60)
-                except urllib.error.HTTPError as exc:
-                    if exc.code in (401, 403):
-                        raise ModelActionError(
-                            "Gated or private Hugging Face model: accept the license on Hugging Face and set HF_TOKEN or `hf auth login`."
-                        ) from exc
-                    raise ModelActionError(f"Download failed for {filename}: HTTP {exc.code}") from exc
-
-                sha256 = hashlib.sha256() if expected_oid else None
-                file_bytes = 0
-                with resp, part_path.open("wb") as out_fh:
-                    content_len = resp.headers.get("Content-Length")
-                    item_total = int(content_len) if (content_len and content_len.isdigit()) else expected_size
-                    if total_expected == 0 and item_total > 0:
-                        total_expected = item_total
-                    while True:
-                        chunk = resp.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        out_fh.write(chunk)
-                        if sha256 is not None:
-                            sha256.update(chunk)
-                        file_bytes += len(chunk)
-                        downloaded_total += len(chunk)
-                        pct = min(99, int((downloaded_total / max(1, total_expected)) * 100)) if total_expected > 0 else 0
-                        self._update(
-                            job_id,
-                            percent=pct,
-                            message=(
-                                f"Downloading {idx}/{len(items)}: {filename} "
-                                f"({downloaded_total / (1024**3):.2f}"
-                                + (f" / {total_expected / (1024**3):.2f} GiB)" if total_expected > 0 else " GiB)")
-                            ),
+            def _poll_progress() -> None:
+                while not stop_poll.wait(0.5):
+                    cur_bytes = _hf_repo_disk_bytes(repo_dir)
+                    downloaded = max(0, cur_bytes - baseline_bytes)
+                    if downloaded <= 0:
+                        continue
+                    if expected_bytes > 0:
+                        pct = min(99, max(1, int((downloaded * 100) / expected_bytes)))
+                        msg = (
+                            f"Downloading {repo_name}:{expected_prec} "
+                            f"({downloaded / (1024**3):.2f} / {expected_bytes / (1024**3):.2f} GiB)"
                         )
+                    else:
+                        pct = 0
+                        msg = f"Downloading {repo_name}:{expected_prec} ({downloaded / (1024**3):.2f} GiB)"
+                    self._update(job_id, percent=pct, message=msg)
 
-                if expected_size > 0 and file_bytes != expected_size:
-                    raise ModelActionError(
-                        f"Downloaded size mismatch for {filename} (expected {expected_size} bytes, got {file_bytes})."
-                    )
-                if sha256 is not None and expected_oid:
-                    actual_oid = sha256.hexdigest().lower()
-                    if actual_oid != expected_oid:
-                        raise ModelActionError(
-                            f"SHA256 verification failed for {filename}."
-                        )
+            poll_thread = threading.Thread(target=_poll_progress, daemon=True)
+            poll_thread.start()
+            try:
+                self._stream_pull_process(job_id, cmd, env=env, tool_label="llama download")
+            finally:
+                stop_poll.set()
+                poll_thread.join(timeout=1.0)
 
-                part_path.replace(final_path)
-                part_files.remove(part_path)
-                if is_proj:
-                    mmproj_final = final_path
-                else:
-                    final_model_files.append(final_path)
-
-            final_model_files.sort(key=lambda p: p.name.lower())
-            gguf_store.register_managed(  # type: ignore[attr-defined]
-                name=repo,
-                precision=precision,
-                files=final_model_files,
-                mmproj_path=mmproj_final,
-                model_type="vlm" if (is_vlm or mmproj_final is not None) else "llm",
+            installed = list_hf_cached_models(
+                binary,
+                cache_dir=cache_dir,
+                use_cache_env=use_cache_env,
             )
+            matched = next((m for m in installed if str(m["name"]).lower() == repo_name.lower()), None)
+            if not matched:
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Download exited cleanly but '{repo_name}' was not found in llama serve --cache-list.",
+                )
+                return
+            precs = [str(p) for p in (matched.get("precisions") or [])]
+            if expected_prec and not any(p.upper() == expected_prec.upper() for p in precs):
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Requested precision '{expected_prec}' not found after pull (got {precs}).",
+                )
+                return
+
             self._update(
                 job_id,
                 status="completed",
                 percent=100,
-                message=f"Ready: {repo}:{precision}",
+                message=f"Ready: {matched['name']} ({', '.join(precs)})",
             )
         except Exception as exc:
-            for p in part_files:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            err = str(exc)
-            self._update(job_id, status="failed", error=err, message=err)
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
