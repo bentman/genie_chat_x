@@ -377,12 +377,13 @@ def run_search(
     *,
     config_store: SearchConfigStore,
     provider_override: str | None = None,
+    distill: bool = True,
 ) -> dict[str, object]:
     """Execute external search using the selected or configured provider."""
     raw_query = _SPACE_RE.sub(" ", (query or "")).strip()
     if not raw_query:
         raise SearchError("Search query cannot be empty.")
-    distilled = distill_search_query(raw_query)[:300]
+    effective_query = (distill_search_query(raw_query) if distill else raw_query)[:300]
 
     cfg = config_store.get_raw()
     provider = (provider_override or str(cfg["defaultProvider"])).strip()
@@ -397,9 +398,9 @@ def run_search(
 
     if provider == "auto":
         for candidate, fn in (
-            ("ddgs_auto", lambda: search_ddgs_backend(distilled, backend="auto", limit=limit)),
-            ("google_free", lambda: search_ddgs_backend(distilled, backend="google", limit=limit)),
-            ("bing_yahoo", lambda: search_ddgs_backend(distilled, backend="bing,yahoo", limit=limit)),
+            ("ddgs_auto", lambda: search_ddgs_backend(effective_query, backend="auto", limit=limit)),
+            ("google_free", lambda: search_ddgs_backend(effective_query, backend="google", limit=limit)),
+            ("bing_yahoo", lambda: search_ddgs_backend(effective_query, backend="bing,yahoo", limit=limit)),
         ):
             try:
                 hits = fn()
@@ -412,14 +413,14 @@ def run_search(
         if not primary and not include_wiki:
             raise SearchError(f"Auto search returned no results ({'; '.join(warnings) or 'no matches'}).")
     elif provider == "google_free":
-        primary = search_ddgs_backend(distilled, backend="google", limit=limit)
+        primary = search_ddgs_backend(effective_query, backend="google", limit=limit)
     elif provider == "ddgs":
-        primary = search_ddgs_backend(distilled, backend="auto", limit=limit)
+        primary = search_ddgs_backend(effective_query, backend="auto", limit=limit)
     elif provider == "searxng":
-        primary = search_searxng(distilled, base_url=str(cfg["searxngUrl"]), limit=limit)
+        primary = search_searxng(effective_query, base_url=str(cfg["searxngUrl"]), limit=limit)
     elif provider == "tavily":
         primary = search_tavily(
-            distilled,
+            effective_query,
             endpoint_url=str(cfg["tavilyUrl"]),
             api_key=str(cfg.get("tavilyApiKey") or ""),
             limit=limit,
@@ -428,7 +429,7 @@ def run_search(
     wiki: list[dict[str, str]] = []
     if include_wiki and provider in ("auto", "google_free", "ddgs"):
         try:
-            wiki = search_wikipedia(distilled, limit=2)
+            wiki = search_wikipedia(effective_query, limit=2)
         except Exception as exc:
             warnings.append(f"wikipedia: {exc}")
 
@@ -445,10 +446,10 @@ def run_search(
         raise SearchError(f"No search results found via {provider}{detail}.")
 
     return {
-        "query": distilled,
+        "query": effective_query,
         "provider": used_provider,
         "results": merged,
-        "contextText": format_search_context(distilled, merged),
+        "contextText": format_search_context(effective_query, merged),
         "warnings": warnings,
         "snippetBased": True,
     }

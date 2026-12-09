@@ -863,39 +863,43 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertTrue(events[-1][1]["usedWebSearch"])
         stats_ev = next(p for n, p in events if n == "stats")
         self.assertEqual(stats_ev["completionTokens"], 30)
-        search_mock.assert_called_once_with("rtx 3060 release year", config_store=unittest.mock.ANY, provider_override=None)
+        search_mock.assert_called_once_with(
+            "rtx 3060 release year",
+            config_store=unittest.mock.ANY,
+            provider_override=None,
+            distill=False,
+        )
         self.assertEqual(len(payloads), 2)
         self.assertIn("tools", payloads[0])
         self.assertEqual(payloads[1]["messages"][-2]["role"], "assistant")
         self.assertEqual(payloads[1]["messages"][-1]["role"], "tool")
 
-    def test_two_round_chained_search_forces_final_no_tools(self) -> None:
+    def test_multi_round_chained_search_forces_final_no_tools(self) -> None:
         def respond(idx: int, _payload: dict[str, object]) -> tuple[int, object]:
-            if idx in (1, 2):
-                q = "first hop" if idx == 1 else "second hop"
+            if idx <= 6:
                 return 200, [
-                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": q})}}]}}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": f"hop {idx}"})}}]}}]},
                     {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
                 ]
             return 200, [{"choices": [{"delta": {"content": "Combined facts [1][2]."}, "finish_reason": "stop"}]}]
 
         search_mock = MagicMock(
             side_effect=[
-                {"query": "first hop", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}], "warnings": []},
-                {"query": "second hop", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}, {"title": "Hit Two", "url": "https://ex.com/2", "snippet": "B"}], "warnings": []},
+                {"query": "hop 1", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}], "warnings": []},
+                {"query": "hop 2", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}, {"title": "Hit Two", "url": "https://ex.com/2", "snippet": "B"}], "warnings": []},
+                *({"query": f"hop {i}", "provider": "auto", "results": [{"title": f"Hit {i}", "url": f"https://ex.com/{i}", "snippet": "C"}], "warnings": []} for i in range(3, 7)),
             ]
         )
         events, payloads = self._run_scenario(
             respond,
-            {"model": "external-qwen3.5-9b", "prompt": "Compare two updates", "enableThink": True, "webSearch": True},
+            {"model": "external-qwen3.5-9b", "prompt": "Compare updates", "enableThink": True, "webSearch": True},
             search_mock,
         )
-        self.assertEqual(len(payloads), 3)
-        self.assertIn("tools", payloads[0])
-        self.assertIn("tools", payloads[1])
-        self.assertNotIn("tools", payloads[2])
+        self.assertEqual(len(payloads), 7)
+        self.assertTrue(all("tools" in p for p in payloads[:6]))
+        self.assertNotIn("tools", payloads[6])
         tr_events = [p for n, p in events if n == "tool_result"]
-        self.assertEqual(len(tr_events), 2)
+        self.assertEqual(len(tr_events), 6)
         self.assertEqual(tr_events[0]["results"][0]["citationIndex"], 1)  # type: ignore[index]
         self.assertEqual(len(tr_events[1]["results"]), 1)  # type: ignore[arg-type]
         self.assertEqual(tr_events[1]["results"][0]["citationIndex"], 2)  # type: ignore[index]
@@ -985,8 +989,8 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(e_events[-1][0], "done")
 
     def test_format_tool_search_results_scales_to_10_and_syncs_tagged_results(self) -> None:
-        self.assertIn("search, verify, or check again", _AGENTIC_SEARCH_SUFFIX)
-        self.assertIn("never invent or reuse citations", _AGENTIC_SEARCH_SUFFIX)
+        self.assertIn("web_search", _AGENTIC_SEARCH_SUFFIX)
+        self.assertIn("[1], [2]", _AGENTIC_SEARCH_SUFFIX)
 
         hits = [
             {

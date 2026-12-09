@@ -851,14 +851,15 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         enable_think=enable_think,
                         max_tokens_override=eff_profile.get("maxTokens"),
                         disclosures=base_disclosures,
-                        search_fn=lambda q: run_search(
+                        search_fn=lambda q, distill=False: run_search(
                             q,
                             config_store=services.search_config,
                             provider_override=search_provider,
+                            distill=distill,
                         ),
                         fallback_budget_fn=_fallback_budget,
                         force_direct_search=force_search,
-                        max_tool_rounds=2,
+                        max_tool_rounds=6,
                     )
                 except ChatProxyError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})

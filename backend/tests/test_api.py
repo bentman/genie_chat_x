@@ -198,6 +198,15 @@ class SearchTests(unittest.TestCase):
                 sx = run_search("snapdragon", config_store=store, provider_override="searxng")
             self.assertEqual(sx["results"][0]["source"], "searxng")
 
+            raw_q = '"Snapdragon X" site:qualcomm.com'
+            with patch(
+                "app.api.search.search_searxng",
+                return_value=[{"title": "Qualcomm", "url": "https://www.qualcomm.com/x", "snippet": "ok", "source": "searxng"}],
+            ) as mock_sx:
+                sx_raw = run_search(raw_q, config_store=store, provider_override="searxng", distill=False)
+            self.assertEqual(mock_sx.call_args.args[0], raw_q)
+            self.assertEqual(sx_raw["query"], raw_q)
+
             # Cloud Tavily requires API key unless set.
             with patch.dict("os.environ", {}, clear=False):
                 with self.assertRaises(SearchError):

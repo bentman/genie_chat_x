@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import inspect
 import json
 import os
 import threading
@@ -24,13 +26,8 @@ _SEARCH_SUFFIX = (
     "Do not add meta-disclaimers; the interface already displays the search source links."
 )
 _AGENTIC_SEARCH_SUFFIX = (
-    "You have access to a `web_search` tool for current facts, events, or external information. "
-    "Call `web_search` when fresh or external facts are helpful, or whenever the user asks to search, verify, or check again "
-    "(including after mentioning changed search settings or result count). "
-    "When calling `web_search`, build a short, self-contained query from chat history resolving pronouns/topics rather than claiming you cannot see external results, "
-    "never include private attached file contents in the query, and cite returned results like [1], [2]. "
-    "Only use [1], [2] citations when `web_search` returned results in the current turn — never invent or reuse citations when answering directly. "
-    "Do not add meta-disclaimers; the interface already displays the search source links."
+    "You have access to a `web_search` tool for external or current information. "
+    "When using returned results, cite sources like [1], [2]."
 )
 _SEARCH_SYSTEM_PROMPT = (
     "You are a helpful local assistant running on the user's device. "
@@ -42,16 +39,13 @@ WEB_SEARCH_TOOL: dict[str, object] = {
     "type": "function",
     "function": {
         "name": "web_search",
-        "description": (
-            "Search the web for recent facts, documentation, or entities. "
-            "Pass a concise, self-contained query resolving pronouns from prior turns."
-        ),
+        "description": "Search the web for current information, facts, or documentation.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Concise web search query (plain keywords, 2-12 words).",
+                    "description": "Search query (supports exact quotes and search operators such as site:).",
                 }
             },
             "required": ["query"],
@@ -66,18 +60,19 @@ def _compose_system_prompt(
     has_search_tool: bool = False,
     system_prompt_override: str | None = None,
 ) -> str:
+    today_line = f"Current date: {datetime.date.today().isoformat()}."
     custom = (system_prompt_override or "").strip()
     if custom:
         if has_search:
-            return f"{custom}\n\n{_SEARCH_SUFFIX}"
+            return f"{custom}\n\n{today_line}\n\n{_SEARCH_SUFFIX}"
         if has_search_tool:
-            return f"{custom}\n\n{_AGENTIC_SEARCH_SUFFIX}"
-        return custom
+            return f"{custom}\n\n{today_line}\n\n{_AGENTIC_SEARCH_SUFFIX}"
+        return f"{custom}\n\n{today_line}"
     if has_search:
-        return _SEARCH_SYSTEM_PROMPT
+        return f"{_SEARCH_SYSTEM_PROMPT} {today_line}"
     if has_search_tool:
-        return f"{_BASE_SYSTEM_PROMPT} {_AGENTIC_SEARCH_SUFFIX}"
-    return _BASE_SYSTEM_PROMPT
+        return f"{_BASE_SYSTEM_PROMPT} {today_line} {_AGENTIC_SEARCH_SUFFIX}"
+    return f"{_BASE_SYSTEM_PROMPT} {today_line}"
 
 
 class ChatProxyError(RuntimeError):
@@ -854,7 +849,7 @@ def proxy_agentic_chat_stream(
     search_fn: object,
     fallback_budget_fn: object,
     force_direct_search: bool = False,
-    max_tool_rounds: int = 2,
+    max_tool_rounds: int = 6,
 ) -> None:
     """Execute Think -> Web Search -> Think -> Answer via OpenAI tool calls (with 400/422 & force fallback)."""
     eff_disclosures = list(disclosures)
@@ -870,7 +865,10 @@ def proxy_agentic_chat_stream(
         clean_q = " ".join((user_prompt or "").split()).strip()[:240]
         _send_sse_event(handler.wfile, "tool_start", {"id": call_id, "name": "web_search", "query": clean_q})
         try:
-            search_res = search_fn(clean_q)  # type: ignore[operator]
+            if callable(search_fn) and "distill" in inspect.signature(search_fn).parameters:
+                search_res = search_fn(clean_q, distill=True)  # type: ignore[operator]
+            else:
+                search_res = search_fn(clean_q)  # type: ignore[operator]
         except Exception as exc:
             _send_sse_event(
                 handler.wfile,
@@ -1047,8 +1045,8 @@ def proxy_agentic_chat_stream(
                 _send_sse_event(handler.wfile, "done", {"ok": True, "usedWebSearch": used_web_search})
                 return
 
-            # Execute up to 2 search calls per round cleanly with deduplicated citation indices.
-            chosen_calls = list(raw_calls[:2])  # type: ignore[index]
+            # Execute up to 5 search calls per round cleanly with deduplicated citation indices.
+            chosen_calls = list(raw_calls[:5])  # type: ignore[index]
             tool_messages: list[dict[str, object]] = []
             for tc in chosen_calls:
                 fn = tc.get("function") if isinstance(tc, dict) else {}
