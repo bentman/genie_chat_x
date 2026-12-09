@@ -266,7 +266,7 @@ class SearchConfigStore:
                 {"id": "ddgs", "label": "DDGS (Auto Meta-Search)"},
                 {"id": "google_free", "label": "Google (Free via ddgs)"},
                 {"id": "searxng", "label": "SearXNG (Local / Self-hosted)"},
-                {"id": "tavily", "label": "Tavily (API or Local Endpoint)"},
+                {"id": "tavily", "label": "Tavily (Keyless or API Key)"},
             ],
         }
 
@@ -357,6 +357,10 @@ def search_ddgs_backend(query: str, *, backend: str, limit: int = 5, timeout: fl
     try:
         rows = DDGS(timeout=int(timeout)).text(query, max_results=fetch_limit, backend=backend)
     except Exception as exc:
+        if backend == "duckduckgo" and "no results found" in str(exc).casefold():
+            raise SearchError(
+                "DuckDuckGo returned no results. You can manually switch to DDGS (Auto Meta) or Google (Free)."
+            ) from exc
         raise SearchError(f"{backend} failed: {exc}") from exc
 
     results: list[dict[str, str]] = []
@@ -480,8 +484,6 @@ def search_tavily(
     loopback_tavily = parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}
     if effective_key and not official_tavily and not loopback_tavily:
         effective_key = ""
-    if official_tavily and not effective_key:
-        raise SearchError("Tavily API requires an API key (configure it in Search settings or TAVILY_API_KEY).")
 
     body_dict: dict[str, object] = {
         "query": query,

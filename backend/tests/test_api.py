@@ -42,6 +42,8 @@ from app.api.search import (
     extract_keywords,
     run_search,
     sanitize_search_query,
+    search_ddgs_backend,
+    search_tavily,
 )
 from app.server import create_http_server, create_services
 
@@ -234,6 +236,10 @@ class SearchTests(unittest.TestCase):
                     run_search("qualcomm", config_store=store, provider_override="auto")
             self.assertEqual(mock_ddgs.call_count, 1)
 
+            with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
+                with self.assertRaisesRegex(SearchError, "DuckDuckGo returned no results.*DDGS"):
+                    search_ddgs_backend("qualcomm", backend="duckduckgo")
+
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
                 with self.assertRaises(SearchError):
@@ -256,10 +262,21 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mock_sx.call_args.args[0], raw_q)
             self.assertEqual(sx_raw["query"], raw_q)
 
-            # Cloud Tavily requires API key unless set.
-            with patch.dict("os.environ", {}, clear=False):
-                with self.assertRaises(SearchError):
-                    run_search("snapdragon", config_store=store, provider_override="tavily")
+            # Keyless cloud Tavily requests omit credentials but still reach the selected endpoint.
+            with patch.dict("os.environ", {"TAVILY_API_KEY": ""}):
+                with patch("app.api.search.urllib.request.urlopen") as mock_urlopen:
+                    mock_urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(
+                        {"results": [{"title": "Tav", "url": "https://t.example/1", "content": "ok"}]}
+                    ).encode("utf-8")
+                    keyless_results = search_tavily(
+                        "snapdragon",
+                        endpoint_url="https://api.tavily.com/search",
+                        api_key="",
+                    )
+            keyless_request = mock_urlopen.call_args.args[0]
+            self.assertNotIn("api_key", json.loads(keyless_request.data))
+            self.assertNotIn("Authorization", keyless_request.headers)
+            self.assertEqual(keyless_results[0]["source"], "tavily")
 
             store.update({"tavilyUrl": "http://127.0.0.1:9090/search"})
             with patch(

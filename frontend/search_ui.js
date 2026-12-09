@@ -40,7 +40,7 @@ export function createSearchUi(context) {
         cfgTavilyKey.placeholder = 'Using TAVILY_API_KEY from environment';
         clearTavilyKeyBtn.classList.add('hidden');
       } else {
-        cfgTavilyKey.placeholder = 'tvly-...';
+        cfgTavilyKey.placeholder = 'Optional; API key provides higher limits';
         clearTavilyKeyBtn.classList.add('hidden');
       }
     } catch (err) {
