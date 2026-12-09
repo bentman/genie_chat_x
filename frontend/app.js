@@ -1,3 +1,8 @@
+import { createChatUi } from './chat_ui.js';
+import { createSearchUi } from './search_ui.js';
+import { createModelUi } from './model_ui.js';
+import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources } from './message_rendering.js';
+
 (() => {
   const BOOT = window.__GENIE_CHAT_X__ || {};
   const TOKEN = BOOT.token || '';
@@ -149,13 +154,79 @@
   let dragDepth = 0;
   let pendingRetryPrompt = null;
   let pendingNoticeAction = null;
-  let activePullTimer = null;
   let currentStatus = null;
   let currentHubTab = 'aihub';
-  let installedSummaryById = {};
-  let editingProfileTarget = null;
-  let editingResolved = null;
   const sessionThinkManualByModel = {};
+  const modelUiState = {
+    activePullTimer: null,
+    installedSummaryById: {},
+    editingProfileTarget: null,
+    editingResolved: null,
+  };
+  const modelUi = createModelUi({
+    apiJson,
+    getCurrentStatus: () => currentStatus,
+    refreshStatusAndInstalled,
+    formatSize,
+    modelStorageKey,
+    switchTab,
+    sessionThinkManualByModel,
+    thinkToggle,
+    THINK_KEY,
+    state: modelUiState,
+    profReasoningBudgetField,
+    profGpuLayersField,
+    profFlashAttnField,
+    profKvKField,
+    profKvVField,
+    profileEditorTitle,
+    profileEditorMeta,
+    profPresetInfo,
+    profScopeSelect,
+    resetVariantProfileBtn,
+    resetModelProfileBtn,
+    profSystemPrompt,
+    profContextSize,
+    profMaxTokens,
+    profTemperature,
+    profTopP,
+    profTopK,
+    profMinP,
+    profRepeatPenalty,
+    profPresencePenalty,
+    profThinkSupported,
+    profThinkDefault,
+    profReasoningBudget,
+    profGpuLayers,
+    profFlashAttn,
+    profKvK,
+    profKvV,
+    profileSaveStatus,
+    useBuiltinPresetsToggle,
+    profileEditorCard,
+    installedList,
+    modelSelect,
+    aihubList,
+    aihubAllToggle,
+    hfInspectWrap,
+    hfInspectTitle,
+    hfInspectNote,
+    hfVariantsTable,
+    pullBanner,
+    pullTitle,
+    pullPct,
+    pullBar,
+    pullMsg,
+  });
+  const {
+    badgeClass,
+    applyModelThinkState,
+    openProfileEditor,
+    renderInstalledTable,
+    loadAihubList,
+    inspectHfRepo,
+    startPull,
+  } = modelUi;
 
   async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -259,334 +330,6 @@
     const hasOverflow = messagesEl.scrollHeight > messagesEl.clientHeight + 40;
     const shouldShow = hasOverflow && activeMessages.length > 0 && !isMessagesNearBottom();
     jumpBottomBtn.classList.toggle('hidden', !shouldShow);
-  }
-
-  function appendInlineFormatted(parent, text) {
-    const re = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
-    let last = 0;
-    let match;
-    while ((match = re.exec(text)) !== null) {
-      if (match.index > last) {
-        parent.appendChild(document.createTextNode(text.slice(last, match.index)));
-      }
-      const tok = match[0];
-      if (tok.startsWith('[') && tok.includes('](')) {
-        const splitIdx = tok.indexOf('](');
-        const label = tok.slice(1, splitIdx);
-        const url = tok.slice(splitIdx + 2, -1);
-        const a = document.createElement('a');
-        a.href = url;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = label;
-        parent.appendChild(a);
-      } else if (tok.startsWith('http://') || tok.startsWith('https://')) {
-        const cleanUrl = tok.replace(/[.,;:!?)]+$/, '');
-        const trailing = tok.slice(cleanUrl.length);
-        const a = document.createElement('a');
-        a.href = cleanUrl;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = cleanUrl;
-        parent.appendChild(a);
-        if (trailing) parent.appendChild(document.createTextNode(trailing));
-      } else if (tok.startsWith('**') && tok.endsWith('**')) {
-        const el = document.createElement('strong');
-        el.textContent = tok.slice(2, -2);
-        parent.appendChild(el);
-      } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
-        const el = document.createElement('em');
-        el.textContent = tok.slice(1, -1);
-        parent.appendChild(el);
-      } else if (tok.startsWith('`') && tok.endsWith('`')) {
-        const el = document.createElement('code');
-        el.textContent = tok.slice(1, -1);
-        parent.appendChild(el);
-      }
-      last = re.lastIndex;
-    }
-    if (last < text.length) {
-      parent.appendChild(document.createTextNode(text.slice(last)));
-    }
-  }
-
-  function _parseTableRow(line) {
-    const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-    return trimmed.split('|').map((c) => c.trim());
-  }
-
-  function _isTableSeparator(line) {
-    const t = line.trim();
-    if (!t.includes('|') || !t.includes('-')) return false;
-    return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(t);
-  }
-
-  function renderFormattedText(container, text) {
-    container.innerHTML = '';
-    const value = String(text || '');
-    if (!value) return;
-
-    const lines = value.split('\n');
-    let listEl = null;
-    let listTag = null;
-    let codeBlock = null;
-    let codeLines = [];
-
-    const closeCodeBlock = () => {
-      if (!codeBlock) return;
-      const codeStr = codeLines.join('\n');
-      codeBlock.codeEl.textContent = codeStr;
-      codeBlock.copyBtn.addEventListener('click', () => {
-        void copyTextWithFeedback(codeStr, codeBlock.copyBtn);
-      });
-      codeBlock = null;
-      codeLines = [];
-    };
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const rawLine = lines[i];
-      const fenceMatch = rawLine.trim().match(/^```([A-Za-z0-9_+.-]*)/);
-      if (fenceMatch) {
-        listEl = null;
-        listTag = null;
-        if (!codeBlock) {
-          const wrap = document.createElement('div');
-          wrap.className = 'code-block';
-          const head = document.createElement('div');
-          head.className = 'code-block-head';
-          const langSpan = document.createElement('span');
-          langSpan.textContent = fenceMatch[1] || 'code';
-          const copyBtn = document.createElement('button');
-          copyBtn.type = 'button';
-          copyBtn.className = 'btn-copy-inline';
-          copyBtn.textContent = 'Copy';
-          head.append(langSpan, copyBtn);
-          const pre = document.createElement('pre');
-          const codeEl = document.createElement('code');
-          pre.appendChild(codeEl);
-          wrap.append(head, pre);
-          container.appendChild(wrap);
-          codeBlock = { codeEl, copyBtn };
-          codeLines = [];
-        } else {
-          closeCodeBlock();
-        }
-        continue;
-      }
-
-      if (codeBlock) {
-        codeLines.push(rawLine);
-        continue;
-      }
-
-      if (
-        rawLine.includes('|')
-        && i + 1 < lines.length
-        && _isTableSeparator(lines[i + 1])
-      ) {
-        listEl = null;
-        listTag = null;
-        const wrap = document.createElement('div');
-        wrap.className = 'table-wrap';
-        const table = document.createElement('table');
-        table.className = 'md-table';
-        const thead = document.createElement('thead');
-        const headTr = document.createElement('tr');
-        for (const h of _parseTableRow(rawLine)) {
-          const th = document.createElement('th');
-          appendInlineFormatted(th, h);
-          headTr.appendChild(th);
-        }
-        thead.appendChild(headTr);
-        const tbody = document.createElement('tbody');
-        i += 1;
-        while (i + 1 < lines.length && lines[i + 1].trim().includes('|') && lines[i + 1].trim() !== '') {
-          i += 1;
-          const tr = document.createElement('tr');
-          for (const cell of _parseTableRow(lines[i])) {
-            const td = document.createElement('td');
-            appendInlineFormatted(td, cell);
-            tr.appendChild(td);
-          }
-          tbody.appendChild(tr);
-        }
-        table.append(thead, tbody);
-        wrap.appendChild(table);
-        container.appendChild(wrap);
-        continue;
-      }
-
-      const heading = rawLine.match(/^(#{1,4})\s+(.+)$/);
-      if (heading) {
-        listEl = null;
-        listTag = null;
-        const level = heading[1].length;
-        const hEl = document.createElement(`h${level}`);
-        hEl.className = `md-h${level}`;
-        appendInlineFormatted(hEl, heading[2]);
-        container.appendChild(hEl);
-        continue;
-      }
-
-      const ulMatch = rawLine.match(/^\s*[-*]\s+(.+)$/);
-      const olMatch = !ulMatch ? rawLine.match(/^\s*\d+\.\s+(.+)$/) : null;
-      if (ulMatch || olMatch) {
-        const wantTag = ulMatch ? 'ul' : 'ol';
-        if (!listEl || listTag !== wantTag) {
-          listEl = document.createElement(wantTag);
-          listTag = wantTag;
-          container.appendChild(listEl);
-        }
-        const li = document.createElement('li');
-        appendInlineFormatted(li, (ulMatch || olMatch)[1]);
-        listEl.appendChild(li);
-        continue;
-      }
-
-      listEl = null;
-      listTag = null;
-      if (!rawLine.trim()) {
-        container.appendChild(document.createElement('br'));
-        continue;
-      }
-      const lineDiv = document.createElement('div');
-      appendInlineFormatted(lineDiv, rawLine);
-      container.appendChild(lineDiv);
-    }
-
-    closeCodeBlock();
-  }
-
-  function renderSources(container, sources) {
-    container.innerHTML = '';
-    if (!Array.isArray(sources) || sources.length === 0) {
-      container.classList.add('hidden');
-      return;
-    }
-    container.classList.remove('hidden');
-    const lbl = document.createElement('span');
-    lbl.className = 'sources-label';
-    lbl.textContent = 'Based on search snippets:';
-    container.appendChild(lbl);
-
-    for (let i = 0; i < sources.length; i += 1) {
-      const src = sources[i];
-      if (!src || typeof src.url !== 'string') continue;
-      if (!src.url.startsWith('http://') && !src.url.startsWith('https://')) continue;
-      const a = document.createElement('a');
-      a.className = 'source-pill';
-      a.href = src.url;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.title = src.snippet ? `${src.title}\n${src.snippet}` : src.title;
-      const badgeNum = src.citationIndex || (i + 1);
-      a.textContent = `[${badgeNum}] ${src.title || src.url}`;
-      container.appendChild(a);
-    }
-  }
-
-  function normalizeMessageSteps(msg) {
-    if (Array.isArray(msg.steps) && msg.steps.length > 0) return msg.steps;
-    if (msg.reasoning) return [{ type: 'thinking', stepIndex: 0, text: msg.reasoning }];
-    return [];
-  }
-
-  function renderMessageSteps(stepsWrap, msg, openLastThinking = false) {
-    if (!stepsWrap) return;
-    stepsWrap.innerHTML = '';
-    stepsWrap._thinkingBodies = {};
-    stepsWrap._searchNodes = {};
-
-    const steps = normalizeMessageSteps(msg);
-    if (steps.length === 0) {
-      stepsWrap.classList.add('hidden');
-      return;
-    }
-    stepsWrap.classList.remove('hidden');
-
-    for (let i = 0; i < steps.length; i += 1) {
-      const step = steps[i];
-      if (!step || typeof step !== 'object') continue;
-      if (step.type === 'thinking') {
-        const details = document.createElement('details');
-        details.className = 'thinking-box';
-        if (openLastThinking && i === steps.length - 1) details.open = true;
-        const summary = document.createElement('summary');
-        summary.textContent = 'Thinking';
-        const tBody = document.createElement('div');
-        tBody.className = 'thinking-body';
-        tBody.textContent = step.text || '';
-        details.append(summary, tBody);
-        stepsWrap.appendChild(details);
-        const sIdx = typeof step.stepIndex === 'number' ? step.stepIndex : i;
-        stepsWrap._thinkingBodies[sIdx] = { details, body: tBody };
-      } else if (step.type === 'search') {
-        const details = document.createElement('details');
-        details.className = 'step-box step-search';
-        if (step.status === 'error') details.open = true;
-        const summary = document.createElement('summary');
-        const qText = step.query || '';
-        if (step.status === 'running') {
-          summary.textContent = `Searching web: "${qText}"…`;
-        } else if (step.status === 'error') {
-          summary.textContent = `Web search failed: "${qText}"`;
-        } else {
-          const hitCount = Array.isArray(step.results) ? step.results.length : 0;
-          summary.textContent = `Searched web: "${qText}" (${hitCount} result${hitCount === 1 ? '' : 's'})`;
-        }
-        const sBody = document.createElement('div');
-        sBody.className = 'step-search-body';
-        if (step.error) {
-          const errEl = document.createElement('div');
-          errEl.className = 'step-search-error';
-          errEl.textContent = step.error;
-          sBody.appendChild(errEl);
-        }
-        if (Array.isArray(step.warnings) && step.warnings.length > 0) {
-          const warnEl = document.createElement('div');
-          warnEl.className = 'step-search-warn';
-          warnEl.textContent = step.warnings.join('; ');
-          sBody.appendChild(warnEl);
-        }
-        if (Array.isArray(step.results) && step.results.length > 0) {
-          const listWrap = document.createElement('div');
-          listWrap.className = 'step-search-sources';
-          for (let j = 0; j < step.results.length; j += 1) {
-            const src = step.results[j];
-            if (!src || typeof src.url !== 'string') continue;
-            if (!src.url.startsWith('http://') && !src.url.startsWith('https://')) continue;
-            const a = document.createElement('a');
-            a.className = 'source-pill';
-            a.href = src.url;
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.title = src.snippet ? `${src.title}\n${src.snippet}` : src.title;
-            const badgeNum = src.citationIndex || (j + 1);
-            a.textContent = `[${badgeNum}] ${src.title || src.url}`;
-            listWrap.appendChild(a);
-          }
-          sBody.appendChild(listWrap);
-        }
-        details.append(summary, sBody);
-        stepsWrap.appendChild(details);
-        stepsWrap._searchNodes[step.id || String(i)] = { details, summary, body: sBody };
-      }
-    }
-  }
-
-  function formatStatsText(stats) {
-    if (!stats || typeof stats !== 'object') return '';
-    const parts = [];
-    if (typeof stats.decodeTokPerSec === 'number' && stats.decodeTokPerSec > 0) {
-      parts.push(`${stats.decodeTokPerSec.toFixed(1)} tok/s`);
-    }
-    if (typeof stats.completionTokens === 'number' && stats.completionTokens > 0) {
-      parts.push(`${stats.completionTokens} tokens`);
-    }
-    if (typeof stats.cachedTokens === 'number' && stats.cachedTokens > 0) {
-      parts.push(`${stats.cachedTokens} cached`);
-    }
-    return parts.join(' • ');
   }
 
   function createMessageNode(msg) {
@@ -694,7 +437,7 @@
 
     const body = document.createElement('div');
     body.className = 'msg-body';
-    renderFormattedText(body, msg.content || '');
+    renderFormattedText(body, msg.content || '', copyTextWithFeedback);
     article.appendChild(body);
     article._body = body;
 
@@ -810,7 +553,7 @@
     }
     used += Math.ceil((promptInput.value || '').length / 3.5);
 
-    const summary = (modelSelect.value && installedSummaryById[modelSelect.value]) || {};
+    const summary = (modelSelect.value && modelUiState.installedSummaryById[modelSelect.value]) || {};
     const limit = Number(summary.effectiveContextTokens)
       || Number(currentStatus?.runtimeConfig?.contextSize)
       || Number(currentStatus?.recommendation?.recommendedContext)
@@ -938,13 +681,45 @@
       delBtn.textContent = '🗑';
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        void apiJson(`/api/conversations/${encodeURIComponent(c.id)}`, { method: 'DELETE' })
-          .then(async () => {
+        if (!window.confirm(`Delete "${c.title || 'New Chat'}"?`)) return;
+        void apiJson(`/api/conversations/${encodeURIComponent(c.id)}`)
+          .then((deletedConversation) => apiJson(
+            `/api/conversations/${encodeURIComponent(c.id)}`,
+            { method: 'DELETE' },
+          ).then(() => deletedConversation))
+          .then(async (deletedConversation) => {
             if (activeConvId === c.id) {
               activeConvId = null;
               activeMessages = [];
             }
             await loadConversations();
+            showNotice('Conversation deleted.', false, null, {
+              label: 'Undo',
+              onClick: () => {
+                void apiJson('/api/conversations', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    title: deletedConversation.title || 'New Chat',
+                    model: deletedConversation.model || '',
+                    runtime: deletedConversation.runtime || '',
+                  }),
+                }).then(async (restored) => {
+                  await apiJson(`/api/conversations/${encodeURIComponent(restored.id)}/messages`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      messages: deletedConversation.messages || [],
+                      model: deletedConversation.model || '',
+                      runtime: deletedConversation.runtime || '',
+                    }),
+                  });
+                  activeConvId = restored.id;
+                  await loadConversations();
+                  showNotice('Conversation restored.');
+                }).catch((err) => showNotice(err.message));
+              },
+            });
           })
           .catch((err) => showNotice(err.message));
       });
@@ -1034,13 +809,13 @@
     await loadConversations();
   }
 
-  async function persistActiveMessages(autoTitle) {
-    if (!activeConvId) return;
-    await apiJson(`/api/conversations/${encodeURIComponent(activeConvId)}/messages`, {
+  async function persistActiveMessages(autoTitle, convId, messagesSnapshot) {
+    if (!convId) return;
+    await apiJson(`/api/conversations/${encodeURIComponent(convId)}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        messages: activeMessages,
+        messages: messagesSnapshot,
         model: modelSelect.value || '',
         autoTitle,
       }),
@@ -1337,282 +1112,42 @@
     modelSelect.disabled = busy || !modelSelect.value;
   }
 
-  async function sendChat({
-    promptText,
-    attachmentsOverride = null,
-    skipSearch = false,
-    forceSearch = false,
-    isRetry = false,
-  }) {
-    if (abortController) return;
-    showNotice('');
-
-    const model = modelSelect.value;
-    if (!model) {
-      showNotice('No installed model selected. Open the Models tab to pull one.');
-      return;
-    }
-
-    if (!activeConvId) await createNewChat();
-
-    let currentAttachments = attachmentsOverride;
-    let priorHistory = activeMessages.slice();
-    if (!isRetry) {
-      const useDraftAttachments = attachmentsOverride === null;
-      currentAttachments = useDraftAttachments ? attachments.slice() : attachmentsOverride.slice();
-      const userMsg = {
-        role: 'user',
-        content: promptText,
-        attachments: currentAttachments.map((a) => a.filename),
-        attachmentPayloads: currentAttachments,
-      };
-      activeMessages.push(userMsg);
-      if (useDraftAttachments) {
-        attachments = [];
-        renderAttachments();
-        promptInput.value = '';
-        promptInput.style.height = 'auto';
-        promptInput.style.overflowY = 'hidden';
-      }
-    } else {
-      priorHistory = activeMessages.slice(0, -1);
-    }
-
-    const useWebSearch = forceSearch || (!skipSearch && webSearchToggle.checked);
-    const offerWebSearch = !skipSearch && webSearchToggle.checked && !forceSearch;
-    const needsModelLoad = currentStatus && currentStatus.activeRuntime !== 'geniex' && currentStatus.loadedModel !== model;
-    const initialPlaceholder = forceSearch
-      ? 'Searching web…'
-      : (needsModelLoad ? 'Loading model & generating…' : 'Generating…');
-
-    const assistantMsg = {
-      role: 'assistant',
-      model,
-      content: '',
-      reasoning: '',
-      steps: [],
-      sources: [],
-      disclosures: [],
-      stats: null,
-      error: false,
-      webSearchOffered: offerWebSearch,
-      usedWebSearch: null,
-      _streaming: true,
-    };
-    activeMessages.push(assistantMsg);
-    renderMessages();
-
-    const assistantNode = messagesEl.lastElementChild;
-    renderFormattedText(assistantNode._body, initialPlaceholder);
-    abortController = new AbortController();
-    setBusy(true);
-
-    try {
-      const res = await apiFetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          prompt: promptText,
-          history: priorHistory,
-          attachments: currentAttachments || [],
-          webSearch: useWebSearch,
-          searchProvider: searchProviderSelect.value || undefined,
-          forceSearch,
-          enableThink: thinkToggle.checked,
-        }),
-        signal: abortController.signal,
-      });
-
-      if (!res.ok || !res.body) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP ${res.status}`);
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buf = '';
-      let currentEvent = 'message';
-      const seenSourceUrls = new Set();
-
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-
-        let nl;
-        while ((nl = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, nl).trimEnd();
-          buf = buf.slice(nl + 1);
-          if (!line) {
-            currentEvent = 'message';
-            continue;
-          }
-          if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim();
-            continue;
-          }
-          if (!line.startsWith('data:')) continue;
-          let payload;
-          try {
-            payload = JSON.parse(line.slice(5).trim());
-          } catch {
-            continue;
-          }
-
-          if (currentEvent === 'error') {
-            throw new Error(payload.error || 'Runtime error during generation');
-          } else if (currentEvent === 'stats') {
-            assistantMsg.stats = Object.assign({}, assistantMsg.stats || {}, payload);
-            const txt = formatStatsText(assistantMsg.stats);
-            if (txt) {
-              assistantNode._statsEl.textContent = txt;
-              assistantNode._statsEl.classList.remove('hidden');
-            }
-          } else if (currentEvent === 'budget' && Array.isArray(payload.disclosures)) {
-            assistantMsg.disclosures = payload.disclosures;
-            assistantNode._disclosure.textContent = payload.disclosures.join(' ');
-            assistantNode._disclosure.classList.remove('hidden');
-          } else if (currentEvent === 'tool_start') {
-            const stick = isMessagesNearBottom();
-            assistantMsg.steps.push({
-              type: 'search',
-              id: payload.id || `search_${assistantMsg.steps.length}`,
-              query: payload.query || '',
-              status: 'running',
-              results: [],
-              warnings: [],
-              error: null,
-            });
-            renderMessageSteps(assistantNode._stepsWrap, assistantMsg, false);
-            if (!assistantMsg.content) {
-              renderFormattedText(assistantNode._body, 'Searching web…');
-            }
-            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
-            syncJumpBottomBtn();
-          } else if (currentEvent === 'tool_result') {
-            const stick = isMessagesNearBottom();
-            const targetId = payload.id;
-            let searchStep = null;
-            for (let k = assistantMsg.steps.length - 1; k >= 0; k -= 1) {
-              const s = assistantMsg.steps[k];
-              if (s.type === 'search' && (!targetId || s.id === targetId)) {
-                searchStep = s;
-                break;
-              }
-            }
-            if (!searchStep) {
-              searchStep = {
-                type: 'search',
-                id: targetId || `search_${assistantMsg.steps.length}`,
-                query: payload.query || '',
-                status: 'done',
-                results: [],
-                warnings: [],
-                error: null,
-              };
-              assistantMsg.steps.push(searchStep);
-            }
-            searchStep.query = payload.query || searchStep.query;
-            searchStep.provider = payload.provider || searchStep.provider;
-            searchStep.results = Array.isArray(payload.results) ? payload.results : [];
-            searchStep.warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
-            searchStep.error = payload.error || null;
-            searchStep.status = payload.error ? 'error' : 'done';
-            for (const item of searchStep.results) {
-              if (item && typeof item.url === 'string' && !seenSourceUrls.has(item.url)) {
-                seenSourceUrls.add(item.url);
-                assistantMsg.sources.push(item);
-              }
-            }
-            renderMessageSteps(assistantNode._stepsWrap, assistantMsg, false);
-            renderSources(assistantNode._sourcesWrap, assistantMsg.sources);
-            if (!assistantMsg.content) {
-              renderFormattedText(assistantNode._body, thinkToggle.checked ? 'Thinking…' : 'Generating…');
-            }
-            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
-            syncJumpBottomBtn();
-          } else if (currentEvent === 'done') {
-            if (typeof payload.usedWebSearch === 'boolean') {
-              assistantMsg.usedWebSearch = payload.usedWebSearch;
-            }
-          } else if (currentEvent === 'delta') {
-            const stick = isMessagesNearBottom();
-            if (payload.reasoning) {
-              const stepIdx = typeof payload.stepIndex === 'number' ? payload.stepIndex : 0;
-              let tStep = assistantMsg.steps.find((s) => s.type === 'thinking' && s.stepIndex === stepIdx);
-              if (!tStep) {
-                tStep = { type: 'thinking', stepIndex: stepIdx, text: '' };
-                assistantMsg.steps.push(tStep);
-                renderMessageSteps(assistantNode._stepsWrap, assistantMsg, !assistantMsg.content);
-              }
-              if (!assistantMsg.content) {
-                renderFormattedText(assistantNode._body, '');
-              }
-              tStep.text += payload.reasoning;
-              assistantMsg.reasoning += payload.reasoning;
-              const tNode = assistantNode._stepsWrap?._thinkingBodies?.[stepIdx];
-              if (tNode) {
-                if (!assistantMsg.content) tNode.details.open = true;
-                tNode.body.textContent = tStep.text;
-              }
-            }
-            if (payload.content) {
-              assistantMsg.content += payload.content;
-              renderFormattedText(assistantNode._body, assistantMsg.content);
-              if (assistantNode._copyBtn) assistantNode._copyBtn.classList.remove('hidden');
-            }
-            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
-            syncJumpBottomBtn();
-          }
-        }
-      }
-
-      delete assistantMsg._streaming;
-      if (!assistantMsg.content) {
-        const hasThinking = Boolean(
-          assistantMsg.reasoning || assistantMsg.steps.some((s) => s.type === 'thinking' && s.text),
-        );
-        assistantMsg.content = hasThinking
-          ? '(Finished reasoning without a final reply — expand Thinking above or turn Think off.)'
-          : '(No response returned by model)';
-        renderFormattedText(assistantNode._body, assistantMsg.content);
-      }
-      if (
-        assistantNode._searchAnywayRow
-        && assistantMsg.webSearchOffered
-        && assistantMsg.usedWebSearch === false
-        && !assistantMsg.error
-      ) {
-        assistantNode._searchAnywayRow.classList.remove('hidden');
-      }
-      await persistActiveMessages(promptText);
-    } catch (err) {
-      delete assistantMsg._streaming;
-      if (err.name === 'AbortError') {
-        if (!assistantMsg.content) {
-          assistantMsg.content = '[Stopped]';
-          renderFormattedText(assistantNode._body, assistantMsg.content);
-        }
-        await persistActiveMessages(promptText).catch(() => {});
-      } else {
-        assistantMsg.error = true;
-        assistantMsg.content = `Error: ${err.message}`;
-        renderFormattedText(assistantNode._body, assistantMsg.content);
-        showNotice(`Chat error: ${err.message}`);
-      }
-    } finally {
-      abortController = null;
-      setBusy(false);
-      promptInput.focus();
-      if (
-        currentStatus
-        && (!currentStatus.serverRunning || currentStatus.loadedModel !== model)
-      ) {
-        void refreshStatusAndInstalled();
-      }
-    }
-  }
+  const chatUiState = {
+    get abortController() { return abortController; },
+    set abortController(value) { abortController = value; },
+    get activeMessages() { return activeMessages; },
+    set activeMessages(value) { activeMessages = value; },
+    get activeConvId() { return activeConvId; },
+    set activeConvId(value) { activeConvId = value; },
+    get attachments() { return attachments; },
+    set attachments(value) { attachments = value; },
+  };
+  const chatUi = createChatUi({
+    apiFetch,
+    showNotice,
+    modelSelect,
+    createNewChat,
+    renderAttachments,
+    promptInput,
+    webSearchToggle,
+    thinkToggle,
+    renderMessages,
+    messagesEl,
+    renderFormattedText,
+    copyTextWithFeedback,
+    setBusy,
+    formatStatsText,
+    renderMessageSteps,
+    renderSources,
+    isMessagesNearBottom,
+    syncJumpBottomBtn,
+    persistActiveMessages,
+    refreshStatusAndInstalled,
+    getCurrentStatus: () => currentStatus,
+    searchProviderSelect,
+    state: chatUiState,
+  });
+  const { sendChat } = chatUi;
 
   async function uploadFiles(fileList) {
     showNotice('');
@@ -1634,471 +1169,27 @@
     renderAttachments();
   }
 
-  function badgeClass(tier) {
-    if (tier === 'comfortable' || tier === 'npu_recommended' || tier === 'npu_native') return 'badge badge-ok';
-    if (tier === 'tight' || tier === 'gpu_cpu_supported') return 'badge badge-warn';
-    if (tier === 'exceeds') return 'badge badge-err';
-    return 'badge';
-  }
-
-  function applyModelThinkState(modelId) {
-    const label = thinkToggle.closest('label');
-    const summary = modelId ? installedSummaryById[modelId] : null;
-    if (summary && summary.thinkSupported === false) {
-      thinkToggle.checked = false;
-      thinkToggle.disabled = true;
-      if (label) label.title = 'Thinking is unsupported for this model (per model profile).';
-      return;
-    }
-    thinkToggle.disabled = false;
-    if (label) label.title = 'Show step-by-step reasoning before answering';
-    if (modelId && !sessionThinkManualByModel[modelId] && summary && summary.thinkDefaultEnabled) {
-      thinkToggle.checked = true;
-    } else {
-      thinkToggle.checked = localStorage.getItem(THINK_KEY) === 'true';
-    }
-  }
-
-  function _readInheritedLayer(resolved, selectedScope) {
-    const isVariant = Boolean(resolved.variantKey && selectedScope === resolved.variantKey);
-    const layer = isVariant ? (resolved.variantProfile || {}) : (resolved.baseProfile || {});
-    const presetProf = (resolved.preset && resolved.preset.profile) || {};
-    const baseProf = resolved.baseProfile || {};
-    const inherited = {};
-    const mergeIn = (src) => {
-      if (!src || typeof src !== 'object') return;
-      for (const [k, v] of Object.entries(src)) {
-        if (v && typeof v === 'object' && !Array.isArray(v)) {
-          inherited[k] = { ...(inherited[k] || {}), ...v };
-        } else if (v != null) {
-          inherited[k] = v;
-        }
-      }
-    };
-    mergeIn(presetProf);
-    if (isVariant) mergeIn(baseProf);
-    return { layer, inherited, isVariant };
-  }
-
-  function populateProfileFormFromResolved(resolved) {
-    editingResolved = resolved;
-    const isGeniex = currentStatus && currentStatus.activeRuntime === 'geniex';
-    for (const el of [profReasoningBudgetField, profGpuLayersField, profFlashAttnField, profKvKField, profKvVField]) {
-      el.classList.toggle('hidden', isGeniex);
-    }
-
-    profileEditorTitle.textContent = `Profile — ${resolved.model || resolved.baseRepo}`;
-    const layers = (resolved.sources || []).map((s) => (s.kind === 'preset' ? `Preset: ${s.name}` : (s.kind === 'base' ? 'Base Override' : 'Variant Override')));
-    profileEditorMeta.textContent = layers.length ? `Active layers: ${layers.join(' → ')}` : 'Using runtime defaults (no preset or overrides)';
-
-    profPresetInfo.innerHTML = '';
-    if (resolved.preset) {
-      const span = document.createElement('span');
-      span.textContent = `${resolved.preset.name} `;
-      profPresetInfo.appendChild(span);
-      if (resolved.preset.sourceUrl && resolved.preset.sourceUrl.startsWith('https://')) {
-        const a = document.createElement('a');
-        a.href = resolved.preset.sourceUrl;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = '(publisher card)';
-        profPresetInfo.appendChild(a);
-      }
-    } else {
-      profPresetInfo.textContent = resolved.useBuiltinPresets ? 'No built-in preset matched' : 'Built-in presets disabled';
-    }
-
-    const prevScope = profScopeSelect.value;
-    profScopeSelect.innerHTML = '';
-    if (resolved.variantKey) {
-      const optV = document.createElement('option');
-      optV.value = resolved.variantKey;
-      optV.textContent = `This variant only (${resolved.variantKey})`;
-      profScopeSelect.appendChild(optV);
-    }
-    if (resolved.baseRepo) {
-      const optB = document.createElement('option');
-      optB.value = resolved.baseRepo;
-      optB.textContent = `All variants (${resolved.baseRepo})`;
-      profScopeSelect.appendChild(optB);
-    }
-    if (prevScope && [...profScopeSelect.options].some((o) => o.value === prevScope)) {
-      profScopeSelect.value = prevScope;
-    }
-
-    renderProfileInputsForScope();
-    resetVariantProfileBtn.disabled = !resolved.variantKey || !resolved.hasVariantCustom;
-    resetModelProfileBtn.disabled = !resolved.hasCustom;
-  }
-
-  function renderProfileInputsForScope() {
-    if (!editingResolved) return;
-    const { layer, inherited } = _readInheritedLayer(editingResolved, profScopeSelect.value);
-    const lSamp = layer.sampling || {};
-    const iSamp = inherited.sampling || {};
-    const lThink = layer.think || {};
-    const iThink = inherited.think || {};
-    const lLlama = layer.llama || {};
-    const iLlama = inherited.llama || {};
-
-    const numVal = (v) => (v == null ? '' : String(v));
-    const phVal = (v, fallback = 'Inherit') => (v == null ? fallback : `Inherit (${v})`);
-
-    profSystemPrompt.value = layer.systemPrompt || '';
-    profSystemPrompt.placeholder = inherited.systemPrompt ? `Inherit (${String(inherited.systemPrompt).slice(0, 60)}…)` : 'Inherit default local assistant prompt';
-    profContextSize.value = numVal(layer.contextSize);
-    profContextSize.placeholder = phVal(inherited.contextSize);
-    profMaxTokens.value = numVal(layer.maxTokens);
-    profMaxTokens.placeholder = phVal(inherited.maxTokens);
-    profTemperature.value = numVal(lSamp.temperature);
-    profTemperature.placeholder = phVal(iSamp.temperature);
-    profTopP.value = numVal(lSamp.top_p);
-    profTopP.placeholder = phVal(iSamp.top_p);
-    profTopK.value = numVal(lSamp.top_k);
-    profTopK.placeholder = phVal(iSamp.top_k);
-    profMinP.value = numVal(lSamp.min_p);
-    profMinP.placeholder = phVal(iSamp.min_p);
-    profRepeatPenalty.value = numVal(lSamp.repeat_penalty);
-    profRepeatPenalty.placeholder = phVal(iSamp.repeat_penalty);
-    profPresencePenalty.value = numVal(lSamp.presence_penalty);
-    profPresencePenalty.placeholder = phVal(iSamp.presence_penalty);
-
-    profThinkSupported.value = lThink.supported === true ? 'true' : (lThink.supported === false ? 'false' : '');
-    profThinkDefault.value = lThink.defaultEnabled === true ? 'true' : (lThink.defaultEnabled === false ? 'false' : '');
-    profReasoningBudget.value = numVal(lThink.reasoningBudget);
-    profReasoningBudget.placeholder = phVal(iThink.reasoningBudget, 'Inherit (-1 = unrestricted)');
-
-    profGpuLayers.value = numVal(lLlama.gpuLayers);
-    profGpuLayers.placeholder = phVal(iLlama.gpuLayers, 'Inherit auto-fit');
-    profFlashAttn.value = lLlama.flashAttn || '';
-    profKvK.value = lLlama.kvCacheTypeK || '';
-    profKvV.value = lLlama.kvCacheTypeV || '';
-  }
-
-  async function openProfileEditor(target) {
-    editingProfileTarget = target;
-    profileSaveStatus.textContent = '';
-    profScopeSelect.innerHTML = '';
-    const resolved = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(target)}`);
-    useBuiltinPresetsToggle.checked = Boolean(resolved.useBuiltinPresets);
-    populateProfileFormFromResolved(resolved);
-    profileEditorCard.classList.remove('hidden');
-    profileEditorCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }
-
-  function renderInstalledTable(models) {
-    installedList.innerHTML = '';
-    installedSummaryById = {};
-    if (!models.length) {
-      installedList.textContent = 'No models installed yet.';
-      return;
-    }
-    const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Model</th><th>Runtime</th><th>Type</th><th>Precisions</th><th>Size</th><th>Actions</th></tr></thead>';
-    const tbody = document.createElement('tbody');
-    const isLlama = currentStatus && currentStatus.activeRuntime !== 'geniex';
-
-    for (const m of models) {
-      const tr = document.createElement('tr');
-      const tdName = document.createElement('td');
-      tdName.textContent = m.name;
-      const tdRt = document.createElement('td');
-      tdRt.textContent = m.runtime === 'qairt' ? 'QAIRT (NPU)' : m.runtime;
-      const tdType = document.createElement('td');
-      tdType.textContent = m.type;
-      const tdPrecs = document.createElement('td');
-      tdPrecs.textContent = (m.precisions || []).join(', ');
-      const tdSize = document.createElement('td');
-      tdSize.textContent = formatSize(m.sizeBytes);
-      const tdAct = document.createElement('td');
-
-      for (const p of (m.precisions || [])) {
-        const variantMeta = (m.variants && m.variants[p]) || {};
-        const isExternal = Boolean(variantMeta.external || m.externalModelId);
-        const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
-        const summary = Object.assign({}, variantMeta.profileSummary || m.profileSummary || {});
-        summary.effectiveContextTokens = variantMeta.effectiveContextTokens || m.effectiveContextTokens || null;
-        installedSummaryById[target] = summary;
-        const isLinked = isLlama && !isExternal && variantMeta.managed === false;
-        const isLoaded = isLlama && (currentStatus?.loadedModel === target || isExternal) && currentStatus?.serverRunning;
-
-        if (isExternal) {
-          const extBadge = document.createElement('span');
-          extBadge.className = 'badge';
-          extBadge.textContent = 'External';
-          extBadge.style.marginRight = '6px';
-          tdAct.appendChild(extBadge);
-        }
-        if (isLinked) {
-          const linkBadge = document.createElement('span');
-          linkBadge.className = 'badge';
-          linkBadge.textContent = variantMeta.missingOnDisk ? 'Missing file' : 'Linked';
-          linkBadge.style.marginRight = '6px';
-          tdAct.appendChild(linkBadge);
-        }
-        if (isLoaded) {
-          const loadBadge = document.createElement('span');
-          loadBadge.className = 'badge badge-ok';
-          loadBadge.textContent = 'Loaded';
-          loadBadge.style.marginRight = '6px';
-          tdAct.appendChild(loadBadge);
-        }
-        if (summary.hasCustom || summary.presetName) {
-          const profBadge = document.createElement('span');
-          profBadge.className = summary.hasCustom ? 'badge badge-ok' : 'badge';
-          profBadge.textContent = summary.hasCustom ? 'Custom Profile' : summary.presetName;
-          profBadge.style.marginRight = '6px';
-          tdAct.appendChild(profBadge);
-        }
-
-        const useBtn = document.createElement('button');
-        useBtn.type = 'button';
-        useBtn.className = 'btn btn-secondary btn-sm';
-        useBtn.textContent = isExternal ? 'Use' : `Use ${p}`;
-        useBtn.addEventListener('click', () => {
-          modelSelect.value = target;
-          localStorage.setItem(modelStorageKey(), target);
-          applyModelThinkState(target);
-          switchTab('chat');
-        });
-
-        tdAct.appendChild(useBtn);
-
-        const profBtn = document.createElement('button');
-        profBtn.type = 'button';
-        profBtn.className = 'btn btn-secondary btn-sm';
-        profBtn.textContent = 'Profile';
-        profBtn.style.marginLeft = '6px';
-        profBtn.addEventListener('click', () => void openProfileEditor(target));
-        tdAct.appendChild(profBtn);
-
-        if (!isExternal) {
-          const delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'btn btn-danger btn-sm';
-          delBtn.textContent = isLinked ? `Unlink ${p}` : `Delete ${p}`;
-          delBtn.style.marginLeft = '6px';
-          delBtn.addEventListener('click', async () => {
-            const promptMsg = isLinked
-              ? `Unlink local GGUF '${target}'? Source files on disk will NOT be deleted.`
-              : `Delete '${target}' from local model cache?`;
-            if (!window.confirm(promptMsg)) return;
-            try {
-              await apiJson('/api/models/remove', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target, allowWholeModel: false }),
-              });
-              await refreshStatusAndInstalled();
-            } catch (err) {
-              window.alert(err.message);
-            }
-          });
-          tdAct.appendChild(delBtn);
-        }
-      }
-
-      tr.append(tdName, tdRt, tdType, tdPrecs, tdSize, tdAct);
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    installedList.appendChild(table);
-  }
-
-  async function loadAihubList() {
-    aihubList.textContent = 'Loading Qualcomm AI Hub list…';
-    try {
-      const data = await apiJson(`/api/models/aihub?all=${aihubAllToggle.checked ? '1' : '0'}`);
-      const models = data.models || [];
-      aihubList.innerHTML = '';
-      if (!models.length) {
-        aihubList.textContent = 'No Qualcomm AI Hub models returned for this filter.';
-        return;
-      }
-      const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Model</th><th>Type</th><th>Compatibility</th><th>Memory Estimate</th><th>Action</th></tr></thead>';
-      const tbody = document.createElement('tbody');
-
-      for (const m of models) {
-        const tr = document.createElement('tr');
-        const tdN = document.createElement('td');
-        tdN.textContent = m.name;
-        const tdT = document.createElement('td');
-        tdT.textContent = m.type;
-        const tdC = document.createElement('td');
-        const cb = document.createElement('span');
-        cb.className = badgeClass(m.compatibility?.status);
-        cb.textContent = m.compatibility?.label || 'QAIRT';
-        tdC.appendChild(cb);
-        const tdM = document.createElement('td');
-        const mb = document.createElement('span');
-        mb.className = badgeClass(m.memoryFit?.tier);
-        mb.textContent = m.memoryFit?.label || 'Unknown';
-        tdM.appendChild(mb);
-
-        const tdA = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn btn-primary btn-sm';
-        btn.textContent = 'Download';
-        btn.addEventListener('click', () => {
-          void startPull({ model: m.name, modelHub: 'aihub' });
-        });
-        tdA.appendChild(btn);
-        tr.append(tdN, tdT, tdC, tdM, tdA);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      aihubList.appendChild(table);
-    } catch (err) {
-      aihubList.textContent = `Failed to load AI Hub models: ${err.message}`;
-    }
-  }
-
-  async function inspectHfRepo(repoId) {
-    hfInspectWrap.classList.remove('hidden');
-    hfInspectTitle.textContent = `Inspecting ${repoId}…`;
-    hfInspectNote.textContent = '';
-    hfVariantsTable.innerHTML = '';
-    try {
-      const data = await apiJson(`/api/models/hf/inspect?repo=${encodeURIComponent(repoId)}`);
-      hfInspectTitle.textContent = `${data.repo}${data.isVlm ? ' (Vision-Language)' : ''}`;
-      hfInspectNote.textContent = data.gated
-        ? 'Gated repository: ensure license is accepted on Hugging Face and credentials are configured (`hf auth login` / HF_TOKEN).'
-        : (data.runtimeAdvisorNote || 'Compatibility and conservative memory fit are shown separately below.');
-
-      const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Quant</th><th>Files / Size</th><th>Compatibility</th><th>Memory Estimate</th><th>Action</th></tr></thead>';
-      const tbody = document.createElement('tbody');
-
-      for (const v of data.variants || []) {
-        const tr = document.createElement('tr');
-        const tdQ = document.createElement('td');
-        tdQ.textContent = v.precision;
-
-        const tdS = document.createElement('td');
-        const extra = [];
-        if (v.isSplit) extra.push(`${v.splitCount} split shards`);
-        if (v.projectorBytes > 0) extra.push('+ projector');
-        tdS.textContent = `${formatSize(v.totalBytes)}${extra.length ? ` (${extra.join(', ')})` : ''}`;
-
-        const tdC = document.createElement('td');
-        const cb = document.createElement('span');
-        cb.className = badgeClass(v.compatibility?.status);
-        cb.textContent = v.compatibility?.label || '';
-        tdC.appendChild(cb);
-
-        const tdM = document.createElement('td');
-        const mb = document.createElement('span');
-        mb.className = badgeClass(v.memoryFit?.tier);
-        mb.textContent = v.memoryFit?.label || '';
-        tdM.appendChild(mb);
-
-        const tdA = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn btn-primary btn-sm';
-        btn.textContent = `Download ${v.precision}`;
-        btn.addEventListener('click', () => {
-          void startPull({
-            model: data.repo,
-            precision: v.precision,
-            modelHub: 'hf',
-            expectedBytes: v.totalBytes || 0,
-          });
-        });
-        tdA.appendChild(btn);
-
-        tr.append(tdQ, tdS, tdC, tdM, tdA);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      hfVariantsTable.appendChild(table);
-    } catch (err) {
-      hfInspectTitle.textContent = repoId;
-      hfInspectNote.textContent = err.message;
-    }
-  }
-
-  async function startPull(payload) {
-    if (activePullTimer) {
-      clearTimeout(activePullTimer);
-      activePullTimer = null;
-    }
-    pullBanner.classList.remove('hidden');
-    pullTitle.textContent = `Downloading ${payload.model}${payload.precision ? `:${payload.precision}` : ''}…`;
-    pullPct.textContent = '0%';
-    pullBar.style.width = '0%';
-    pullMsg.textContent = 'Starting…';
-
-    try {
-      const job = await apiJson('/api/models/pull', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!job.id || job.status !== 'running') {
-        pullPct.textContent = `${job.percent ?? 100}%`;
-        pullBar.style.width = `${job.percent ?? 100}%`;
-        pullMsg.textContent = job.error || job.message || '';
-        pullTitle.textContent = job.status === 'failed'
-          ? `Failed: ${job.target || payload.model}`
-          : `Completed: ${job.target || payload.model}`;
-        await refreshStatusAndInstalled();
-        return;
-      }
-
-      const poll = async () => {
-        try {
-          const st = await apiJson(`/api/models/jobs/${encodeURIComponent(job.id)}`);
-          pullPct.textContent = `${st.percent || 0}%`;
-          pullBar.style.width = `${st.percent || 0}%`;
-          pullMsg.textContent = st.error || st.message || '';
-          if (st.status === 'running') {
-            activePullTimer = setTimeout(poll, 1000);
-            return;
-          }
-          pullTitle.textContent = st.status === 'completed'
-            ? `Completed: ${st.target}`
-            : `Failed: ${st.target}`;
-          await refreshStatusAndInstalled();
-        } catch (err) {
-          pullMsg.textContent = err.message;
-        }
-      };
-      activePullTimer = setTimeout(poll, 700);
-    } catch (err) {
-      pullTitle.textContent = 'Pull failed to start';
-      pullMsg.textContent = err.message;
-    }
-  }
-
-  async function loadSearchConfig() {
-    try {
-      const cfg = await apiJson('/api/search/config');
-      cfgDefaultProvider.value = cfg.defaultProvider || 'auto';
-      searchProviderSelect.value = cfg.defaultProvider || 'auto';
-      searchTestProvider.value = cfg.defaultProvider || 'auto';
-      cfgMaxResults.value = String(cfg.maxResults || 5);
-      cfgIncludeWiki.checked = Boolean(cfg.includeWikipedia);
-      cfgSearxngUrl.value = cfg.searxngUrl || 'http://127.0.0.1:8080';
-      cfgTavilyUrl.value = cfg.tavilyUrl || 'https://api.tavily.com/search';
-      cfgTavilyKey.value = '';
-      if (cfg.tavilyKeySource === 'saved') {
-        cfgTavilyKey.placeholder = 'Saved locally (leave blank to keep)';
-        clearTavilyKeyBtn.classList.remove('hidden');
-      } else if (cfg.tavilyKeySource === 'env') {
-        cfgTavilyKey.placeholder = 'Using TAVILY_API_KEY from environment';
-        clearTavilyKeyBtn.classList.add('hidden');
-      } else {
-        cfgTavilyKey.placeholder = 'tvly-...';
-        clearTavilyKeyBtn.classList.add('hidden');
-      }
-    } catch (err) {
-      searchSaveStatus.textContent = err.message;
-    }
-  }
+  const searchUi = createSearchUi({
+    apiJson,
+    showNotice,
+    SEARCH_KEY,
+    webSearchToggle,
+    searchProviderSelect,
+    cfgDefaultProvider,
+    searchTestProvider,
+    cfgMaxResults,
+    cfgIncludeWiki,
+    cfgSearxngUrl,
+    cfgTavilyUrl,
+    cfgTavilyKey,
+    clearTavilyKeyBtn,
+    searchSaveStatus,
+    searchConfigForm,
+    searchTestForm,
+    searchTestQuery,
+    searchTestOutput,
+  });
+  const { loadSearchConfig } = searchUi;
 
   function switchTab(tab) {
     const isChat = tab === 'chat';
@@ -2283,8 +1374,8 @@
         body: JSON.stringify({ useBuiltinPresets: useBuiltinPresetsToggle.checked }),
       });
       await refreshStatusAndInstalled();
-      if (editingProfileTarget && !profileEditorCard.classList.contains('hidden')) {
-        await openProfileEditor(editingProfileTarget);
+      if (modelUiState.editingProfileTarget && !profileEditorCard.classList.contains('hidden')) {
+        await openProfileEditor(modelUiState.editingProfileTarget);
       }
     } catch (err) {
       showNotice(err.message);
@@ -2293,7 +1384,7 @@
 
   closeProfileBtn.addEventListener('click', () => {
     profileEditorCard.classList.add('hidden');
-    editingProfileTarget = null;
+    modelUiState.editingProfileTarget = null;
   });
 
   profScopeSelect.addEventListener('change', () => {
@@ -2344,8 +1435,8 @@
       });
       profileSaveStatus.textContent = 'Saved.';
       await refreshStatusAndInstalled();
-      if (editingProfileTarget) {
-        const refreshed = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(editingProfileTarget)}`);
+      if (modelUiState.editingProfileTarget) {
+        const refreshed = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(modelUiState.editingProfileTarget)}`);
         populateProfileFormFromResolved(refreshed);
       }
     } catch (err) {
@@ -2356,13 +1447,13 @@
   });
 
   resetVariantProfileBtn.addEventListener('click', async () => {
-    if (!editingResolved?.variantKey) return;
+    if (!modelUiState.editingResolved?.variantKey) return;
     profileSaveStatus.textContent = 'Resetting variant…';
     try {
       const data = await apiJson('/api/profiles/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: editingResolved.variantKey, scope: 'variant' }),
+        body: JSON.stringify({ target: modelUiState.editingResolved.variantKey, scope: 'variant' }),
       });
       profileSaveStatus.textContent = 'Variant override cleared.';
       await refreshStatusAndInstalled();
@@ -2373,15 +1464,15 @@
   });
 
   resetModelProfileBtn.addEventListener('click', async () => {
-    if (!editingResolved?.baseRepo) return;
-    const baseName = editingResolved.baseRepo;
+    if (!modelUiState.editingResolved?.baseRepo) return;
+    const baseName = modelUiState.editingResolved.baseRepo;
     if (!window.confirm(`Reset ALL profile overrides (base model and every variant) for "${baseName}"?`)) return;
     profileSaveStatus.textContent = 'Resetting model…';
     try {
       const data = await apiJson('/api/profiles/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: editingProfileTarget || baseName, scope: 'model' }),
+        body: JSON.stringify({ target: modelUiState.editingProfileTarget || baseName, scope: 'model' }),
       });
       profileSaveStatus.textContent = 'All model overrides cleared.';
       await refreshStatusAndInstalled();
@@ -2394,118 +1485,6 @@
   noticeActionBtn.addEventListener('click', () => {
     if (typeof pendingNoticeAction === 'function') {
       pendingNoticeAction();
-    }
-  });
-
-  function syncSearchProviderVisibility() {
-    searchProviderSelect.classList.toggle('hidden', !webSearchToggle.checked);
-  }
-
-  webSearchToggle.checked = localStorage.getItem(SEARCH_KEY) === 'true';
-  syncSearchProviderVisibility();
-  webSearchToggle.addEventListener('change', () => {
-    localStorage.setItem(SEARCH_KEY, String(webSearchToggle.checked));
-    syncSearchProviderVisibility();
-  });
-
-  searchProviderSelect.addEventListener('change', async () => {
-    try {
-      await apiJson('/api/search/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ defaultProvider: searchProviderSelect.value }),
-      });
-      cfgDefaultProvider.value = searchProviderSelect.value;
-      searchTestProvider.value = searchProviderSelect.value;
-    } catch (err) {
-      showNotice(err.message);
-    }
-  });
-
-  searchConfigForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    searchSaveStatus.textContent = 'Saving…';
-    const body = {
-      defaultProvider: cfgDefaultProvider.value,
-      maxResults: Number(cfgMaxResults.value || 5),
-      includeWikipedia: cfgIncludeWiki.checked,
-      searxngUrl: cfgSearxngUrl.value.trim(),
-      tavilyUrl: cfgTavilyUrl.value.trim(),
-    };
-    if (cfgTavilyKey.value.trim()) {
-      body.tavilyApiKey = cfgTavilyKey.value.trim();
-    }
-    try {
-      await apiJson('/api/search/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      searchSaveStatus.textContent = 'Saved.';
-      await loadSearchConfig();
-    } catch (err) {
-      searchSaveStatus.textContent = err.message;
-    }
-  });
-
-  clearTavilyKeyBtn.addEventListener('click', async () => {
-    try {
-      await apiJson('/api/search/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tavilyApiKey: '' }),
-      });
-      searchSaveStatus.textContent = 'Cleared saved Tavily key.';
-      await loadSearchConfig();
-    } catch (err) {
-      searchSaveStatus.textContent = err.message;
-    }
-  });
-
-  searchTestForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const q = searchTestQuery.value.trim();
-    if (!q) return;
-    searchTestOutput.textContent = 'Searching…';
-    try {
-      const data = await apiJson('/api/search/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, provider: searchTestProvider.value }),
-      });
-      searchTestOutput.innerHTML = '';
-      const info = document.createElement('p');
-      info.className = 'subtitle';
-      info.textContent = `Provider used: ${data.provider} • Query sent: "${data.query}" • Results: ${(data.results || []).length}`;
-      searchTestOutput.appendChild(info);
-
-      const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Title</th><th>Source</th><th>Snippet</th></tr></thead>';
-      const tbody = document.createElement('tbody');
-      for (const r of data.results || []) {
-        const tr = document.createElement('tr');
-        const tdT = document.createElement('td');
-        if (r.url && (r.url.startsWith('http://') || r.url.startsWith('https://'))) {
-          const a = document.createElement('a');
-          a.href = r.url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          a.textContent = r.title;
-          tdT.appendChild(a);
-        } else {
-          tdT.textContent = r.title;
-        }
-        const tdS = document.createElement('td');
-        tdS.textContent = r.source;
-        const tdB = document.createElement('td');
-        tdB.textContent = r.snippet;
-        tr.append(tdT, tdS, tdB);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      searchTestOutput.appendChild(table);
-    } catch (err) {
-      searchTestOutput.textContent = `Error: ${err.message}`;
     }
   });
 

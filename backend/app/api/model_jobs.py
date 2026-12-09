@@ -1,0 +1,395 @@
+"""Background model download and import jobs."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from app.api.geniex import find_geniex_binary, get_disk_info
+from app.api.model_support import (
+    ModelActionError,
+    _ANSI_RE,
+    _hf_repo_disk_bytes,
+    _path_size_bytes,
+    _resolve_hf_token,
+)
+from app.environment import llama_download_command_prefix, llama_hf_cache_dir
+
+_LOGGER = logging.getLogger(__name__)
+
+_PCT_RE = re.compile(r"(\d{1,3})%")
+
+
+class PullJobManager:
+    """Runs `geniex pull` / `llama download` in background jobs and tracks progress."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, object]] = {}
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+
+    def stop_all(self) -> None:
+        """Terminate any active background download subprocesses cleanly."""
+        with self._lock:
+            procs = list(self._procs.values())
+            self._procs.clear()
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.SubprocessError):
+                        if proc.poll() is None:
+                            _LOGGER.warning("Could not stop model pull process %s", proc.pid, exc_info=True)
+
+    def get_job(self, job_id: str) -> dict[str, object] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job else None
+
+    def _update(self, job_id: str, **fields: object) -> None:
+        with self._lock:
+            if job_id in self._jobs:
+                self._jobs[job_id].update(fields)
+
+    def start_pull(
+        self,
+        *,
+        model: str,
+        precision: str | None = None,
+        model_hub: str = "hf",
+        local_path: str | None = None,
+        model_type: str | None = None,
+    ) -> dict[str, object]:
+        exe = find_geniex_binary()
+        if not exe:
+            raise ModelActionError("geniex.exe not found.")
+
+        hub = (model_hub or "hf").strip().lower()
+        clean_model = (model or "").strip()
+        clean_prec = (precision or "").strip()
+
+        if hub not in {"aihub", "hf", "localfs"}:
+            raise ModelActionError("Supported hubs: aihub, hf, localfs.")
+        if not clean_model:
+            raise ModelActionError("Model name is required.")
+
+        if hub == "hf":
+            if not clean_prec:
+                raise ModelActionError(
+                    "Hugging Face downloads require an explicit quant/precision selection."
+                )
+            target = f"{clean_model}:{clean_prec}"
+            cmd = [exe, "pull", target, "--model-hub", "hf"]
+        elif hub == "aihub":
+            target = f"{clean_model}:{clean_prec}" if clean_prec else clean_model
+            cmd = [exe, "pull", target, "--model-hub", "aihub"]
+        else:
+            raw_path = (local_path or "").strip()
+            if not raw_path:
+                raise ModelActionError("Local path is required for localfs import.")
+            src_path = Path(raw_path)
+            if not src_path.exists():
+                raise ModelActionError(f"Local path does not exist: {raw_path}")
+            if src_path.is_file() and src_path.suffix.lower() != ".zip":
+                raise ModelActionError(
+                    "GenieX localfs requires a model directory or an AI Hub .zip archive (place a standalone .gguf file inside a folder and select that folder)."
+                )
+            mtype = (model_type or "llm").strip().lower()
+            if mtype not in {"llm", "vlm"}:
+                raise ModelActionError("model_type must be 'llm' or 'vlm'.")
+
+            needed = _path_size_bytes(src_path)
+            free_bytes = get_disk_info()["freeBytes"]
+            if needed > 0 and needed >= free_bytes:
+                raise ModelActionError("Not enough free disk space to copy model into GenieX cache.")
+
+            slug = clean_model if clean_model.startswith("local/") else f"local/{clean_model}"
+            target = slug
+            cmd = [
+                exe,
+                "pull",
+                slug,
+                "--model-hub",
+                "localfs",
+                "--local-path",
+                str(src_path),
+                "--model-type",
+                mtype,
+            ]
+
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id,
+            "target": target,
+            "hub": hub,
+            "expectedPrecision": clean_prec or None,
+            "status": "running",
+            "percent": 0,
+            "message": f"Starting pull for {target}…",
+            "error": None,
+            "createdAt": time.time(),
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+
+        thread = threading.Thread(
+            target=self._run_job,
+            args=(job_id, cmd, clean_model, clean_prec, hub),
+            daemon=True,
+        )
+        thread.start()
+        return dict(job)
+
+    def _stream_pull_process(
+        self,
+        job_id: str,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        tool_label: str = "pull",
+    ) -> None:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        lines: list[str] = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            creationflags=flags,
+        )
+        with self._lock:
+            self._procs[job_id] = proc
+        try:
+            assert proc.stdout is not None
+            buf = b""
+            while True:
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]+", buf)
+                buf = parts[-1]
+                for raw_line in parts[:-1]:
+                    text = _ANSI_RE.sub("", raw_line.decode("utf-8", errors="replace")).strip()
+                    if not text:
+                        continue
+                    lines.append(text)
+                    lines = lines[-40:]
+                    pct_match = _PCT_RE.search(text)
+                    if pct_match:
+                        self._update(
+                            job_id,
+                            percent=min(99, int(pct_match.group(1))),
+                            message=text[:140],
+                        )
+                    elif any(tok in text.lower() for tok in ("fetching", "copy", "downloading", "manifest", "mmproj")):
+                        self._update(job_id, message=text[:140])
+
+            code = proc.wait()
+        finally:
+            with self._lock:
+                self._procs.pop(job_id, None)
+
+        if code != 0:
+            tail = " ".join(lines[-5:])
+            if any(tok in tail.lower() for tok in ("401", "403", "gated", "unauthorized", "forbidden")):
+                raise ModelActionError(
+                    "Gated or private Hugging Face model: accept the license on Hugging Face and authenticate locally via `hf auth login` or HF_TOKEN."
+                )
+            raise ModelActionError(tail or f"{tool_label} exited with code {code}")
+
+    def _run_job(
+        self,
+        job_id: str,
+        cmd: list[str],
+        model_name: str,
+        expected_prec: str,
+        hub: str,
+    ) -> None:
+        try:
+            from app.api.models import list_installed_models
+
+            self._stream_pull_process(job_id, cmd, tool_label="geniex pull")
+            installed = list_installed_models()
+            expected_name = model_name if hub != "localfs" or model_name.startswith("local/") else f"local/{model_name}"
+            matched = next((m for m in installed if m["name"] == expected_name), None)
+            if not matched:
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Download exited cleanly but '{expected_name}' was not found in geniex list --format json.",
+                )
+                return
+            if expected_prec and expected_prec not in matched["precisions"]:
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Requested precision '{expected_prec}' not found after pull (got {matched['precisions']}).",
+                )
+                return
+
+            self._update(
+                job_id,
+                status="completed",
+                percent=100,
+                message=f"Ready: {matched['name']} ({', '.join(matched['precisions'])})",
+            )
+        except ModelActionError as exc:
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.warning("Model pull job %s failed: %s", job_id, exc, exc_info=True)
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
+        except Exception as exc:
+            _LOGGER.exception("Unexpected failure in model pull job %s", job_id)
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
+
+    def start_llama_pull(
+        self,
+        *,
+        model: str,
+        precision: str,
+        binary: str,
+        cache_dir: Path | None = None,
+        use_cache_env: bool = False,
+        expected_bytes: int = 0,
+    ) -> dict[str, object]:
+        """Pull a Hugging Face GGUF model (+ optional mmproj) using `llama download -hf`."""
+        clean_repo = (model or "").strip().strip("/")
+        clean_prec = (precision or "").strip()
+        if "/" not in clean_repo:
+            raise ModelActionError("Repository must be in '<owner>/<repo>' format.")
+        if not clean_prec:
+            raise ModelActionError(
+                "Hugging Face downloads require an explicit quant/precision selection."
+            )
+        if not binary:
+            raise ModelActionError("llama.exe not found.")
+
+        target = f"{clean_repo}:{clean_prec}"
+        cmd = [*llama_download_command_prefix(binary), "-hf", target]
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id,
+            "target": target,
+            "hub": "hf",
+            "expectedPrecision": clean_prec,
+            "status": "running",
+            "percent": 0,
+            "message": f"Starting `llama download -hf` for {target}…",
+            "error": None,
+            "createdAt": time.time(),
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+
+        thread = threading.Thread(
+            target=self._run_llama_job,
+            args=(job_id, cmd, clean_repo, clean_prec, binary, cache_dir, use_cache_env, int(expected_bytes or 0)),
+            daemon=True,
+        )
+        thread.start()
+        return dict(job)
+
+    def _run_llama_job(
+        self,
+        job_id: str,
+        cmd: list[str],
+        repo_name: str,
+        expected_prec: str,
+        binary: str,
+        cache_dir: Path | None,
+        use_cache_env: bool,
+        expected_bytes: int = 0,
+    ) -> None:
+        from app.runtimes.llamacpp_adapter import list_hf_cached_models
+
+        stop_poll = threading.Event()
+        poll_thread: threading.Thread | None = None
+        try:
+            env = None
+            token = _resolve_hf_token()
+            if token or (use_cache_env and cache_dir is not None):
+                env = os.environ.copy()
+                if token and not env.get("HF_TOKEN"):
+                    env["HF_TOKEN"] = token
+                if use_cache_env and cache_dir is not None:
+                    env["LLAMA_CACHE"] = str(cache_dir.resolve())
+
+            owner, repo_slug = repo_name.split("/", 1)
+            root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
+            repo_dir = root / f"models--{owner}--{repo_slug}"
+            baseline_bytes = _hf_repo_disk_bytes(repo_dir)
+
+            def _poll_progress() -> None:
+                while not stop_poll.wait(0.5):
+                    cur_bytes = _hf_repo_disk_bytes(repo_dir)
+                    downloaded = max(0, cur_bytes - baseline_bytes)
+                    if downloaded <= 0:
+                        continue
+                    if expected_bytes > 0:
+                        pct = min(99, max(1, int((downloaded * 100) / expected_bytes)))
+                        msg = (
+                            f"Downloading {repo_name}:{expected_prec} "
+                            f"({downloaded / (1024**3):.2f} / {expected_bytes / (1024**3):.2f} GiB)"
+                        )
+                    else:
+                        pct = 0
+                        msg = f"Downloading {repo_name}:{expected_prec} ({downloaded / (1024**3):.2f} GiB)"
+                    self._update(job_id, percent=pct, message=msg)
+
+            poll_thread = threading.Thread(target=_poll_progress, daemon=True)
+            poll_thread.start()
+            try:
+                self._stream_pull_process(job_id, cmd, env=env, tool_label="llama download")
+            finally:
+                stop_poll.set()
+                poll_thread.join(timeout=1.0)
+
+            installed = list_hf_cached_models(
+                binary,
+                cache_dir=cache_dir,
+                use_cache_env=use_cache_env,
+            )
+            matched = next((m for m in installed if str(m["name"]).lower() == repo_name.lower()), None)
+            if not matched:
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Download exited cleanly but '{repo_name}' was not found in llama serve --cache-list.",
+                )
+                return
+            precs = [str(p) for p in (matched.get("precisions") or [])]
+            if expected_prec and not any(p.upper() == expected_prec.upper() for p in precs):
+                self._update(
+                    job_id,
+                    status="failed",
+                    error=f"Requested precision '{expected_prec}' not found after pull (got {precs}).",
+                )
+                return
+
+            self._update(
+                job_id,
+                status="completed",
+                percent=100,
+                message=f"Ready: {matched['name']} ({', '.join(precs)})",
+            )
+        except ModelActionError as exc:
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.warning("Llama pull job %s failed: %s", job_id, exc, exc_info=True)
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))
+        except Exception as exc:
+            _LOGGER.exception("Unexpected failure in llama pull job %s", job_id)
+            self._update(job_id, status="failed", error=str(exc), message=str(exc))

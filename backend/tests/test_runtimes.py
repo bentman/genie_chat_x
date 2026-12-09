@@ -35,10 +35,12 @@ from app.runtimes import (
     GgufModelStore,
     LlamaCppAdapter,
     RuntimeConfigStore,
+    RuntimeRegistry,
     inspect_hf_cache_entry,
     list_hf_cached_models,
     parse_llama_cache_list,
     read_gguf_metadata,
+    remove_hf_cached_model,
     suggest_replacement_model,
 )
 from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
@@ -357,6 +359,26 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cfg_store.update({"keepAliveSeconds": 10})
 
+    def test_runtime_registry_stop_all_owned_reports_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RuntimeRegistry(
+                env_report={},
+                config_store=RuntimeConfigStore(Path(tmp) / "runtime.json"),
+            )
+            bad = MagicMock()
+            bad.runtime_id = "bad-runtime"
+            bad.stop_owned.side_effect = OSError("stop failed")
+            good = MagicMock()
+            good.runtime_id = "good-runtime"
+            good.stop_owned.return_value = {"stopped": True}
+            registry.adapters = {"bad": bad, "good": good}
+
+            failures = registry.stop_all_owned()
+
+            self.assertEqual(failures, ["bad-runtime: stop failed"])
+            bad.stop_owned.assert_called_once_with()
+            good.stop_owned.assert_called_once_with()
+
 
 class GgufStoreAndDownloadTests(unittest.TestCase):
     def test_hf_hub_cache_list_inspect_vision_and_variant_delete(self) -> None:
@@ -468,6 +490,16 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertFalse(res_unlink["deletedFiles"])
             self.assertTrue(shard1.is_file())
             self.assertTrue(shard2.is_file())
+
+    def test_hf_cache_delete_reports_unlink_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            snapshot = cache_dir / "models--owner--repo" / "snapshots" / ("a" * 40)
+            snapshot.mkdir(parents=True)
+            (snapshot / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
+            with patch("app.runtimes.llamacpp_store.Path.unlink", side_effect=PermissionError("access denied")):
+                with self.assertRaisesRegex(ModelActionError, "Could not fully remove cached model"):
+                    remove_hf_cached_model("owner/repo:Q4_K_M", cache_dir=cache_dir)
 
     def test_read_gguf_metadata_skips_large_arrays_and_preserves_partial_fields(self) -> None:
         def _s(text: str) -> bytes:
@@ -876,7 +908,7 @@ class TestAgenticWebSearch(unittest.TestCase):
 
     def test_multi_round_chained_search_forces_final_no_tools(self) -> None:
         def respond(idx: int, _payload: dict[str, object]) -> tuple[int, object]:
-            if idx <= 6:
+            if idx <= 3:
                 return 200, [
                     {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": f"hop {idx}"})}}]}}]},
                     {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
@@ -887,7 +919,7 @@ class TestAgenticWebSearch(unittest.TestCase):
             side_effect=[
                 {"query": "hop 1", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}], "warnings": []},
                 {"query": "hop 2", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}, {"title": "Hit Two", "url": "https://ex.com/2", "snippet": "B"}], "warnings": []},
-                *({"query": f"hop {i}", "provider": "auto", "results": [{"title": f"Hit {i}", "url": f"https://ex.com/{i}", "snippet": "C"}], "warnings": []} for i in range(3, 7)),
+                {"query": "hop 3", "provider": "auto", "results": [{"title": "Hit 3", "url": "https://ex.com/3", "snippet": "C"}], "warnings": []},
             ]
         )
         events, payloads = self._run_scenario(
@@ -895,11 +927,11 @@ class TestAgenticWebSearch(unittest.TestCase):
             {"model": "external-qwen3.5-9b", "prompt": "Compare updates", "enableThink": True, "webSearch": True},
             search_mock,
         )
-        self.assertEqual(len(payloads), 7)
-        self.assertTrue(all("tools" in p for p in payloads[:6]))
-        self.assertNotIn("tools", payloads[6])
+        self.assertEqual(len(payloads), 4)
+        self.assertTrue(all("tools" in p for p in payloads[:3]))
+        self.assertNotIn("tools", payloads[3])
         tr_events = [p for n, p in events if n == "tool_result"]
-        self.assertEqual(len(tr_events), 6)
+        self.assertEqual(len(tr_events), 3)
         self.assertEqual(tr_events[0]["results"][0]["citationIndex"], 1)  # type: ignore[index]
         self.assertEqual(len(tr_events[1]["results"]), 1)  # type: ignore[arg-type]
         self.assertEqual(tr_events[1]["results"][0]["citationIndex"], 2)  # type: ignore[index]
@@ -948,6 +980,23 @@ class TestAgenticWebSearch(unittest.TestCase):
         budget_ev = next(p for n, p in events if n == "budget")
         self.assertTrue(any("did not support tool calling" in d for d in budget_ev["disclosures"]))  # type: ignore[iterable-check]
         self.assertTrue(events[-1][1]["usedWebSearch"])
+
+    def test_malformed_tool_query_does_not_fallback_to_user_prompt(self) -> None:
+        def respond(_idx: int, _payload: dict[str, object]) -> tuple[int, object]:
+            return 200, [
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "bad", "type": "function", "function": {"name": "web_search", "arguments": '{"query": ""}'}}]}}]},
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+
+        search_mock = MagicMock(side_effect=AssertionError("malformed query must not execute search"))
+        events, _payloads = self._run_scenario(
+            respond,
+            {"model": "external-qwen3.5-9b", "prompt": "private details should not be sent", "enableThink": False, "webSearch": True},
+            search_mock,
+        )
+        tool_error = next(p for n, p in events if n == "tool_result")
+        self.assertIn("did not include a usable query", tool_error["error"])
+        self.assertEqual(search_mock.call_count, 0)
 
     def test_force_search_and_tool_error_handling(self) -> None:
         def respond(idx: int, payload: dict[str, object]) -> tuple[int, object]:

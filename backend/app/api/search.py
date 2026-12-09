@@ -6,7 +6,12 @@ import json
 import os
 import platform
 import re
+import base64
+import binascii
+import ctypes
+import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +21,35 @@ _ARCH_TAG = "ARM64" if (platform.machine() or "").lower() in {"arm64", "aarch64"
 _USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; {_ARCH_TAG}) GenieChatX/1.0"
 _SPACE_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_SENSITIVE_QUERY_PATTERNS = (
+    re.compile(
+        r"(?i)\b(?:api[\s_-]?key|access[\s_-]?token|auth(?:orization)?|bearer|"
+        r"password|passwd|passphrase|secret|client[\s_-]?secret|private[\s_-]?key)"
+        r"\b\s*(?::|=|\bis\b)\s*(?:\"[^\"]*\"|'[^']*'|bearer\s+[A-Za-z0-9._~+/-]+=*|[^\s,;]+)"
+    ),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"),
+    re.compile(
+        r"(?i)\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+        r"github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}|"
+        r"tvly-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{30,}|"
+        r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|"
+        r"npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{50,})\b"
+    ),
+    re.compile(r"(?i)\b(?:https?://)?[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
+    re.compile(
+        r"(?<!\w)(?:\+\d{1,3}[ .-]?)?"
+        r"(?:\(\d{3}\)[ .-]?\d{3}[ .-]?\d{4}|\d{3}[ .-]\d{3}[ .-]\d{4}|"
+        r"\d{3}[ .-]\d{4})"
+        r"(?!\w)|(?<!\d)\+?\d{10,15}(?!\d)"
+    ),
+    re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"),
+    re.compile(r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![0-9a-f:])"),
+    re.compile(
+        r"(?i)(?:[A-Z]:\\(?:Users\\[^\\\s]+\\[^\s,;\"']*|[^\s,;\"']+)"
+        r"|\\\\[^\\\s]+\\[^\\\s]+(?:\\[^\s,;\"']*)?)"
+    ),
+)
 _CMD_PREFIX_RE = re.compile(
     r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:search(?:\s+the\s+web)?(?:\s+(?:for|about|to\s+(?:answer|find|check|explain)))?"
@@ -25,13 +59,122 @@ _CMD_PREFIX_RE = re.compile(
 _STOPWORDS = {
     "a", "an", "and", "are", "about", "as", "at", "be", "by", "can", "could",
     "for", "from", "how", "i", "in", "is", "it", "me", "of", "on", "or",
-    "please", "that", "the", "this", "to", "uses", "using", "what", "when",
+    "filtered", "please", "that", "the", "this", "to", "uses", "using", "what", "when",
     "where", "which", "who", "why", "with", "would", "you", "your",
 }
 
-PROVIDERS = ("auto", "google_free", "ddgs", "searxng", "tavily")
+PROVIDERS = ("duckduckgo", "ddgs", "auto", "google_free", "searxng", "tavily")
 DEFAULT_SEARXNG_URL = "http://127.0.0.1:8080"
 DEFAULT_TAVILY_URL = "https://api.tavily.com/search"
+_SECRET_PREFIX = "dpapi:"
+_FILTERED_MARKER = "[filtered]"
+
+
+def sanitize_search_query(query: str) -> str:
+    """Redact common secrets and identifiers before a query leaves the device."""
+    sanitized = query or ""
+    for pattern in _SENSITIVE_QUERY_PATTERNS:
+        sanitized = pattern.sub(_FILTERED_MARKER, sanitized)
+    sanitized = _SPACE_RE.sub(" ", sanitized).strip()
+    useful_text = sanitized.replace(_FILTERED_MARKER, "").strip(" ,;:-")
+    if not re.search(r"[A-Za-z0-9]{2,}", useful_text):
+        raise SearchError("Search query was empty or contained only filtered private information.")
+    return sanitized
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.c_ulong),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _protect_secret(raw: str) -> str:
+    if not raw:
+        return ""
+    if sys.platform != "win32":
+        return "base64:" + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    plain = raw.encode("utf-8")
+    source = ctypes.create_string_buffer(plain)
+    in_blob = _DataBlob(len(plain), ctypes.cast(source, ctypes.POINTER(ctypes.c_ubyte)))
+    out_blob = _DataBlob()
+    crypt32 = ctypes.windll.crypt32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_wchar_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptProtectData.restype = ctypes.c_int
+    if not crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "GenieChatX Tavily API key",
+        None,
+        None,
+        None,
+        0,
+        ctypes.byref(out_blob),
+    ):
+        raise SearchError("Windows could not protect the Tavily API key.")
+    try:
+        protected = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return _SECRET_PREFIX + base64.b64encode(protected).decode("ascii")
+    finally:
+        if out_blob.pbData:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+
+def _unprotect_secret(stored: str) -> str:
+    if not stored:
+        return ""
+    if stored.startswith("base64:") and sys.platform != "win32":
+        try:
+            return base64.b64decode(stored[len("base64:"):]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return ""
+    if not stored.startswith(_SECRET_PREFIX):
+        return stored
+    if sys.platform != "win32":
+        return ""
+    try:
+        protected = base64.b64decode(stored[len(_SECRET_PREFIX):])
+    except (ValueError, binascii.Error):
+        return ""
+    source = ctypes.create_string_buffer(protected)
+    in_blob = _DataBlob(len(protected), ctypes.cast(source, ctypes.POINTER(ctypes.c_ubyte)))
+    out_blob = _DataBlob()
+    crypt32 = ctypes.windll.crypt32
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        ctypes.POINTER(ctypes.c_wchar_p),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.c_int
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        0,
+        ctypes.byref(out_blob),
+    ):
+        return ""
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    finally:
+        if out_blob.pbData:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
 
 
 class SearchError(RuntimeError):
@@ -60,9 +203,9 @@ class SearchConfigStore:
 
     def _defaults(self) -> dict[str, object]:
         return {
-            "defaultProvider": "auto",
+            "defaultProvider": "duckduckgo",
             "maxResults": 5,
-            "includeWikipedia": True,
+            "includeWikipedia": False,
             "searxngUrl": DEFAULT_SEARXNG_URL,
             "tavilyUrl": DEFAULT_TAVILY_URL,
             "tavilyApiKey": "",
@@ -73,15 +216,35 @@ class SearchConfigStore:
         with self._lock:
             if self.path.is_file():
                 try:
-                    loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                    raw = self.path.read_text(encoding="utf-8")
+                    loaded = json.loads(raw)
                     if isinstance(loaded, dict):
                         for key in cfg:
                             if key in loaded and loaded[key] is not None:
                                 cfg[key] = loaded[key]
-                except (OSError, json.JSONDecodeError):
-                    pass
+                        saved_key = str(cfg.get("tavilyApiKey") or "")
+                        if saved_key and not saved_key.startswith((_SECRET_PREFIX, "base64:")):
+                            cfg["tavilyApiKey"] = _protect_secret(saved_key)
+                            migrated = dict(cfg)
+                            tmp = self.path.with_suffix(".tmp")
+                            tmp.write_text(json.dumps(migrated, indent=2), encoding="utf-8")
+                            tmp.replace(self.path)
+                        elif saved_key:
+                            cfg["tavilyApiKey"] = _unprotect_secret(saved_key)
+                except json.JSONDecodeError:
+                    backup = self.path.with_name(
+                        f"{self.path.stem}.{int(time.time())}.damaged.bak"
+                    )
+                    try:
+                        backup.write_text(raw, encoding="utf-8")
+                    except OSError:
+                        pass
+                except OSError:
+                    return cfg
         if cfg["defaultProvider"] not in PROVIDERS:
-            cfg["defaultProvider"] = "auto"
+            cfg["defaultProvider"] = "duckduckgo"
+        elif cfg["defaultProvider"] == "auto":
+            cfg["defaultProvider"] = "ddgs"
         cfg["maxResults"] = max(1, min(10, int(cfg.get("maxResults") or 5)))
         cfg["includeWikipedia"] = bool(cfg.get("includeWikipedia", True))
         return cfg
@@ -99,9 +262,9 @@ class SearchConfigStore:
             "hasTavilyApiKey": bool(saved_key) or env_key,
             "tavilyKeySource": "saved" if saved_key else ("env" if env_key else "none"),
             "providers": [
-                {"id": "auto", "label": "Auto (ddgs meta → Google → Bing/Yahoo → Wikipedia)"},
-                {"id": "google_free", "label": "Google (Free via ddgs)"},
+                {"id": "duckduckgo", "label": "DuckDuckGo (Free)"},
                 {"id": "ddgs", "label": "DDGS (Auto Meta-Search)"},
+                {"id": "google_free", "label": "Google (Free via ddgs)"},
                 {"id": "searxng", "label": "SearXNG (Local / Self-hosted)"},
                 {"id": "tavily", "label": "Tavily (API or Local Endpoint)"},
             ],
@@ -114,6 +277,8 @@ class SearchConfigStore:
             prov = str(patch["defaultProvider"] or "").strip()
             if prov not in PROVIDERS:
                 raise SearchError(f"Unsupported provider '{prov}'.")
+            if prov == "auto":
+                prov = "ddgs"
             current["defaultProvider"] = prov
 
         if "maxResults" in patch:
@@ -136,7 +301,8 @@ class SearchConfigStore:
 
         if "tavilyApiKey" in patch and patch["tavilyApiKey"] is not None:
             # Allow explicit empty string to clear saved key.
-            current["tavilyApiKey"] = str(patch["tavilyApiKey"]).strip()
+            raw_key = str(patch["tavilyApiKey"]).strip()
+            current["tavilyApiKey"] = _protect_secret(raw_key) if raw_key else ""
 
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -309,7 +475,12 @@ def search_tavily(
     """Query Tavily Search API or a custom/local Tavily-compatible endpoint."""
     clean_url = _validate_http_url(endpoint_url, "Tavily URL")
     effective_key = (api_key or "").strip() or os.environ.get("TAVILY_API_KEY", "").strip()
-    if clean_url.startswith("https://api.tavily.com") and not effective_key:
+    parsed_url = urllib.parse.urlsplit(clean_url)
+    official_tavily = parsed_url.scheme == "https" and parsed_url.hostname == "api.tavily.com"
+    loopback_tavily = parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}
+    if effective_key and not official_tavily and not loopback_tavily:
+        effective_key = ""
+    if official_tavily and not effective_key:
         raise SearchError("Tavily API requires an API key (configure it in Search settings or TAVILY_API_KEY).")
 
     body_dict: dict[str, object] = {
@@ -383,35 +554,26 @@ def run_search(
     raw_query = _SPACE_RE.sub(" ", (query or "")).strip()
     if not raw_query:
         raise SearchError("Search query cannot be empty.")
-    effective_query = (distill_search_query(raw_query) if distill else raw_query)[:300]
+    safe_query = sanitize_search_query(raw_query)
+    effective_query = (distill_search_query(safe_query) if distill else safe_query)[:300]
 
     cfg = config_store.get_raw()
     provider = (provider_override or str(cfg["defaultProvider"])).strip()
     if provider not in PROVIDERS:
         raise SearchError(f"Unsupported search provider '{provider}'.")
+    if provider == "auto":
+        provider = "ddgs"
 
     limit = int(cfg["maxResults"])
     include_wiki = bool(cfg["includeWikipedia"])
     warnings: list[str] = []
+    if _FILTERED_MARKER in safe_query:
+        warnings.append("Common sensitive-looking values were removed before the search.")
     primary: list[dict[str, str]] = []
     used_provider = provider
 
-    if provider == "auto":
-        for candidate, fn in (
-            ("ddgs_auto", lambda: search_ddgs_backend(effective_query, backend="auto", limit=limit)),
-            ("google_free", lambda: search_ddgs_backend(effective_query, backend="google", limit=limit)),
-            ("bing_yahoo", lambda: search_ddgs_backend(effective_query, backend="bing,yahoo", limit=limit)),
-        ):
-            try:
-                hits = fn()
-                if hits:
-                    primary = hits
-                    used_provider = candidate
-                    break
-            except Exception as exc:
-                warnings.append(f"{candidate}: {exc}")
-        if not primary and not include_wiki:
-            raise SearchError(f"Auto search returned no results ({'; '.join(warnings) or 'no matches'}).")
+    if provider == "duckduckgo":
+        primary = search_ddgs_backend(effective_query, backend="duckduckgo", limit=limit)
     elif provider == "google_free":
         primary = search_ddgs_backend(effective_query, backend="google", limit=limit)
     elif provider == "ddgs":
@@ -427,7 +589,7 @@ def run_search(
         )
 
     wiki: list[dict[str, str]] = []
-    if include_wiki and provider in ("auto", "google_free", "ddgs"):
+    if include_wiki and provider in ("duckduckgo", "google_free", "ddgs"):
         try:
             wiki = search_wikipedia(effective_query, limit=2)
         except Exception as exc:

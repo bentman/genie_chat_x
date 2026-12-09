@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -257,9 +258,11 @@ class RuntimeRegistry:
         self.config_store.update({"preferredRuntime": runtime_id})
         return self.adapters[self._active_id]
 
-    def stop_all_owned(self) -> None:
+    def stop_all_owned(self) -> list[str]:
+        failures: list[str] = []
         for adapter in self.adapters.values():
             try:
                 adapter.stop_owned()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
+                failures.append(f"{adapter.runtime_id}: {exc}")
+        return failures

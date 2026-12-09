@@ -97,14 +97,14 @@
                   <input type="checkbox" id="thinkToggle" />
                   <span>Think</span>
                 </label>
-                <label class="pill-toggle" title="Let the model search the web on demand when fresh facts are needed">
+                <label class="pill-toggle" title="When enabled, a filtered query may be sent to the selected search provider. Filters can miss private details.">
                   <input type="checkbox" id="webSearchToggle" />
                   <span>Web Search</span>
                 </label>
                 <select id="searchProviderSelect" class="inline-select" aria-label="Search provider" title="Search engine used when Web Search runs">
-                  <option value="auto">Auto (Free)</option>
-                  <option value="google_free">Google (Free)</option>
+                  <option value="duckduckgo">DuckDuckGo (Free)</option>
                   <option value="ddgs">DDGS (Auto Meta)</option>
+                  <option value="google_free">Google (Free)</option>
                   <option value="searxng">SearXNG (Local)</option>
                   <option value="tavily">Tavily</option>
                 </select>
@@ -316,6 +316,7 @@
         <div>
           <h2>Web Search</h2>
           <p class="subtitle">Use free built-in search or connect local SearXNG / Tavily.</p>
+          <p class="subtitle">When Web Search is enabled, a filtered query may be sent to the selected provider. Common secrets and identifiers are removed, but filters can miss private details.</p>
         </div>
       </div>
 
@@ -326,9 +327,9 @@
             <label class="field">
               <span>Default Provider</span>
               <select id="cfgDefaultProvider">
-                <option value="auto">Auto (Free)</option>
-                <option value="google_free">Google (Free)</option>
+                <option value="duckduckgo">DuckDuckGo (Free)</option>
                 <option value="ddgs">DDGS (Auto Meta)</option>
+                <option value="google_free">Google (Free)</option>
                 <option value="searxng">SearXNG (Local)</option>
                 <option value="tavily">Tavily</option>
               </select>
@@ -339,8 +340,8 @@
             </label>
           </div>
           <label class="toggle">
-            <input type="checkbox" id="cfgIncludeWiki" checked />
-            <span>Include Wikipedia results</span>
+            <input type="checkbox" id="cfgIncludeWiki" />
+            <span>Also search Wikipedia (sends the filtered query to Wikipedia)</span>
           </label>
 
           <hr class="divider" />
@@ -378,9 +379,9 @@
         <form class="search-row" id="searchTestForm">
           <input type="text" id="searchTestQuery" value="qualcomm geniex chat app" placeholder="Enter a test query…" />
           <select id="searchTestProvider">
-            <option value="auto">Auto</option>
-            <option value="google_free">Google (Free)</option>
+            <option value="duckduckgo">DuckDuckGo (Free)</option>
             <option value="ddgs">DDGS (Auto Meta)</option>
+            <option value="google_free">Google (Free)</option>
             <option value="searxng">SearXNG (Local)</option>
             <option value="tavily">Tavily</option>
           </select>
@@ -392,6 +393,6 @@
   </div>
 
   <script>window.__GENIE_CHAT_X__ = /*__BOOTSTRAP_JSON__*/null;</script>
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

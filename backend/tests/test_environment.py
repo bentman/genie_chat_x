@@ -169,7 +169,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             }
             with (
                 patch.dict("os.environ", env_patch, clear=True),
-                patch("app.environment.shutil.which", return_value=None),
+                patch("app.environment_runtime.shutil.which", return_value=None),
             ):
                 tk_res = detect_cuda_toolkit()
                 self.assertEqual(tk_res["status"], "detected")
@@ -195,7 +195,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
 
             with (
                 patch.dict("os.environ", {"PATH": "", "ProgramFiles": str(root / "NoSuchProgramFiles")}, clear=True),
-                patch("app.environment.shutil.which", return_value=None),
+                patch("app.environment_runtime.shutil.which", return_value=None),
             ):
                 missing_res = detect_cuda_toolkit()
             self.assertEqual(missing_res["status"], "missing")

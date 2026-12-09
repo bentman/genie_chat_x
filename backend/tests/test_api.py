@@ -18,7 +18,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api.chat import ConversationStore, budget_context, compute_max_tokens
+from app.api.chat import (
+    ConversationStore,
+    ConversationStoreError,
+    budget_context,
+    compute_max_tokens,
+)
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.models import (
     ModelActionError,
@@ -36,6 +41,7 @@ from app.api.search import (
     distill_search_query,
     extract_keywords,
     run_search,
+    sanitize_search_query,
 )
 from app.server import create_http_server, create_services
 
@@ -113,6 +119,27 @@ class FileExtractorTests(unittest.TestCase):
 
 
 class SearchTests(unittest.TestCase):
+    def test_sanitizes_sensitive_values_and_fails_closed(self) -> None:
+        query = (
+            "Find docs for api_key=sk-12345678901234567890 "
+            "Authorization: Bearer supersecretvalue https://person:pass@example.com "
+            "alice@example.com +1 (206) 555-0199 203.0.113.8 2001:db8::1 "
+            r"C:\Users\alice\Documents\private.txt Qwen 4B"
+        )
+        sanitized = sanitize_search_query(query)
+        self.assertNotIn("sk-12345678901234567890", sanitized)
+        self.assertNotIn("supersecretvalue", sanitized)
+        self.assertNotIn("person:pass", sanitized)
+        self.assertNotIn("alice@example.com", sanitized)
+        self.assertNotIn("555-0199", sanitized)
+        self.assertNotIn("203.0.113.8", sanitized)
+        self.assertNotIn("2001:db8::1", sanitized)
+        self.assertNotIn(r"C:\Users\alice", sanitized)
+        self.assertIn("Qwen 4B", sanitized)
+
+        with self.assertRaises(SearchError):
+            sanitize_search_query("alice@example.com")
+
     def test_distills_query_and_validates_config_store(self) -> None:
         self.assertEqual(
             distill_search_query("search for a ai chat app that uses qualcomm geniex"),
@@ -136,13 +163,23 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(pub["searxngUrl"], "http://127.0.0.1:8080")
             self.assertTrue(pub["hasTavilyApiKey"])
             self.assertNotIn("tvly-secret-123", json.dumps(pub))
+            raw_config = (Path(tmp) / "search.json").read_text(encoding="utf-8")
+            self.assertNotIn("tvly-secret-123", raw_config)
 
             with self.assertRaises(SearchError):
                 store.update({"searxngUrl": "file:///etc/passwd"})
 
-    def test_auto_fallback_searxng_and_tavily(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "search.json"
+            legacy_path.write_text('{"defaultProvider":"auto"}', encoding="utf-8")
+            legacy_store = SearchConfigStore(legacy_path)
+            self.assertEqual(legacy_store.get_public()["defaultProvider"], "ddgs")
+
+    def test_provider_selection_sanitization_and_tavily(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SearchConfigStore(Path(tmp) / "search.json")
+            self.assertEqual(store.get_raw()["defaultProvider"], "duckduckgo")
+            self.assertFalse(store.get_raw()["includeWikipedia"])
             wiki_hits = [
                 {
                     "title": "Qualcomm Snapdragon — Wikipedia",
@@ -162,33 +199,45 @@ class SearchTests(unittest.TestCase):
 
             with (
                 patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
+                patch("app.api.search.search_wikipedia", return_value=[]) as mock_wiki,
+            ):
+                duckduckgo_res = run_search(
+                    "qualcomm geniex alice@example.com",
+                    config_store=store,
+                    provider_override="duckduckgo",
+                )
+            self.assertEqual(duckduckgo_res["provider"], "duckduckgo")
+            self.assertEqual(mock_ddgs.call_args.kwargs.get("backend"), "duckduckgo")
+            self.assertNotIn("alice@example.com", mock_ddgs.call_args.args[0])
+            mock_wiki.assert_not_called()
+
+            with (
+                patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
                 patch("app.api.search.search_wikipedia", return_value=[]),
             ):
                 ddgs_res = run_search("qualcomm geniex", config_store=store, provider_override="ddgs")
             self.assertEqual(ddgs_res["provider"], "ddgs")
             self.assertEqual(mock_ddgs.call_args.kwargs.get("backend"), "auto")
 
+            store.update({"includeWikipedia": True})
             with (
-                patch("app.api.search.search_ddgs_backend", side_effect=[SearchError("auto down"), ddgs_hits]),
+                patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
                 patch("app.api.search.search_wikipedia", return_value=wiki_hits),
             ):
                 res = run_search("search for qualcomm geniex", config_store=store, provider_override="auto")
-            self.assertEqual(res["provider"], "google_free")
+            self.assertEqual(res["provider"], "ddgs")
             self.assertEqual(len(res["results"]), 2)
-            self.assertEqual(len(res["warnings"]), 1)
+            self.assertEqual(mock_ddgs.call_count, 1)
 
-            with (
-                patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")),
-                patch("app.api.search.search_wikipedia", return_value=wiki_hits),
-            ):
-                wiki_only = run_search("qualcomm", config_store=store, provider_override="auto")
-            self.assertEqual(len(wiki_only["results"]), 1)
-            self.assertEqual(len(wiki_only["warnings"]), 3)
+            with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")) as mock_ddgs:
+                with self.assertRaises(SearchError):
+                    run_search("qualcomm", config_store=store, provider_override="auto")
+            self.assertEqual(mock_ddgs.call_count, 1)
 
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
                 with self.assertRaises(SearchError):
-                    run_search("qualcomm", config_store=store, provider_override="auto")
+                    run_search("qualcomm", config_store=store, provider_override="ddgs")
             store.update({"includeWikipedia": True})
 
             with patch(
@@ -241,8 +290,8 @@ class ModelAdvisorTests(unittest.TestCase):
 
         mock_proc = unittest.mock.Mock(returncode=0, stdout=table, stderr="")
         with (
-            patch("app.api.models.subprocess.run", return_value=mock_proc) as mock_run,
-            patch("app.api.models.get_memory_info", return_value={"availBytes": 8_000_000_000, "totalBytes": 16_000_000_000}),
+            patch("app.api.model_catalog.subprocess.run", return_value=mock_proc) as mock_run,
+            patch("app.api.model_catalog.get_memory_info", return_value={"availBytes": 8_000_000_000, "totalBytes": 16_000_000_000}),
         ):
             res = list_aihub_models(binary="geniex.exe")
         self.assertEqual(len(res["models"]), 2)
@@ -287,7 +336,7 @@ class ModelAdvisorTests(unittest.TestCase):
             gguf = Path(tmp) / "sample.gguf"
             gguf.write_bytes(b"GGUF")
             mgr = PullJobManager()
-            with patch("app.api.models.find_geniex_binary", return_value="geniex.exe"):
+            with patch("app.api.model_jobs.find_geniex_binary", return_value="geniex.exe"):
                 with self.assertRaises(ModelActionError) as ctx:
                     mgr.start_pull(
                         model="test-local",
@@ -296,6 +345,14 @@ class ModelAdvisorTests(unittest.TestCase):
                         model_type="llm",
                     )
             self.assertIn("directory", str(ctx.exception).lower())
+
+    def test_pull_worker_reports_unexpected_failure(self) -> None:
+        manager = PullJobManager()
+        manager._jobs["job"] = {"id": "job", "status": "running"}
+        with patch.object(manager, "_stream_pull_process", side_effect=RuntimeError("unexpected failure")):
+            with self.assertLogs("app.api.model_jobs", level="ERROR"):
+                manager._run_job("job", [], "model", "", "hf")
+        self.assertEqual(manager.get_job("job")["status"], "failed")
 
 
 class ChatAndBudgetTests(unittest.TestCase):
@@ -358,6 +415,21 @@ class ChatAndBudgetTests(unittest.TestCase):
             self.assertEqual(len(loaded["messages"]), 1)
             self.assertTrue(s2.delete_conversation(c["id"]))
             self.assertEqual(s2.list_conversations(), [])
+
+    def test_conversation_store_rejects_damaged_json_without_overwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "conversations.json"
+            store_path.write_text("[{damaged", encoding="utf-8")
+            store = ConversationStore(store_path)
+
+            with self.assertRaises(ConversationStoreError):
+                store.list_conversations()
+            with self.assertRaises(ConversationStoreError):
+                store.create_conversation("Will not overwrite")
+            self.assertEqual(store_path.read_text(encoding="utf-8"), "[{damaged")
+            backups = list(store_path.parent.glob("conversations.*.damaged.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "[{damaged")
 
     def test_multimodal_image_budget_and_cap(self) -> None:
         imgs = [
@@ -439,6 +511,12 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as resp:
             html_body = resp.read().decode("utf-8")
             self.assertIn("test-secret-token", html_body)
+            self.assertIn('<script type="module" src="/app.js"></script>', html_body)
+
+        for asset in ("chat_ui.js", "message_rendering.js", "model_ui.js", "search_ui.js"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{asset}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("javascript", resp.headers["Content-Type"])
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/models/remove",
@@ -461,7 +539,7 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
         with urllib.request.urlopen(cfg_req) as resp:
             self.assertEqual(resp.status, 200)
             cfg = json.loads(resp.read())
-            self.assertEqual(cfg["defaultProvider"], "auto")
+            self.assertEqual(cfg["defaultProvider"], "duckduckgo")
 
         upd_req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/search/config",

@@ -16,6 +16,7 @@ from pathlib import Path
 from app.api.chat import (
     ChatProxyError,
     ConversationStore,
+    ConversationStoreError,
     budget_context,
     compute_max_tokens,
     compute_prompt_char_budget,
@@ -52,6 +53,10 @@ STATIC_ASSETS: dict[str, tuple[Path, str]] = {
     "/index.html": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
     "/styles.css": (FRONTEND_DIR / "styles.css", "text/css; charset=utf-8"),
     "/app.js": (FRONTEND_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/chat_ui.js": (FRONTEND_DIR / "chat_ui.js", "application/javascript; charset=utf-8"),
+    "/message_rendering.js": (FRONTEND_DIR / "message_rendering.js", "application/javascript; charset=utf-8"),
+    "/model_ui.js": (FRONTEND_DIR / "model_ui.js", "application/javascript; charset=utf-8"),
+    "/search_ui.js": (FRONTEND_DIR / "search_ui.js", "application/javascript; charset=utf-8"),
 }
 
 
@@ -153,6 +158,10 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
         "/index.html": (frontend_dir / "index.html", "text/html; charset=utf-8"),
         "/styles.css": (frontend_dir / "styles.css", "text/css; charset=utf-8"),
         "/app.js": (frontend_dir / "app.js", "application/javascript; charset=utf-8"),
+        "/chat_ui.js": (frontend_dir / "chat_ui.js", "application/javascript; charset=utf-8"),
+        "/message_rendering.js": (frontend_dir / "message_rendering.js", "application/javascript; charset=utf-8"),
+        "/model_ui.js": (frontend_dir / "model_ui.js", "application/javascript; charset=utf-8"),
+        "/search_ui.js": (frontend_dir / "search_ui.js", "application/javascript; charset=utf-8"),
     }
 
     class GenieChatXHandler(BaseHTTPRequestHandler):
@@ -286,7 +295,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 return
             if parsed.path.startswith("/api/conversations/"):
                 conv_id = urllib.parse.unquote(parsed.path.removeprefix("/api/conversations/"))
-                deleted = services.conversations.delete_conversation(conv_id)
+                try:
+                    deleted = services.conversations.delete_conversation(conv_id)
+                except ConversationStoreError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 if not deleted:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
                     return
@@ -426,15 +439,22 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 return
 
             if path == "/api/conversations":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"conversations": services.conversations.list_conversations()},
-                )
+                try:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"conversations": services.conversations.list_conversations()},
+                    )
+                except ConversationStoreError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
 
             if path.startswith("/api/conversations/"):
                 conv_id = urllib.parse.unquote(path.removeprefix("/api/conversations/"))
-                conv = services.conversations.get_conversation(conv_id)
+                try:
+                    conv = services.conversations.get_conversation(conv_id)
+                except ConversationStoreError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 if not conv:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
                     return
@@ -505,7 +525,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 self._send_json(HTTPStatus.OK, {"shuttingDown": True})
                 services.shutdown_event.set()
                 services.pulls.stop_all()
-                services.runtimes.stop_all_owned()
+                failures = services.runtimes.stop_all_owned()
+                if failures:
+                    print("Runtime shutdown warnings:")
+                    for failure in failures:
+                        print(f"- {failure}")
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
 
@@ -665,11 +689,15 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 if body is None:
                     return
                 active = services.runtimes.get_active()
-                conv = services.conversations.create_conversation(
-                    title=str(body.get("title") or "New Chat"),
-                    model=str(body.get("model") or ""),
-                    runtime=str(body.get("runtime") or active.runtime_id),
-                )
+                try:
+                    conv = services.conversations.create_conversation(
+                        title=str(body.get("title") or "New Chat"),
+                        model=str(body.get("model") or ""),
+                        runtime=str(body.get("runtime") or active.runtime_id),
+                    )
+                except ConversationStoreError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 self._send_json(HTTPStatus.CREATED, conv)
                 return
 
@@ -682,7 +710,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     return
                 try:
                     updated = services.conversations.rename_conversation(conv_id, str(body.get("title") or ""))
-                except ValueError as exc:
+                except (ConversationStoreError, ValueError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 if not updated:
@@ -703,13 +731,17 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "messages list required"})
                     return
                 active = services.runtimes.get_active()
-                updated = services.conversations.save_messages(
-                    conv_id,
-                    msgs,
-                    model=str(body.get("model")) if body.get("model") is not None else None,
-                    runtime=str(body.get("runtime") or active.runtime_id),
-                    auto_title=str(body.get("autoTitle")) if body.get("autoTitle") else None,
-                )
+                try:
+                    updated = services.conversations.save_messages(
+                        conv_id,
+                        msgs,
+                        model=str(body.get("model")) if body.get("model") is not None else None,
+                        runtime=str(body.get("runtime") or active.runtime_id),
+                        auto_title=str(body.get("autoTitle")) if body.get("autoTitle") else None,
+                    )
+                except ConversationStoreError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
                 if not updated:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Conversation not found"})
                     return
@@ -859,7 +891,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         ),
                         fallback_budget_fn=_fallback_budget,
                         force_direct_search=force_search,
-                        max_tool_rounds=6,
+                        max_tool_rounds=3,
                     )
                 except ChatProxyError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})

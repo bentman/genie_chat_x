@@ -107,7 +107,7 @@ class HostHardwareTests(unittest.TestCase):
         adapter = GenieXAdapter()
         installed = adapter.list_installed_models()
         self.assertIsInstance(installed, list)
-        if not adapter.manager.is_running():
+        if not adapter.manager.health_check()[0]:
             self.skipTest("GenieX CLI verified; local GenieX server is not currently running")
         samplers = adapter._probe_supported_samplers()
         self.assertTrue(samplers)
