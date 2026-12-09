@@ -68,6 +68,15 @@ DEFAULT_SEARXNG_URL = "http://127.0.0.1:8080"
 DEFAULT_TAVILY_URL = "https://api.tavily.com/search"
 _SECRET_PREFIX = "dpapi:"
 _FILTERED_MARKER = "[filtered]"
+_DUCKDUCKGO_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
 def sanitize_search_query(query: str) -> str:
@@ -353,15 +362,16 @@ def search_ddgs_backend(query: str, *, backend: str, limit: int = 5, timeout: fl
     except ImportError as exc:
         raise SearchError("ddgs is not installed in backend/.venv.") from exc
 
+    if backend == "duckduckgo":
+        from ddgs.engines.duckduckgo import Duckduckgo
+
+        # ddgs 9.16.1 applies this class mapping to its HTTP client when creating the engine.
+        Duckduckgo.headers_update = dict(_DUCKDUCKGO_HEADERS)
+
     fetch_limit = max(10, int(limit))
     try:
         rows = DDGS(timeout=int(timeout)).text(query, max_results=fetch_limit, backend=backend)
     except Exception as exc:
-        if backend == "duckduckgo" and "no results found" in str(exc).casefold():
-            raise SearchError(
-                "DuckDuckGo returned no results. It may be rate-limiting automated requests; try again later "
-                "or manually switch to DDGS (Auto Meta) or Google (Free)."
-            ) from exc
         raise SearchError(f"{backend} failed: {exc}") from exc
 
     results: list[dict[str, str]] = []

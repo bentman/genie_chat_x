@@ -237,8 +237,23 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mock_ddgs.call_count, 1)
 
             with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
-                with self.assertRaisesRegex(SearchError, "may be rate-limiting.*DDGS"):
+                with self.assertRaisesRegex(SearchError, "duckduckgo failed: No results found"):
                     search_ddgs_backend("qualcomm", backend="duckduckgo")
+            from ddgs.engines.duckduckgo import Duckduckgo
+
+            expected_headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            self.assertEqual(Duckduckgo.headers_update, expected_headers)
+            with patch("ddgs.base.HttpClient") as http_client:
+                Duckduckgo()
+            http_client.return_value.client.headers_update.assert_called_once_with(expected_headers)
 
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
