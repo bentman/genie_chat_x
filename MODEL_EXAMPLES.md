@@ -54,6 +54,8 @@
 
 ## Notes
 
+- Qualcomm AI Hub QAIRT bundles: not functional on Snapdragon X Plus (X1P64100)
+  with GenieX v0.12.1 / NPU driver 30.0.225.10000; use GGUF Q4_0 via llama_cpp (HTP0).
 - Rankings assume one active model per GPU.
 - Stock quantizations are the default; Artemis is an optional alternative with no statistically established advantage.
 - Artemis 4B ships mmproj-BF16/F16; Artemis 2B mmproj availability unconfirmed.

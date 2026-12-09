@@ -91,6 +91,7 @@ class RuntimeAdapter(ABC):
         max_tokens: int,
         context_tokens: int | None = None,
         profile: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Return chat completions URL, primary JSON payload, optional fallbacks, and disclosures."""
 

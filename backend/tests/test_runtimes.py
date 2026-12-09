@@ -886,5 +886,374 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 server.server_close()
 
 
+def _parse_sse_events(body_text: str) -> list[tuple[str, dict[str, object]]]:
+    """Parse raw text/event-stream body into ordered (event_name, json_payload) pairs."""
+    events: list[tuple[str, dict[str, object]]] = []
+    cur_event = "message"
+    for raw_line in body_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            cur_event = "message"
+            continue
+        if line.startswith("event:"):
+            cur_event = line[6:].strip()
+        elif line.startswith("data:"):
+            events.append((cur_event, json.loads(line[5:].strip())))
+    return events
+
+
+class TestAgenticWebSearch(unittest.TestCase):
+    """End-to-end loopback tests for Think -> web_search -> Think -> Answer ordering and fallbacks."""
+
+    def _run_scenario(self, upstream_handler_cls: type[BaseHTTPRequestHandler], chat_body: dict[str, object], search_mock: MagicMock) -> tuple[list[tuple[str, dict[str, object]]], list[dict[str, object]]]:
+        captured: list[dict[str, object]] = []
+        upstream_handler_cls.captured = captured  # type: ignore[attr-defined]
+        llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler_cls)
+        threading.Thread(target=llama_srv.serve_forever, daemon=True).start()
+        llama_url = f"http://127.0.0.1:{llama_srv.server_port}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = RuntimeConfigStore(root / "rt.json")
+            cfg_store.update({"activeRuntime": "llama-cuda"})
+            svc = create_services(
+                port=0,
+                conversations_path=root / "conv.json",
+                search_config_path=root / "search.json",
+                runtime_config_path=root / "rt.json",
+                gguf_catalog_path=root / "gguf.json",
+                model_profiles_path=root / "profiles.json",
+                hf_cache_dir=root / "hf_cache",
+                llama_base_url=llama_url,
+                env_report=_fake_x64_env(),
+                session_token="tok-agentic",
+            )
+            server, svc = create_http_server(port=0, services=svc)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            app_url = f"http://127.0.0.1:{server.server_port}"
+            headers = {"X-Session-Token": "tok-agentic", "Content-Type": "application/json"}
+            try:
+                with patch("app.server.run_search", search_mock):
+                    req = urllib.request.Request(
+                        f"{app_url}/api/chat",
+                        data=json.dumps(chat_body).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        sse_text = resp.read().decode("utf-8")
+                return _parse_sse_events(sse_text), captured
+            finally:
+                server.shutdown()
+                server.server_close()
+                llama_srv.shutdown()
+                llama_srv.server_close()
+
+    def test_think_search_think_answer_order_and_single_round(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            captured: list[dict[str, object]] = []
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    body = b'{"status":"ok"}'
+                elif self.path == "/v1/models":
+                    body = b'{"data":[{"id":"external-qwen3.5-9b"}]}'
+                else:
+                    body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.captured.append(payload)
+                req_idx = len(self.captured)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if req_idx == 1:
+                    chunks = [
+                        {"choices": [{"delta": {"reasoning_content": "Need exact release date."}, "finish_reason": None}]},
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_r1",
+                                                "type": "function",
+                                                "function": {"name": "web_search", "arguments": '{"query": "rtx 3060 release year"}'},
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ]
+                        },
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 12}},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"delta": {"reasoning_content": "Result confirms 2021."}, "finish_reason": None}]},
+                        {"choices": [{"delta": {"content": "The RTX 3060 launched in February 2021 [1]."}, "finish_reason": "stop"}]},
+                        {"choices": [{"delta": {}}], "usage": {"completion_tokens": 18, "prompt_tokens": 200}},
+                    ]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        search_mock = MagicMock(
+            return_value={
+                "query": "rtx 3060 release year",
+                "provider": "ddgs_auto",
+                "results": [{"title": "NVIDIA RTX 3060 Specs", "url": "https://example.com/3060", "snippet": "Released Feb 25, 2021."}],
+                "warnings": [],
+            }
+        )
+        events, payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "When did the RTX 3060 release?", "enableThink": True, "webSearch": True},
+            search_mock,
+        )
+        names = [e[0] for e in events]
+        # Verify order: step 0 thinking -> tool_start -> tool_result -> step 1 thinking -> answer content -> stats -> done
+        i_r0 = next(i for i, (n, p) in enumerate(events) if n == "delta" and p.get("reasoning") and p.get("stepIndex") == 0)
+        i_ts = names.index("tool_start")
+        i_tr = names.index("tool_result")
+        i_r1 = next(i for i, (n, p) in enumerate(events) if n == "delta" and p.get("reasoning") and p.get("stepIndex") == 1)
+        i_ans = next(i for i, (n, p) in enumerate(events) if n == "delta" and p.get("content"))
+        self.assertLess(i_r0, i_ts)
+        self.assertLess(i_ts, i_tr)
+        self.assertLess(i_tr, i_r1)
+        self.assertLess(i_r1, i_ans)
+
+        done_ev = dict(events[-1][1])
+        self.assertEqual(events[-1][0], "done")
+        self.assertTrue(done_ev["usedWebSearch"])
+        stats_ev = next(p for n, p in events if n == "stats")
+        self.assertEqual(stats_ev["completionTokens"], 30)
+        search_mock.assert_called_once_with("rtx 3060 release year", config_store=unittest.mock.ANY, provider_override=None)
+        self.assertEqual(len(payloads), 2)
+        self.assertIn("tools", payloads[0])
+        self.assertEqual(payloads[1]["messages"][-2]["role"], "assistant")
+        self.assertEqual(payloads[1]["messages"][-1]["role"], "tool")
+
+    def test_two_round_chained_search_forces_final_no_tools(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            captured: list[dict[str, object]] = []
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.captured.append(payload)
+                idx = len(self.captured)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if idx in (1, 2):
+                    q = "first hop" if idx == 1 else "second hop"
+                    chunks = [
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": q})}}]}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                    ]
+                else:
+                    chunks = [{"choices": [{"delta": {"content": "Combined facts [1][2]."}, "finish_reason": "stop"}]}]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        search_mock = MagicMock(
+            side_effect=[
+                {"query": "first hop", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}], "warnings": []},
+                {"query": "second hop", "provider": "auto", "results": [{"title": "Hit One", "url": "https://ex.com/1", "snippet": "A"}, {"title": "Hit Two", "url": "https://ex.com/2", "snippet": "B"}], "warnings": []},
+            ]
+        )
+        events, payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "Compare two updates", "enableThink": True, "webSearch": True},
+            search_mock,
+        )
+        self.assertEqual(len(payloads), 3)
+        self.assertIn("tools", payloads[0])
+        self.assertIn("tools", payloads[1])
+        self.assertNotIn("tools", payloads[2])
+        tr_events = [p for n, p in events if n == "tool_result"]
+        self.assertEqual(len(tr_events), 2)
+        self.assertEqual(tr_events[0]["results"][0]["citationIndex"], 1)  # type: ignore[index]
+        # Duplicate URL from hop 2 is deduplicated, leaving only Hit Two indexed as [2]
+        self.assertEqual(len(tr_events[1]["results"]), 1)  # type: ignore[arg-type]
+        self.assertEqual(tr_events[1]["results"][0]["citationIndex"], 2)  # type: ignore[index]
+        self.assertTrue(events[-1][1]["usedWebSearch"])
+
+    def test_direct_answer_skips_search_and_reports_unused(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            captured: list[dict[str, object]] = []
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                self.captured.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for c in [
+                    {"choices": [{"delta": {"reasoning_content": "Simple math."}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "4"}, "finish_reason": "stop"}]},
+                ]:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        search_mock = MagicMock(side_effect=AssertionError("run_search should not be called"))
+        events, payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "What is 2+2?", "enableThink": True, "webSearch": True},
+            search_mock,
+        )
+        self.assertEqual(search_mock.call_count, 0)
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(events[-1][0], "done")
+        self.assertFalse(events[-1][1]["usedWebSearch"])
+
+    def test_400_tools_rejected_falls_back_to_direct_presearch(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            captured: list[dict[str, object]] = []
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.captured.append(payload)
+                if "tools" in payload:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"tools field not supported"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": "Fallback ok [1]."}, "finish_reason": "stop"}]})}\n\n'.encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        search_mock = MagicMock(
+            return_value={
+                "query": "weather today",
+                "provider": "auto",
+                "results": [{"title": "Weather", "url": "https://ex.com/w", "snippet": "Sunny"}],
+                "warnings": [],
+            }
+        )
+        events, payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "weather today", "enableThink": False, "webSearch": True},
+            search_mock,
+        )
+        self.assertEqual(search_mock.call_count, 1)
+        self.assertIn("tools", payloads[0])
+        self.assertNotIn("tools", payloads[-1])
+        budget_ev = next(p for n, p in events if n == "budget")
+        self.assertTrue(any("did not support tool calling" in d for d in budget_ev["disclosures"]))  # type: ignore[iterable-check]
+        self.assertTrue(events[-1][1]["usedWebSearch"])
+
+    def test_force_search_and_tool_error_handling(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            captured: list[dict[str, object]] = []
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.captured.append(payload)
+                idx = len(self.captured)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if "tools" in payload and idx == 1:
+                    chunks = [
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "cerr", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "flaky"}'}}]}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                    ]
+                else:
+                    chunks = [{"choices": [{"delta": {"content": "Answered gracefully."}, "finish_reason": "stop"}]}]
+                for c in chunks:
+                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        # (e) forceSearch=True omits tools and runs direct search first
+        force_mock = MagicMock(
+            return_value={
+                "query": "explicit lookup",
+                "provider": "auto",
+                "results": [{"title": "Doc", "url": "https://ex.com/doc", "snippet": "Details"}],
+                "warnings": [],
+            }
+        )
+        f_events, f_payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "explicit lookup", "webSearch": True, "forceSearch": True},
+            force_mock,
+        )
+        self.assertEqual(len(f_payloads), 1)
+        self.assertNotIn("tools", f_payloads[0])
+        self.assertEqual(f_events[0][0], "tool_start")
+        self.assertTrue(f_events[-1][1]["usedWebSearch"])
+
+        # (f) search error inside tool call feeds error text back to round 2 without fatal abort
+        err_mock = MagicMock(side_effect=RuntimeError("Search timeout"))
+        e_events, e_payloads = self._run_scenario(
+            _Handler,
+            {"model": "external-qwen3.5-9b", "prompt": "flaky", "webSearch": True},
+            err_mock,
+        )
+        self.assertEqual(len(e_payloads), 2)
+        tr_ev = next(p for n, p in e_events if n == "tool_result")
+        self.assertEqual(tr_ev["error"], "Search timeout")
+        self.assertIn("Search timeout", e_payloads[1]["messages"][-1]["content"])
+        self.assertEqual(e_events[-1][0], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

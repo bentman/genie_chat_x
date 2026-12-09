@@ -20,6 +20,7 @@ from app.api.chat import (
     compute_max_tokens,
     compute_prompt_char_budget,
     has_image_attachments,
+    proxy_agentic_chat_stream,
     proxy_chat_stream,
 )
 from app.api.files import FileExtractionError, extract_file_text
@@ -750,6 +751,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
             search_context = str(body.get("searchContext") or "")
             enable_think = bool(body.get("enableThink", False))
+            web_search = bool(body.get("webSearch", False))
+            search_provider = str(body.get("searchProvider") or "").strip() or None
+            force_search = bool(body.get("forceSearch", False))
 
             active = services.runtimes.get_active()
             resolved_profile = services.profiles.resolve(model)
@@ -782,6 +786,73 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 profile=eff_profile,
             )
             max_prompt_chars = compute_prompt_char_budget(ctx_tokens, enable_think=enable_think)
+
+            if web_search and not search_context:
+                budgeted = budget_context(
+                    history=history,
+                    attachments=attachments,
+                    search_context="",
+                    user_prompt=prompt,
+                    max_prompt_chars=max_prompt_chars,
+                    system_prompt_override=eff_profile.get("systemPrompt"),
+                    has_search_tool=not force_search,
+                )
+                base_disclosures: list[str] = []
+                for d in [*(prep_res.get("disclosures") or []), *(budgeted["disclosures"] or [])]:
+                    if isinstance(d, str) and d and d not in base_disclosures:
+                        base_disclosures.append(d)
+
+                def _build_req(
+                    *,
+                    api_messages: list[dict[str, object]],
+                    max_tokens: int,
+                    tools: list[dict[str, object]] | None = None,
+                ) -> dict[str, object]:
+                    return active.build_chat_request(
+                        model=model,
+                        api_messages=api_messages,
+                        enable_think=enable_think,
+                        max_tokens=max_tokens,
+                        context_tokens=ctx_tokens,
+                        profile=eff_profile,
+                        tools=tools,
+                    )
+
+                def _fallback_budget(sc_text: str) -> dict[str, object]:
+                    return budget_context(
+                        history=history,
+                        attachments=attachments,
+                        search_context=sc_text,
+                        user_prompt=prompt,
+                        max_prompt_chars=max_prompt_chars,
+                        system_prompt_override=eff_profile.get("systemPrompt"),
+                        has_search_tool=False,
+                    )
+
+                try:
+                    proxy_agentic_chat_stream(
+                        self,
+                        base_url=str(active.base_url),
+                        build_request_fn=_build_req,
+                        api_messages=budgeted["apiMessages"],
+                        user_prompt=prompt,
+                        context_tokens=ctx_tokens,
+                        enable_think=enable_think,
+                        max_tokens_override=eff_profile.get("maxTokens"),
+                        disclosures=base_disclosures,
+                        search_fn=lambda q: run_search(
+                            q,
+                            config_store=services.search_config,
+                            provider_override=search_provider,
+                        ),
+                        fallback_budget_fn=_fallback_budget,
+                        force_direct_search=force_search,
+                        max_tool_rounds=2,
+                    )
+                except ChatProxyError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+
             budgeted = budget_context(
                 history=history,
                 attachments=attachments,

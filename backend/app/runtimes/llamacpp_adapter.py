@@ -1441,6 +1441,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         max_tokens: int,
         context_tokens: int | None = None,
         profile: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         disclosures: list[str] = []
         think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
@@ -1472,6 +1473,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             "max_tokens": max_tokens,
             **active_sampling,
         }
+        if tools:
+            base_payload["tools"] = tools
         primary_payload = dict(base_payload)
         if include_think_kwarg:
             primary_payload["chat_template_kwargs"] = {"enable_thinking": eff_think}

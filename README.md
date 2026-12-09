@@ -59,7 +59,7 @@ First launch sets up automatically and opens the app window.
 2. **Chat tab — Ask & attach:**
    * Pick a model from the top bar and type a message (per-reply speed stats included for bragging rights).
    * Drop files (`.pdf`, `.docx`, `.txt`/code — OCR and vector DBs sold separately) or images (`.png`, `.jpg`, `.webp`, `.gif` on vision models).
-   * Toggle **Web Search** for live web results or **Think** for step-by-step reasoning.
+   * Toggle **Think** for step-by-step reasoning and **Web Search** to let the model search the web on demand when needed (with a **Search anyway** button if it answers directly).
 3. **Search tab — Optional provider setup:**
    * Free web search (**Auto**, **DDGS**, **Google**) works out of the box with no configuration.
    * Optionally configure a **SearXNG** URL or **Tavily** endpoint/key.

@@ -306,8 +306,98 @@
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       a.title = src.snippet ? `${src.title}\n${src.snippet}` : src.title;
-      a.textContent = `[${i + 1}] ${src.title || src.url}`;
+      const badgeNum = src.citationIndex || (i + 1);
+      a.textContent = `[${badgeNum}] ${src.title || src.url}`;
       container.appendChild(a);
+    }
+  }
+
+  function normalizeMessageSteps(msg) {
+    if (Array.isArray(msg.steps) && msg.steps.length > 0) return msg.steps;
+    if (msg.reasoning) return [{ type: 'thinking', stepIndex: 0, text: msg.reasoning }];
+    return [];
+  }
+
+  function renderMessageSteps(stepsWrap, msg, openLastThinking = false) {
+    if (!stepsWrap) return;
+    stepsWrap.innerHTML = '';
+    stepsWrap._thinkingBodies = {};
+    stepsWrap._searchNodes = {};
+
+    const steps = normalizeMessageSteps(msg);
+    if (steps.length === 0) {
+      stepsWrap.classList.add('hidden');
+      return;
+    }
+    stepsWrap.classList.remove('hidden');
+
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      if (!step || typeof step !== 'object') continue;
+      if (step.type === 'thinking') {
+        const details = document.createElement('details');
+        details.className = 'thinking-box';
+        if (openLastThinking && i === steps.length - 1) details.open = true;
+        const summary = document.createElement('summary');
+        summary.textContent = 'Thinking';
+        const tBody = document.createElement('div');
+        tBody.className = 'thinking-body';
+        tBody.textContent = step.text || '';
+        details.append(summary, tBody);
+        stepsWrap.appendChild(details);
+        const sIdx = typeof step.stepIndex === 'number' ? step.stepIndex : i;
+        stepsWrap._thinkingBodies[sIdx] = { details, body: tBody };
+      } else if (step.type === 'search') {
+        const details = document.createElement('details');
+        details.className = 'step-box step-search';
+        if (step.status === 'error') details.open = true;
+        const summary = document.createElement('summary');
+        const qText = step.query || '';
+        if (step.status === 'running') {
+          summary.textContent = `Searching web: "${qText}"…`;
+        } else if (step.status === 'error') {
+          summary.textContent = `Web search failed: "${qText}"`;
+        } else {
+          const hitCount = Array.isArray(step.results) ? step.results.length : 0;
+          summary.textContent = `Searched web: "${qText}" (${hitCount} result${hitCount === 1 ? '' : 's'})`;
+        }
+        const sBody = document.createElement('div');
+        sBody.className = 'step-search-body';
+        if (step.error) {
+          const errEl = document.createElement('div');
+          errEl.className = 'step-search-error';
+          errEl.textContent = step.error;
+          sBody.appendChild(errEl);
+        }
+        if (Array.isArray(step.warnings) && step.warnings.length > 0) {
+          const warnEl = document.createElement('div');
+          warnEl.className = 'step-search-warn';
+          warnEl.textContent = step.warnings.join('; ');
+          sBody.appendChild(warnEl);
+        }
+        if (Array.isArray(step.results) && step.results.length > 0) {
+          const listWrap = document.createElement('div');
+          listWrap.className = 'step-search-sources';
+          for (let j = 0; j < step.results.length; j += 1) {
+            const src = step.results[j];
+            if (!src || typeof src.url !== 'string') continue;
+            if (!src.url.startsWith('http://') && !src.url.startsWith('https://')) continue;
+            const a = document.createElement('a');
+            a.className = 'source-pill';
+            a.href = src.url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.title = src.snippet ? `${src.title}\n${src.snippet}` : src.title;
+            const badgeNum = src.citationIndex || (j + 1);
+            a.textContent = `[${badgeNum}] ${src.title || src.url}`;
+            listWrap.appendChild(a);
+          }
+          sBody.appendChild(listWrap);
+        }
+        details.append(summary, sBody);
+        stepsWrap.appendChild(details);
+        stepsWrap._searchNodes[step.id || String(i)] = { details, summary, body: sBody };
+      }
     }
   }
 
@@ -358,17 +448,11 @@
     }
 
     if (msg.role === 'assistant') {
-      const details = document.createElement('details');
-      details.className = msg.reasoning ? 'thinking-box' : 'thinking-box hidden';
-      const summary = document.createElement('summary');
-      summary.textContent = 'Thinking';
-      const tBody = document.createElement('div');
-      tBody.className = 'thinking-body';
-      tBody.textContent = msg.reasoning || '';
-      details.append(summary, tBody);
-      article.appendChild(details);
-      article._thinkingDetails = details;
-      article._thinkingBody = tBody;
+      const stepsWrap = document.createElement('div');
+      stepsWrap.className = 'msg-steps hidden';
+      article.appendChild(stepsWrap);
+      article._stepsWrap = stepsWrap;
+      renderMessageSteps(stepsWrap, msg, false);
     }
 
     const body = document.createElement('div');
@@ -398,6 +482,38 @@
       statsEl.textContent = statsText;
       article.appendChild(statsEl);
       article._statsEl = statsEl;
+
+      const searchAnywayRow = document.createElement('div');
+      const showSearchAnyway = Boolean(
+        msg.webSearchOffered
+        && msg.usedWebSearch === false
+        && !msg.error
+        && !msg._streaming,
+      );
+      searchAnywayRow.className = showSearchAnyway ? 'search-anyway-row' : 'search-anyway-row hidden';
+      const hint = document.createElement('span');
+      hint.textContent = 'Answered without searching.';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-xs';
+      btn.textContent = 'Search anyway';
+      btn.addEventListener('click', () => {
+        if (abortController) return;
+        const msgIdx = activeMessages.indexOf(msg);
+        if (msgIdx < 1) return;
+        const prevUser = activeMessages[msgIdx - 1];
+        if (!prevUser || prevUser.role !== 'user') return;
+        activeMessages.splice(msgIdx);
+        void sendChat({
+          promptText: prevUser.content,
+          attachmentsOverride: prevUser.attachmentPayloads || [],
+          forceSearch: true,
+          isRetry: true,
+        });
+      });
+      searchAnywayRow.append(hint, btn);
+      article.appendChild(searchAnywayRow);
+      article._searchAnywayRow = searchAnywayRow;
     }
 
     return article;
@@ -894,7 +1010,13 @@
     modelSelect.disabled = busy || !modelSelect.value;
   }
 
-  async function sendChat({ promptText, attachmentsOverride = null, skipSearch = false, isRetry = false }) {
+  async function sendChat({
+    promptText,
+    attachmentsOverride = null,
+    skipSearch = false,
+    forceSearch = false,
+    isRetry = false,
+  }) {
     if (abortController) return;
     showNotice('');
 
@@ -925,60 +1047,36 @@
       priorHistory = activeMessages.slice(0, -1);
     }
 
+    const useWebSearch = forceSearch || (!skipSearch && webSearchToggle.checked);
+    const offerWebSearch = !skipSearch && webSearchToggle.checked && !forceSearch;
+    const needsModelLoad = currentStatus && currentStatus.activeRuntime !== 'geniex' && currentStatus.loadedModel !== model;
+    const initialPlaceholder = forceSearch
+      ? 'Searching web…'
+      : (needsModelLoad ? 'Loading model & generating…' : 'Generating…');
+
     const assistantMsg = {
       role: 'assistant',
       model,
-      content: (!skipSearch && webSearchToggle.checked) ? 'Searching web…' : 'Thinking…',
+      content: '',
       reasoning: '',
+      steps: [],
       sources: [],
       disclosures: [],
       stats: null,
       error: false,
+      webSearchOffered: offerWebSearch,
+      usedWebSearch: null,
+      _streaming: true,
     };
     activeMessages.push(assistantMsg);
     renderMessages();
 
     const assistantNode = messagesEl.lastElementChild;
+    renderFormattedText(assistantNode._body, initialPlaceholder);
     abortController = new AbortController();
     setBusy(true);
 
-    let searchContext = '';
     try {
-      if (!skipSearch && webSearchToggle.checked) {
-        try {
-          const searchData = await apiJson('/api/search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              query: promptText,
-              provider: searchProviderSelect.value || undefined,
-            }),
-            signal: abortController.signal,
-          });
-          assistantMsg.sources = Array.isArray(searchData.results) ? searchData.results : [];
-          searchContext = searchData.contextText || '';
-          renderSources(assistantNode._sourcesWrap, assistantMsg.sources);
-          if (Array.isArray(searchData.warnings) && searchData.warnings.length > 0) {
-            showNotice(`Search warning: ${searchData.warnings.join('; ')}`);
-          }
-        } catch (searchErr) {
-          if (searchErr.name === 'AbortError') throw searchErr;
-          activeMessages.pop();
-          if (!isRetry) activeMessages.pop();
-          renderMessages();
-          showNotice(`Web search failed: ${searchErr.message}`, true, {
-            promptText,
-            attachmentsOverride: currentAttachments,
-            skipSearch: true,
-          });
-          return;
-        }
-      }
-
-      assistantMsg.content = '';
-      const needsModelLoad = currentStatus && currentStatus.activeRuntime !== 'geniex' && currentStatus.loadedModel !== model;
-      renderFormattedText(assistantNode._body, needsModelLoad ? 'Loading model & generating…' : 'Generating…');
-
       const res = await apiFetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -987,7 +1085,9 @@
           prompt: promptText,
           history: priorHistory,
           attachments: currentAttachments || [],
-          searchContext,
+          webSearch: useWebSearch,
+          searchProvider: searchProviderSelect.value || undefined,
+          forceSearch,
           enableThink: thinkToggle.checked,
         }),
         signal: abortController.signal,
@@ -1002,6 +1102,7 @@
       const decoder = new TextDecoder('utf-8');
       let buf = '';
       let currentEvent = 'message';
+      const seenSourceUrls = new Set();
 
       for (;;) {
         const { done, value } = await reader.read();
@@ -1041,15 +1142,84 @@
             assistantMsg.disclosures = payload.disclosures;
             assistantNode._disclosure.textContent = payload.disclosures.join(' ');
             assistantNode._disclosure.classList.remove('hidden');
+          } else if (currentEvent === 'tool_start') {
+            assistantMsg.steps.push({
+              type: 'search',
+              id: payload.id || `search_${assistantMsg.steps.length}`,
+              query: payload.query || '',
+              status: 'running',
+              results: [],
+              warnings: [],
+              error: null,
+            });
+            renderMessageSteps(assistantNode._stepsWrap, assistantMsg, false);
+            if (!assistantMsg.content) {
+              renderFormattedText(assistantNode._body, 'Searching web…');
+            }
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (currentEvent === 'tool_result') {
+            const targetId = payload.id;
+            let searchStep = null;
+            for (let k = assistantMsg.steps.length - 1; k >= 0; k -= 1) {
+              const s = assistantMsg.steps[k];
+              if (s.type === 'search' && (!targetId || s.id === targetId)) {
+                searchStep = s;
+                break;
+              }
+            }
+            if (!searchStep) {
+              searchStep = {
+                type: 'search',
+                id: targetId || `search_${assistantMsg.steps.length}`,
+                query: payload.query || '',
+                status: 'done',
+                results: [],
+                warnings: [],
+                error: null,
+              };
+              assistantMsg.steps.push(searchStep);
+            }
+            searchStep.query = payload.query || searchStep.query;
+            searchStep.provider = payload.provider || searchStep.provider;
+            searchStep.results = Array.isArray(payload.results) ? payload.results : [];
+            searchStep.warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+            searchStep.error = payload.error || null;
+            searchStep.status = payload.error ? 'error' : 'done';
+            for (const item of searchStep.results) {
+              if (item && typeof item.url === 'string' && !seenSourceUrls.has(item.url)) {
+                seenSourceUrls.add(item.url);
+                assistantMsg.sources.push(item);
+              }
+            }
+            renderMessageSteps(assistantNode._stepsWrap, assistantMsg, false);
+            renderSources(assistantNode._sourcesWrap, assistantMsg.sources);
+            if (!assistantMsg.content) {
+              renderFormattedText(assistantNode._body, thinkToggle.checked ? 'Thinking…' : 'Generating…');
+            }
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (currentEvent === 'done') {
+            if (typeof payload.usedWebSearch === 'boolean') {
+              assistantMsg.usedWebSearch = payload.usedWebSearch;
+            }
           } else if (currentEvent === 'delta') {
             if (payload.reasoning) {
+              const stepIdx = typeof payload.stepIndex === 'number' ? payload.stepIndex : 0;
+              let tStep = assistantMsg.steps.find((s) => s.type === 'thinking' && s.stepIndex === stepIdx);
+              if (!tStep) {
+                tStep = { type: 'thinking', stepIndex: stepIdx, text: '' };
+                assistantMsg.steps.push(tStep);
+                renderMessageSteps(assistantNode._stepsWrap, assistantMsg, !assistantMsg.content);
+              }
               if (!assistantMsg.content) {
                 renderFormattedText(assistantNode._body, '');
-                assistantNode._thinkingDetails.open = true;
               }
+              tStep.text += payload.reasoning;
               assistantMsg.reasoning += payload.reasoning;
-              assistantNode._thinkingDetails.classList.remove('hidden');
-              assistantNode._thinkingBody.textContent = assistantMsg.reasoning;
+              const tNode = assistantNode._stepsWrap?._thinkingBodies?.[stepIdx];
+              if (tNode) {
+                if (!assistantMsg.content) tNode.details.open = true;
+                tNode.body.textContent = tStep.text;
+              }
             }
             if (payload.content) {
               assistantMsg.content += payload.content;
@@ -1060,14 +1230,27 @@
         }
       }
 
+      delete assistantMsg._streaming;
       if (!assistantMsg.content) {
-        assistantMsg.content = assistantMsg.reasoning
+        const hasThinking = Boolean(
+          assistantMsg.reasoning || assistantMsg.steps.some((s) => s.type === 'thinking' && s.text),
+        );
+        assistantMsg.content = hasThinking
           ? '(Finished reasoning without a final reply — expand Thinking above or turn Think off.)'
           : '(No response returned by model)';
         renderFormattedText(assistantNode._body, assistantMsg.content);
       }
+      if (
+        assistantNode._searchAnywayRow
+        && assistantMsg.webSearchOffered
+        && assistantMsg.usedWebSearch === false
+        && !assistantMsg.error
+      ) {
+        assistantNode._searchAnywayRow.classList.remove('hidden');
+      }
       await persistActiveMessages(promptText);
     } catch (err) {
+      delete assistantMsg._streaming;
       if (err.name === 'AbortError') {
         if (!assistantMsg.content) {
           assistantMsg.content = '[Stopped]';

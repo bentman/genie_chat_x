@@ -289,6 +289,7 @@ class GenieXAdapter(RuntimeAdapter):
         max_tokens: int,
         context_tokens: int | None = None,
         profile: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         disclosures: list[str] = []
         think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
@@ -335,6 +336,8 @@ class GenieXAdapter(RuntimeAdapter):
         }
         if self._is_gguf_model(model) and context_tokens and context_tokens > 0:
             base_payload["nctx"] = int(context_tokens)
+        if tools:
+            base_payload["tools"] = tools
 
         payload: dict[str, Any] = {
             **base_payload,
