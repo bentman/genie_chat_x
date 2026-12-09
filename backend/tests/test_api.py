@@ -237,7 +237,7 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mock_ddgs.call_count, 1)
 
             with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
-                with self.assertRaisesRegex(SearchError, "DuckDuckGo returned no results.*DDGS"):
+                with self.assertRaisesRegex(SearchError, "may be rate-limiting.*DDGS"):
                     search_ddgs_backend("qualcomm", backend="duckduckgo")
 
             store.update({"includeWikipedia": False})

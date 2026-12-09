@@ -359,7 +359,8 @@ def search_ddgs_backend(query: str, *, backend: str, limit: int = 5, timeout: fl
     except Exception as exc:
         if backend == "duckduckgo" and "no results found" in str(exc).casefold():
             raise SearchError(
-                "DuckDuckGo returned no results. You can manually switch to DDGS (Auto Meta) or Google (Free)."
+                "DuckDuckGo returned no results. It may be rate-limiting automated requests; try again later "
+                "or manually switch to DDGS (Auto Meta) or Google (Free)."
             ) from exc
         raise SearchError(f"{backend} failed: {exc}") from exc
 
