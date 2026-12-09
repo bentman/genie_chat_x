@@ -57,8 +57,8 @@ First launch sets up automatically and opens the app window.
    * Context length and GPU offload auto-size to your hardware by default; click **Profile** beside any installed model to adjust memory controls (context, and on x64: GPU layers, Flash Attention, KV cache), sampling, Think behavior, or system prompt (built-in family presets apply automatically and can be toggled on/off).
    * Optional runtime settings (context length, GenieX keep-warm time so the model doesn't wander off while you grab coffee, or a custom `llama.exe` path) live under **Models → Hardware & Setup**.
 2. **Chat tab — Ask & attach:**
-   * Pick a model from the top bar and type a message (per-reply speed stats included for bragging rights).
-   * Drop files (`.pdf`, `.docx`, `.txt`/code — OCR and vector DBs sold separately) or images (`.png`, `.jpg`, `.webp`, `.gif` on vision models).
+   * Pick a model above the chat and type a message (context meter, edit/resend, one-click copy, Markdown export, and per-reply speed stats included for bragging rights).
+   * Drop files (`.pdf`, `.docx`, `.txt`/code — OCR and vector DBs sold separately) or drop/paste images (`.png`, `.jpg`, `.webp`, `.gif` on vision models).
    * Toggle **Think** for step-by-step reasoning and **Web Search** to let the model search the web on demand when needed (with a **Search anyway** button if it answers directly).
 3. **Search tab — Optional provider setup:**
    * Free web search (**Auto**, **DDGS**, **Google**) works out of the box with no configuration.
