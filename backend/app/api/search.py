@@ -255,7 +255,7 @@ class SearchConfigStore:
         elif cfg["defaultProvider"] == "auto":
             cfg["defaultProvider"] = "ddgs"
         cfg["maxResults"] = max(1, min(10, int(cfg.get("maxResults") or 5)))
-        cfg["includeWikipedia"] = bool(cfg.get("includeWikipedia", True))
+        cfg["includeWikipedia"] = bool(cfg.get("includeWikipedia", False))
         return cfg
 
     def get_public(self) -> dict[str, object]:
@@ -366,7 +366,8 @@ def search_ddgs_backend(query: str, *, backend: str, limit: int = 5, timeout: fl
         from ddgs.engines.duckduckgo import Duckduckgo
 
         # ddgs 9.16.1 applies this class mapping to its HTTP client when creating the engine.
-        Duckduckgo.headers_update = dict(_DUCKDUCKGO_HEADERS)
+        if Duckduckgo.headers_update != _DUCKDUCKGO_HEADERS:
+            Duckduckgo.headers_update = dict(_DUCKDUCKGO_HEADERS)
 
     fetch_limit = max(10, int(limit))
     try:

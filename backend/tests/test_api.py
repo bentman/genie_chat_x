@@ -176,6 +176,7 @@ class SearchTests(unittest.TestCase):
             legacy_path.write_text('{"defaultProvider":"auto"}', encoding="utf-8")
             legacy_store = SearchConfigStore(legacy_path)
             self.assertEqual(legacy_store.get_public()["defaultProvider"], "ddgs")
+            self.assertFalse(legacy_store.get_raw()["includeWikipedia"])
 
     def test_provider_selection_sanitization_and_tavily(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -254,6 +255,10 @@ class SearchTests(unittest.TestCase):
             with patch("ddgs.base.HttpClient") as http_client:
                 Duckduckgo()
             http_client.return_value.client.headers_update.assert_called_once_with(expected_headers)
+            configured_headers = Duckduckgo.headers_update
+            with patch("ddgs.DDGS.text", return_value=[]):
+                search_ddgs_backend("qualcomm", backend="duckduckgo")
+            self.assertIs(Duckduckgo.headers_update, configured_headers)
 
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
