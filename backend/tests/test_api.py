@@ -323,6 +323,17 @@ class ChatAndBudgetTests(unittest.TestCase):
         )
         self.assertIn("[1]", with_search["apiMessages"][0]["content"])
 
+        custom_prompt = budget_context(
+            history=[],
+            attachments=[],
+            search_context="[1] Docs — https://example.com",
+            user_prompt="Write a parser",
+            system_prompt_override="Respond only with valid Python code.",
+        )
+        sys_text = str(custom_prompt["apiMessages"][0]["content"])
+        self.assertIn("Respond only with valid Python code.", sys_text)
+        self.assertIn("[1]", sys_text)
+
     def test_conversation_store_crud_persists_across_reopen(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store_path = Path(tmp) / "conversations.json"

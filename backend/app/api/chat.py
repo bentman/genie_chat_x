@@ -25,9 +25,11 @@ _SEARCH_SUFFIX = (
 )
 _AGENTIC_SEARCH_SUFFIX = (
     "You have access to a `web_search` tool for current facts, events, or external information. "
-    "Call `web_search` only when fresh or external facts are helpful; otherwise answer directly. "
-    "When calling `web_search`, write a short self-contained search query resolving pronouns from chat history, "
+    "Call `web_search` when fresh or external facts are helpful, or whenever the user asks to search, verify, or check again "
+    "(including after mentioning changed search settings or result count). "
+    "When calling `web_search`, build a short, self-contained query from chat history resolving pronouns/topics rather than claiming you cannot see external results, "
     "never include private attached file contents in the query, and cite returned results like [1], [2]. "
+    "Only use [1], [2] citations when `web_search` returned results in the current turn — never invent or reuse citations when answering directly. "
     "Do not add meta-disclaimers; the interface already displays the search source links."
 )
 _SEARCH_SYSTEM_PROMPT = (
@@ -215,15 +217,8 @@ def compute_prompt_char_budget(context_tokens: int, *, enable_think: bool = Fals
     return min(48_000, int(ctx * 1.75))
 
 
-def compute_max_tokens(
-    *,
-    context_tokens: int,
-    api_messages: list[dict[str, object]],
-    enable_think: bool,
-    max_tokens_override: int | None = None,
-) -> int:
-    """Compute generation max_tokens from live context headroom, Think mode, and optional profile cap."""
-    ctx = max(1024, int(context_tokens or 4096))
+def _estimate_messages_tokens(api_messages: list[dict[str, object]]) -> int:
+    """Estimate prompt tokens from serialized chat messages and image attachments."""
     prompt_chars = 0
     image_tokens = 0
     for m in api_messages:
@@ -239,7 +234,19 @@ def compute_max_tokens(
                     image_tokens += 512
         else:
             prompt_chars += len(str(content or ""))
-    est_prompt_tokens = max(1, int(prompt_chars / 3.5) + image_tokens)
+    return max(1, int(prompt_chars / 3.5) + image_tokens)
+
+
+def compute_max_tokens(
+    *,
+    context_tokens: int,
+    api_messages: list[dict[str, object]],
+    enable_think: bool,
+    max_tokens_override: int | None = None,
+) -> int:
+    """Compute generation max_tokens from live context headroom, Think mode, and optional profile cap."""
+    ctx = max(1024, int(context_tokens or 4096))
+    est_prompt_tokens = _estimate_messages_tokens(api_messages)
     remaining = max(256, ctx - est_prompt_tokens - 128)
 
     if isinstance(max_tokens_override, int) and max_tokens_override > 0:
@@ -712,6 +719,22 @@ def _parse_search_tool_query(raw_args: str, fallback_prompt: str) -> str:
     return " ".join((fallback_prompt or "").split()).strip()[:240]
 
 
+def _compute_tool_search_char_budget(
+    hit_count: int,
+    context_tokens: int,
+    api_messages: list[dict[str, object]] | None = None,
+) -> int:
+    """Scale tool snippet char budget with result count while capping for live context headroom."""
+    scaled = min(6000, max(2400, hit_count * 480))
+    ctx_cap = max(2400, context_tokens // 2) if context_tokens > 0 else 6000
+    budget = min(scaled, ctx_cap)
+    if api_messages and context_tokens > 0:
+        est_tokens = _estimate_messages_tokens(api_messages)
+        remaining_chars = max(800, int((context_tokens - est_tokens - 512) * 3.5))
+        budget = min(budget, remaining_chars)
+    return budget
+
+
 def _format_tool_search_results(
     query: str,
     hits: list[dict[str, str]],
@@ -725,19 +748,22 @@ def _format_tool_search_results(
     total = len(lines[0])
     tagged_results: list[dict[str, object]] = []
     idx = next_index
+    max_snippet = 280 if len(hits) > 6 else 320
     for item in hits:
         url = str(item.get("url") or "").strip()
         if not url or url in seen_urls:
             continue
-        seen_urls.add(url)
         title = str(item.get("title") or url).strip()
         snippet = str(item.get("snippet") or "").strip()
-        entry_dict = {**item, "citationIndex": idx}
-        tagged_results.append(entry_dict)
+        if len(snippet) > max_snippet:
+            snippet = snippet[: max_snippet - 1].rstrip() + "…"
         block = f"[{idx}] {title} ({url}): {snippet}"
-        if total + len(block) + 1 <= max_chars:
-            lines.append(block)
-            total += len(block) + 1
+        if total + len(block) + 1 > max_chars:
+            continue
+        seen_urls.add(url)
+        tagged_results.append({**item, "citationIndex": idx})
+        lines.append(block)
+        total += len(block) + 1
         idx += 1
     return "\n".join(lines), tagged_results, idx
 
@@ -861,7 +887,7 @@ def proxy_agentic_chat_stream(
             raw_hits,
             seen_urls=seen_urls,
             next_index=1,
-            max_chars=2400,
+            max_chars=_compute_tool_search_char_budget(len(raw_hits), context_tokens, api_messages),
         )
         _send_sse_event(
             handler.wfile,
@@ -1045,7 +1071,7 @@ def proxy_agentic_chat_stream(
                         hits,
                         seen_urls=seen_urls,
                         next_index=next_idx,
-                        max_chars=2400,
+                        max_chars=_compute_tool_search_char_budget(len(hits), context_tokens, current_messages),
                     )
                     _send_sse_event(
                         handler.wfile,

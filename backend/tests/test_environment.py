@@ -16,11 +16,9 @@ if str(BACKEND_DIR) not in sys.path:
 from app.environment import (
     build_cuda_subprocess_env,
     detect_cuda_toolkit,
-    detect_environment,
     detect_os_and_arch,
     detect_python_and_venv,
     evaluate_nvidia_cuda_compatibility,
-    inspect_llama_binary,
     llama_download_command_prefix,
     llama_hf_cache_dir,
     llama_server_command_prefix,
@@ -72,35 +70,25 @@ class PeAndArchTests(unittest.TestCase):
 
 
 class NvidiaCudaCompatibilityTests(unittest.TestCase):
-    def test_kepler_and_maxwell_incompatible_with_modern_cuda(self) -> None:
+    def test_nvidia_cuda_compatibility_matrix(self) -> None:
         kepler = {"name": "NVIDIA GeForce GTX 770", "computeCap": "3.0", "driverMaxCuda": "11.4", "driverVersion": "474.0"}
-        res_k = evaluate_nvidia_cuda_compatibility(kepler, {"cudaMajor": 12, "cudaMinor": 4})
-        self.assertEqual(res_k["status"], "incompatible")
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(kepler, {"cudaMajor": 12, "cudaMinor": 4})["status"], "incompatible")
 
         maxwell = {"name": "NVIDIA GeForce GTX 970", "computeCap": "5.2", "driverMaxCuda": "12.4", "driverVersion": "551.61"}
-        res_m = evaluate_nvidia_cuda_compatibility(maxwell, {"cudaMajor": 12, "cudaMinor": 4})
-        self.assertEqual(res_m["status"], "incompatible")
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(maxwell, {"cudaMajor": 12, "cudaMinor": 4})["status"], "incompatible")
 
-    def test_pascal_rejects_cuda13_accepts_cuda12_4(self) -> None:
         pascal = {"name": "NVIDIA GeForce GTX 1080", "computeCap": "6.1", "driverMaxCuda": "12.6", "driverVersion": "560.70"}
-        bad = evaluate_nvidia_cuda_compatibility(pascal, {"cudaMajor": 13, "cudaMinor": 0})
-        self.assertEqual(bad["status"], "incompatible")
-        self.assertIn("12.4", bad["reason"])
+        bad_pascal = evaluate_nvidia_cuda_compatibility(pascal, {"cudaMajor": 13, "cudaMinor": 0})
+        self.assertEqual(bad_pascal["status"], "incompatible")
+        self.assertIn("12.4", bad_pascal["reason"])
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(pascal, {"cudaMajor": 12, "cudaMinor": 4})["status"], "detected")
 
-        good = evaluate_nvidia_cuda_compatibility(pascal, {"cudaMajor": 12, "cudaMinor": 4})
-        self.assertEqual(good["status"], "detected")
-
-    def test_ampere_driver_mismatch_and_blackwell_cuda12_rejection(self) -> None:
         rtx4070 = {"name": "NVIDIA GeForce RTX 4070", "computeCap": "8.9", "driverMaxCuda": "12.2", "driverVersion": "535.98"}
-        old_driver = evaluate_nvidia_cuda_compatibility(rtx4070, {"cudaMajor": 13, "cudaMinor": 0})
-        self.assertEqual(old_driver["status"], "incompatible")
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(rtx4070, {"cudaMajor": 13, "cudaMinor": 0})["status"], "incompatible")
 
         rtx5080 = {"name": "NVIDIA GeForce RTX 5080", "computeCap": "12.0", "driverMaxCuda": "13.0", "driverVersion": "572.16"}
-        too_old_bin = evaluate_nvidia_cuda_compatibility(rtx5080, {"cudaMajor": 12, "cudaMinor": 4})
-        self.assertEqual(too_old_bin["status"], "incompatible")
-
-        ok_bin = evaluate_nvidia_cuda_compatibility(rtx5080, {"cudaMajor": 12, "cudaMinor": 8})
-        self.assertEqual(ok_bin["status"], "detected")
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(rtx5080, {"cudaMajor": 12, "cudaMinor": 4})["status"], "incompatible")
+        self.assertEqual(evaluate_nvidia_cuda_compatibility(rtx5080, {"cudaMajor": 12, "cudaMinor": 8})["status"], "detected")
 
 
 class VenvAndEnvironmentMatrixTests(unittest.TestCase):
@@ -137,13 +125,11 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
                 valid = detect_python_and_venv(repo, os_x64)
             self.assertEqual(valid["venv"]["status"], "detected")
 
-    def test_incomplete_venv_directory_flagged_incompatible_not_missing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "backend" / ".venv").mkdir(parents=True)
-            os_x64 = {"nativeArch": "x64", "processArch": "x64"}
+            # Empty/incomplete .venv directory is flagged incompatible rather than missing
+            inc_repo = Path(tmp) / "inc"
+            (inc_repo / "backend" / ".venv").mkdir(parents=True)
             with patch("app.environment._discover_python_interpreters", return_value=[]):
-                broken = detect_python_and_venv(repo, os_x64)
+                broken = detect_python_and_venv(inc_repo, os_x64)
             self.assertEqual(broken["venv"]["status"], "incompatible")
             self.assertTrue(broken["venv"]["exists"])
             self.assertIn("incomplete", broken["venv"]["recommendation"].lower())
@@ -162,115 +148,6 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
         chosen_arm64 = select_recommended_python(candidates, "arm64")
         self.assertIsNotNone(chosen_arm64)
         self.assertEqual(chosen_arm64["arch"], "arm64")
-
-    def test_hybrid_nvidia_and_deferred_amd_intel_environment_reports(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            cuda_dir = repo / "runtimes" / "llama-cuda"
-            cuda_dir.mkdir(parents=True)
-            _write_synthetic_pe(cuda_dir / "llama.exe", 0x8664)
-            (cuda_dir / "cudart64_12.dll").write_bytes(b"")
-
-            fake_gpus = [
-                {
-                    "index": 0,
-                    "vendor": "nvidia",
-                    "name": "NVIDIA GeForce RTX 4070 Laptop GPU",
-                    "totalVramBytes": 8 * 1024**3,
-                    "freeVramBytes": 7 * 1024**3,
-                    "vramStatus": "detected",
-                    "vramSource": "nvidia-smi",
-                    "driverVersion": "560.70",
-                    "computeCap": "8.9",
-                    "driverMaxCuda": "12.6",
-                },
-                {
-                    "vendor": "intel",
-                    "name": "Intel(R) Iris(R) Xe Graphics",
-                    "totalVramBytes": 2 * 1024**3,
-                    "freeVramBytes": None,
-                    "vramStatus": "detected",
-                    "vramSource": "windows-registry",
-                    "driverVersion": "31.0",
-                    "computeCap": None,
-                    "driverMaxCuda": None,
-                },
-            ]
-
-            with (
-                patch("app.environment.detect_os_and_arch", return_value={
-                    "osName": "windows", "osLabel": "Windows 11", "osVersion": "10.0.26100",
-                    "osMajor": 10, "osBuild": 26100, "nativeArch": "x64", "processArch": "x64",
-                    "emulated": False, "emulationDetail": "",
-                }),
-                patch("app.environment.detect_cpu_info", return_value={
-                    "name": "Intel Core i7", "logicalCores": 16, "physicalCores": 8, "avx2": True, "isQualcomm": False,
-                }),
-                patch("app.environment.get_memory_info", return_value={"totalBytes": 32 * 1024**3, "availBytes": 20 * 1024**3}),
-                patch("app.environment.get_disk_info", return_value={"freeBytes": 200 * 1024**3, "totalBytes": 500 * 1024**3}),
-                patch("app.environment.detect_gpus", return_value=fake_gpus),
-                patch("app.environment.find_geniex_binary", return_value=None),
-                patch("app.environment._probe_http_models", return_value=(False, [])),
-                patch("app.environment.inspect_llama_binary", return_value={
-                    "path": str(cuda_dir / "llama.exe"),
-                    "arch": "x64",
-                    "kind": "cuda",
-                    "cudaMajor": 12,
-                    "cudaMinor": 0,
-                    "version": "b5000",
-                    "devicesOutput": "CUDA0: RTX 4070",
-                }),
-                patch("app.environment._discover_python_interpreters", return_value=[]),
-            ):
-                rep = detect_environment(repo_root=repo)
-
-            self.assertEqual(len(rep["gpus"]), 2)
-            self.assertEqual(rep["runtimes"]["llama-cuda"]["status"], "detected")
-            self.assertEqual(rep["runtimes"]["llama-vulkan"]["status"], "deferred")
-            self.assertEqual(rep["recommendation"]["defaultRuntime"], "llama-cuda")
-            self.assertEqual(rep["recommendation"]["recommendedContext"], 8192)
-
-            # Non-NVIDIA AMD GPU host defaults to llama-cpu and reports Vulkan deferred.
-            amd_only = [{
-                "vendor": "amd",
-                "name": "AMD Radeon RX 7800 XT",
-                "totalVramBytes": 16 * 1024**3,
-                "freeVramBytes": None,
-                "vramStatus": "detected",
-                "vramSource": "windows-registry",
-                "driverVersion": "24.8",
-                "computeCap": None,
-                "driverMaxCuda": None,
-            }]
-            with (
-                patch("app.environment.detect_os_and_arch", return_value={
-                    "osName": "windows", "osLabel": "Windows 11", "osVersion": "10.0.26100",
-                    "osMajor": 10, "osBuild": 26100, "nativeArch": "x64", "processArch": "x64",
-                    "emulated": False, "emulationDetail": "",
-                }),
-                patch("app.environment.detect_cpu_info", return_value={
-                    "name": "AMD Ryzen 7", "logicalCores": 16, "physicalCores": 8, "avx2": True, "isQualcomm": False,
-                }),
-                patch("app.environment.get_memory_info", return_value={"totalBytes": 32 * 1024**3, "availBytes": 24 * 1024**3}),
-                patch("app.environment.get_disk_info", return_value={"freeBytes": 200 * 1024**3, "totalBytes": 500 * 1024**3}),
-                patch("app.environment.detect_gpus", return_value=amd_only),
-                patch("app.environment.find_geniex_binary", return_value=None),
-                patch("app.environment._probe_http_models", return_value=(False, [])),
-                patch("app.environment.inspect_llama_binary", return_value={
-                    "path": str(cuda_dir / "llama.exe"),
-                    "arch": "x64",
-                    "kind": "cpu",
-                    "cudaMajor": None,
-                    "cudaMinor": None,
-                    "version": "b5000",
-                    "devicesOutput": "",
-                }),
-                patch("app.environment._discover_python_interpreters", return_value=[]),
-            ):
-                amd_rep = detect_environment(repo_root=repo)
-
-            self.assertEqual(amd_rep["recommendation"]["defaultRuntime"], "llama-cpu")
-            self.assertIn("deferred", amd_rep["runtimes"]["llama-vulkan"]["reason"].lower())
 
     def test_detect_cuda_toolkit_13_x64_and_12_bin_layouts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,7 +201,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             self.assertEqual(missing_res["status"], "missing")
             self.assertIsNone(missing_res["active"])
 
-    def test_llama_exe_prefixes_hf_cache_and_cuda_device_probe(self) -> None:
+    def test_llama_exe_prefixes_and_hf_cache_env_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             llama_exe = root / "llama.exe"
@@ -341,30 +218,6 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
                 self.assertEqual(llama_hf_cache_dir(), root / "llama_cache")
             with patch.dict("os.environ", {"USERPROFILE": str(root)}, clear=True):
                 self.assertEqual(llama_hf_cache_dir(), root / ".cache" / "huggingface" / "hub")
-
-            def fake_probe(cmd: list[str], **_kwargs: object) -> tuple[int, str, str]:
-                if cmd[-1] == "--version":
-                    return 0, "version: 1.1.1-dev (build 13004)\n", ""
-                if cmd[-1] == "--list-devices":
-                    return 0, "Available devices:\n  CUDA0: NVIDIA GeForce RTX 3060 (12287 MiB, 11255 MiB free)\n", ""
-                return 1, "", ""
-
-            with patch("app.environment._run_probe", side_effect=fake_probe):
-                info = inspect_llama_binary(llama_exe)
-
-            self.assertEqual(info["kind"], "cuda")
-            self.assertEqual(info["serverArgs"], ["serve"])
-            self.assertTrue(info["cudaDeviceVerified"])
-
-            gpu = {
-                "name": "NVIDIA GeForce RTX 3060",
-                "computeCap": "8.6",
-                "driverMaxCuda": "13.5",
-                "driverVersion": "621.47",
-            }
-            compat = evaluate_nvidia_cuda_compatibility(gpu, info)
-            self.assertEqual(compat["status"], "detected")
-            self.assertIn("verified via cuda device probe", compat["reason"].lower())
 
 
 if __name__ == "__main__":

@@ -99,17 +99,35 @@ def find_edge_binary() -> str | None:
     return None
 
 
+def _default_window_size() -> tuple[int, int]:
+    """Choose a balanced desktop window size clamped cleanly inside the Windows work area."""
+    if sys.platform == "win32":
+        try:
+            import ctypes.wintypes
+
+            rect = ctypes.wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                work_w = max(800, rect.right - rect.left)
+                work_h = max(600, rect.bottom - rect.top)
+                return min(1320, int(work_w * 0.88)), min(840, int(work_h * 0.88))
+        except Exception:
+            pass
+    return 1280, 820
+
+
 def launch_desktop_window(url: str) -> None:
     """Open genie_chat_x in Microsoft Edge App Mode, falling back to default browser."""
     edge = find_edge_binary()
     if edge:
         profile_dir = _app_data_dir() / "edge-profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
+        w, h = _default_window_size()
         subprocess.Popen(
             [
                 edge,
                 f"--app={url}",
                 f"--user-data-dir={profile_dir}",
+                f"--window-size={w},{h}",
                 "--no-first-run",
                 "--no-default-browser-check",
             ],

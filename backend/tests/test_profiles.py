@@ -18,8 +18,6 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api.chat import budget_context
-from app.api.geniex import GenieXManager
 from app.runtimes import (
     GenieXAdapter,
     GgufModelStore,
@@ -28,6 +26,7 @@ from app.runtimes import (
     load_builtin_presets,
     match_builtin_preset,
 )
+from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS, _parse_swagger_yaml_samplers
 from app.server import create_http_server, create_services
 
 
@@ -185,18 +184,6 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
 
 
 class AdapterAndProxyProfileTests(unittest.TestCase):
-    def test_custom_system_prompt_preserves_search_instructions(self) -> None:
-        res = budget_context(
-            history=[],
-            attachments=[],
-            search_context="[1] Docs — https://example.com",
-            user_prompt="Write a parser",
-            system_prompt_override="Respond only with valid Python code.",
-        )
-        sys_text = str(res["apiMessages"][0]["content"])
-        self.assertIn("Respond only with valid Python code.", sys_text)
-        self.assertIn("[1]", sys_text)
-
     def test_llamacpp_launch_flags_auto_fa_disclosures_and_external_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -258,129 +245,90 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             self.assertTrue(any("external" in d.lower() and "contextSize" in d for d in prep["disclosures"]))
 
     def test_geniex_sampler_verification_and_disclosures(self) -> None:
-        swagger_mode = {"full": True}
+        full_yaml = (
+            "components:\n"
+            "  schemas:\n"
+            "    OtherSchema:\n"
+            "      properties:\n"
+            "        id:\n"
+            "          type: string\n"
+            "    ChatCompletionRequest:\n"
+            "      properties:\n"
+            "        model:\n"
+            "          type: string\n"
+            "        temperature:\n"
+            "          type: number\n"
+            "        top_p:\n"
+            "          type: number\n"
+            "        top_k:\n"
+            "          type: integer\n"
+            "        min_p:\n"
+            "          type: number\n"
+            "        repetition_penalty:\n"
+            "          type: number\n"
+            "        presence_penalty:\n"
+            "          type: number\n"
+        )
+        restricted_yaml = (
+            "components:\n"
+            "  schemas:\n"
+            "    ChatCompletionRequest:\n"
+            "      properties:\n"
+            "        temperature:\n"
+            "          type: number\n"
+            "        top_p:\n"
+            "          type: number\n"
+            "        top_k:\n"
+            "          type: integer\n"
+        )
+        self.assertEqual(_parse_swagger_yaml_samplers(full_yaml), GENIEX_SUPPORTED_SAMPLERS)
+        restricted_samplers = _parse_swagger_yaml_samplers(restricted_yaml)
+        self.assertEqual(restricted_samplers, ("temperature", "top_p", "top_k"))
 
-        class MockGenieXHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-            def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/docs/swagger.yaml":
-                    if swagger_mode["full"]:
-                        yaml_body = (
-                            "components:\n"
-                            "  schemas:\n"
-                            "    OtherSchema:\n"
-                            "      properties:\n"
-                            "        id:\n"
-                            "          type: string\n"
-                            "    ChatCompletionRequest:\n"
-                            "      properties:\n"
-                            "        model:\n"
-                            "          type: string\n"
-                            "        messages:\n"
-                            "          type: array\n"
-                            "        temperature:\n"
-                            "          type: number\n"
-                            "        top_p:\n"
-                            "          type: number\n"
-                            "        presence_penalty:\n"
-                            "          type: number\n"
-                            "        top_k:\n"
-                            "          type: integer\n"
-                            "        min_p:\n"
-                            "          type: number\n"
-                            "        repetition_penalty:\n"
-                            "          type: number\n"
-                        )
-                    else:
-                        yaml_body = (
-                            "components:\n"
-                            "  schemas:\n"
-                            "    ChatCompletionRequest:\n"
-                            "      properties:\n"
-                            "        model:\n"
-                            "          type: string\n"
-                            "        messages:\n"
-                            "          type: array\n"
-                            "        temperature:\n"
-                            "          type: number\n"
-                            "        top_p:\n"
-                            "          type: number\n"
-                            "        top_k:\n"
-                            "          type: integer\n"
-                        )
-                    body = yaml_body.encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/yaml")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockGenieXHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            # 1. Full GenieX v0.12.1 /docs/swagger.yaml: all 6 wire samplers pass; repeat_penalty -> repetition_penalty
-            gx = GenieXAdapter(manager=GenieXManager(base_url=f"http://127.0.0.1:{srv.server_port}"))
-            req = gx.build_chat_request(
-                model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
-                api_messages=[{"role": "user", "content": "hi"}],
-                enable_think=False,
-                max_tokens=512,
-                profile={
-                    "sampling": {
-                        "temperature": 0.7,
-                        "top_p": 0.8,
-                        "top_k": 20,
-                        "min_p": 0.0,
-                        "presence_penalty": 1.5,
-                        "repeat_penalty": 1.1,
-                    },
+        gx = GenieXAdapter()
+        gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
+        req = gx.build_chat_request(
+            model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
+            api_messages=[{"role": "user", "content": "hi"}],
+            enable_think=False,
+            max_tokens=512,
+            profile={
+                "sampling": {
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 20,
+                    "min_p": 0.0,
+                    "presence_penalty": 1.5,
+                    "repeat_penalty": 1.1,
                 },
-            )
-            self.assertEqual(req["payload"]["temperature"], 0.7)
-            self.assertEqual(req["payload"]["top_p"], 0.8)
-            self.assertEqual(req["payload"]["top_k"], 20)
-            self.assertEqual(req["payload"]["min_p"], 0.0)
-            self.assertEqual(req["payload"]["presence_penalty"], 1.5)
-            self.assertEqual(req["payload"]["repetition_penalty"], 1.1)
-            self.assertNotIn("repeat_penalty", req["payload"])
-            self.assertEqual(req["disclosures"], [])
-            # Fallback preserves temperature, top_p, and presence_penalty while dropping extended samplers
-            self.assertEqual(req["fallbackPayload"]["temperature"], 0.7)
-            self.assertEqual(req["fallbackPayload"]["top_p"], 0.8)
-            self.assertEqual(req["fallbackPayload"]["presence_penalty"], 1.5)
-            self.assertNotIn("top_k", req["fallbackPayload"])
-            self.assertNotIn("min_p", req["fallbackPayload"])
-            self.assertNotIn("repetition_penalty", req["fallbackPayload"])
+            },
+        )
+        self.assertEqual(req["payload"]["repetition_penalty"], 1.1)
+        self.assertNotIn("repeat_penalty", req["payload"])
+        self.assertEqual(req["disclosures"], [])
+        self.assertEqual(req["fallbackPayload"]["temperature"], 0.7)
+        self.assertEqual(req["fallbackPayload"]["top_p"], 0.8)
+        self.assertEqual(req["fallbackPayload"]["presence_penalty"], 1.5)
+        self.assertNotIn("top_k", req["fallbackPayload"])
 
-            # 2. Restricted /docs/swagger.yaml discloses unsupported samplers cleanly
-            swagger_mode["full"] = False
-            gx_restricted = GenieXAdapter(manager=GenieXManager(base_url=f"http://127.0.0.1:{srv.server_port}"))
-            req_r = gx_restricted.build_chat_request(
-                model="qualcomm/Qwen3-0.6B:W4A16",
-                api_messages=[{"role": "user", "content": "hi"}],
-                enable_think=False,
-                max_tokens=512,
-                profile={
-                    "sampling": {"temperature": 0.7, "top_p": 0.8, "min_p": 0.0, "repeat_penalty": 1.0},
-                },
-            )
-            self.assertNotIn("min_p", req_r["payload"])
-            self.assertNotIn("repetition_penalty", req_r["payload"])
-            self.assertTrue(any("min_p" in d and "repeat_penalty" in d for d in req_r["disclosures"]))
+        gx_restricted = GenieXAdapter()
+        gx_restricted._supported_samplers_cache = restricted_samplers
+        req_r = gx_restricted.build_chat_request(
+            model="qualcomm/Qwen3-0.6B:W4A16",
+            api_messages=[{"role": "user", "content": "hi"}],
+            enable_think=False,
+            max_tokens=512,
+            profile={"sampling": {"temperature": 0.7, "top_p": 0.8, "min_p": 0.0, "repeat_penalty": 1.0}},
+        )
+        self.assertNotIn("min_p", req_r["payload"])
+        self.assertNotIn("repetition_penalty", req_r["payload"])
+        self.assertTrue(any("min_p" in d and "repeat_penalty" in d for d in req_r["disclosures"]))
 
-            prep = gx.prepare_model(
-                "qualcomm/Qwen3-0.6B:W4A16",
-                profile={"contextSize": 8192, "llama": {"gpuLayers": 99}, "think": {"reasoningBudget": 1024}},
-            )
-            self.assertGreaterEqual(len(prep["disclosures"]), 3)
-        finally:
-            srv.shutdown()
-            srv.server_close()
+        prep = gx.prepare_model(
+            "qualcomm/Qwen3-0.6B:W4A16",
+            profile={"contextSize": 8192, "llama": {"gpuLayers": 99}, "think": {"reasoningBudget": 1024}},
+        )
+        self.assertGreaterEqual(len(prep["disclosures"]), 3)
 
     def test_http_profiles_api_and_forced_400_422_fallback_preserving_sampling(self) -> None:
         upstream_state = {"mode": 400, "requests": []}

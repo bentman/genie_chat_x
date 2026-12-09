@@ -325,7 +325,13 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 try:
                     installed = active.list_installed_models()
                     for item in installed:
-                        item["profileSummary"] = services.profiles.summarize(str(item.get("name") or ""))
+                        base_target = str(item.get("externalModelId") or item.get("name") or "")
+                        item["profileSummary"] = services.profiles.summarize(base_target)
+                        item["effectiveContextTokens"] = active.effective_context_tokens(
+                            services.environment,
+                            model=base_target,
+                            profile=services.profiles.resolve(base_target)["effective"],
+                        )
                         variants = item.get("variants")
                         if isinstance(variants, dict):
                             for prec, vmeta in variants.items():
@@ -333,6 +339,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                     continue
                                 target = str(vmeta.get("id") or f"{item.get('name')}:{prec}")
                                 vmeta["profileSummary"] = services.profiles.summarize(target)
+                                vmeta["effectiveContextTokens"] = active.effective_context_tokens(
+                                    services.environment,
+                                    model=target,
+                                    profile=services.profiles.resolve(target)["effective"],
+                                )
                     self._send_json(HTTPStatus.OK, {"models": installed})
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

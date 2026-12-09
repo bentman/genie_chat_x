@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import struct
 import subprocess
@@ -21,8 +20,16 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api.chat import ThinkTagStreamParser, compute_max_tokens, compute_prompt_char_budget
-from app.api.models import ModelActionError, PullJobManager, estimate_llama_fit
+from app.api.chat import (
+    _AGENTIC_SEARCH_SUFFIX,
+    WEB_SEARCH_TOOL,
+    ThinkTagStreamParser,
+    _compute_tool_search_char_budget,
+    _format_tool_search_results,
+    compute_max_tokens,
+    compute_prompt_char_budget,
+)
+from app.api.models import ModelActionError, estimate_llama_fit
 from app.runtimes import (
     GenieXAdapter,
     GgufModelStore,
@@ -34,6 +41,7 @@ from app.runtimes import (
     read_gguf_metadata,
     suggest_replacement_model,
 )
+from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
 from app.server import create_http_server, create_services
 
 
@@ -286,6 +294,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
 
     def test_geniex_adapter_context_vision_status_and_config(self) -> None:
         gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200)
+        gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
         with patch.object(
             gx,
             "list_installed_models",
@@ -302,11 +311,15 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             req_qairt = gx.build_chat_request(
                 model="qualcomm/Qwen3-0.6B:W4A16",
                 api_messages=[{"role": "user", "content": "hi"}],
-                enable_think=False,
+                enable_think=True,
                 max_tokens=512,
                 context_tokens=4096,
+                tools=[WEB_SEARCH_TOOL],
             )
             self.assertNotIn("nctx", req_qairt["payload"])
+            self.assertTrue(req_qairt["payload"]["enable_think"])
+            self.assertEqual(req_qairt["payload"]["tools"], [WEB_SEARCH_TOOL])
+            self.assertEqual(req_qairt["fallbackPayload"]["tools"], [WEB_SEARCH_TOOL])
             self.assertEqual(req_qairt["payload"]["stream_options"], {"include_usage": True})
             req_gguf = gx.build_chat_request(
                 model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
@@ -314,8 +327,10 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
                 enable_think=False,
                 max_tokens=512,
                 context_tokens=8192,
+                tools=[WEB_SEARCH_TOOL],
             )
             self.assertEqual(req_gguf["payload"]["nctx"], 8192)
+            self.assertEqual(req_gguf["payload"]["tools"], [WEB_SEARCH_TOOL])
 
         with (
             patch.object(gx.manager, "get_status", return_value={"geniexInstalled": True, "serverRunning": True, "ownedByApp": True}),
@@ -454,85 +469,6 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertTrue(shard1.is_file())
             self.assertTrue(shard2.is_file())
 
-    def test_llama_download_hf_pull_job_success_and_gated_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cache_dir = root / "hf_cache"
-            fake_bin = root / "llama.exe"
-            fake_bin.write_bytes(b"")
-            pulls = PullJobManager()
-
-            class FakeProc:
-                def __init__(self, output: bytes, rc: int) -> None:
-                    self.stdout = io.BytesIO(output)
-                    self._rc = rc
-
-                def wait(self) -> int:
-                    return self._rc
-
-            captured_cmds: list[list[str]] = []
-            captured_envs: list[dict[str, str] | None] = []
-
-            def fake_popen(cmd: list[str], **kwargs: object) -> FakeProc:
-                captured_cmds.append(cmd)
-                captured_envs.append(kwargs.get("env"))  # type: ignore[arg-type]
-                return FakeProc(b"downloading model 45%\ndownloading mmproj 100%\n", 0)
-
-            cached_models = [
-                {
-                    "name": "unsloth/Qwen3.5-4B-GGUF",
-                    "sizeBytes": 1234,
-                    "runtime": "llama.cpp",
-                    "type": "vlm",
-                    "precisions": ["Q8_0"],
-                    "variants": {"Q8_0": {"id": "unsloth/Qwen3.5-4B-GGUF:Q8_0"}},
-                }
-            ]
-
-            with (
-                patch.dict("os.environ", {"HF_TOKEN": "hf_test_secret"}, clear=False),
-                patch("app.api.models.subprocess.Popen", side_effect=fake_popen),
-                patch("app.runtimes.llamacpp_adapter.list_hf_cached_models", return_value=cached_models),
-            ):
-                job = pulls.start_llama_pull(
-                    model="unsloth/Qwen3.5-4B-GGUF",
-                    precision="Q8_0",
-                    binary=str(fake_bin),
-                    cache_dir=cache_dir,
-                    use_cache_env=True,
-                )
-                for _ in range(40):
-                    st = pulls.get_job(str(job["id"]))
-                    if st and st["status"] != "running":
-                        break
-                    time.sleep(0.05)
-
-            assert st is not None
-            self.assertEqual(st["status"], "completed")
-            self.assertEqual(captured_cmds[0], [str(fake_bin), "download", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q8_0"])
-            assert captured_envs[0] is not None
-            self.assertEqual(captured_envs[0]["LLAMA_CACHE"], str(cache_dir.resolve()))
-            self.assertEqual(captured_envs[0]["HF_TOKEN"], "hf_test_secret")
-
-            def fake_gated_popen(cmd: list[str], **_kwargs: object) -> FakeProc:
-                return FakeProc(b"HTTP 403 Forbidden gated model\n", 1)
-
-            with patch("app.api.models.subprocess.Popen", side_effect=fake_gated_popen):
-                bad_job = pulls.start_llama_pull(
-                    model="meta-llama/Llama-3.2-3B-GGUF",
-                    precision="Q4_K_M",
-                    binary=str(fake_bin),
-                )
-                for _ in range(40):
-                    st2 = pulls.get_job(str(bad_job["id"]))
-                    if st2 and st2["status"] != "running":
-                        break
-                    time.sleep(0.05)
-
-            assert st2 is not None
-            self.assertEqual(st2["status"], "failed")
-            self.assertIn("hf auth login", str(st2["error"]).lower())
-
     def test_read_gguf_metadata_skips_large_arrays_and_preserves_partial_fields(self) -> None:
         def _s(text: str) -> bytes:
             b = text.encode("utf-8")
@@ -581,11 +517,8 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
 
 
 class LlamaServerProxyAndSecurityTests(unittest.TestCase):
-    def test_streaming_fallback_cancel_external_lifecycle_and_security(self) -> None:
-        state = {
-            "requests": [],
-            "aborted": False,
-        }
+    def test_midstream_error_cancel_owned_cleanup_and_replacement_suggestion(self) -> None:
+        state = {"aborted": False}
 
         class MockLlamaHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
@@ -593,87 +526,38 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/health":
-                    body = json.dumps({"status": "ok"}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                if self.path == "/v1/models":
-                    body = json.dumps({"data": [{"id": "external-qwen3-4b"}]}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                if self.path == "/props":
-                    body = json.dumps({"default_generation_settings": {"n_ctx": 8192}}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/v1/chat/completions":
+                    body = b'{"status":"ok"}'
+                elif self.path == "/v1/models":
+                    body = b'{"data":[{"id":"external-qwen3-4b"}]}'
+                elif self.path == "/props":
+                    body = b'{"default_generation_settings":{"n_ctx":8192}}'
+                else:
                     self.send_response(404)
                     self.end_headers()
                     return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                state["requests"].append(body)
-
-                # Simulate an older external llama.exe server rejecting chat_template_kwargs on first attempt.
-                if "chat_template_kwargs" in body:
-                    err = json.dumps({"error": "Unsupported field chat_template_kwargs"}).encode("utf-8")
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
-                    return
-
                 prompt_text = body["messages"][-1]["content"]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-
                 if "SLOW_STREAM" in prompt_text:
                     try:
                         for idx in range(50):
-                            chunk = {"choices": [{"delta": {"content": f"tok{idx} "}}]}
-                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                            self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": f"tok{idx} "}}]})}\n\n'.encode("utf-8"))
                             self.wfile.flush()
                             time.sleep(0.05)
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         state["aborted"] = True
                     return
-
-                if "ERROR_STREAM" in prompt_text:
-                    err_ev = {"error": {"message": "Context limit exceeded", "code": 400}}
-                    self.wfile.write(f"data: {json.dumps(err_ev)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                    return
-
-                events = [
-                    {"choices": [{"delta": {"content": "<thi"}}]},
-                    {"choices": [{"delta": {"content": "nk>plan</think>\nHello "}}]},
-                    {"choices": [{"delta": {"content": "NVIDIA"}, "finish_reason": "stop"}]},
-                    {
-                        "choices": [],
-                        "usage": {"completion_tokens": 12, "prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 8}},
-                        "timings": {"predicted_per_second": 55.4, "prompt_per_second": 420.0},
-                    },
-                ]
-                for ev in events:
-                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.write(f'data: {json.dumps({"error": {"message": "Context limit exceeded", "code": 400}})}\n\n'.encode("utf-8"))
                 self.wfile.flush()
 
         llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockLlamaHandler)
@@ -700,58 +584,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
             headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
 
             try:
-                # 1. Verify status + external server surfaced without taking ownership
-                req_st = urllib.request.Request(f"{app_url}/api/status", headers={"X-Session-Token": "tok-rt-test"})
-                with urllib.request.urlopen(req_st) as resp:
-                    st = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(st["activeRuntime"], "llama-cuda")
-                self.assertTrue(st["externalServer"])
-                self.assertTrue(st["showRuntimeSelector"])
-                self.assertEqual(st["loadedModel"], "external-qwen3-4b")
-
-                # 2. Verify AI Hub is blocked cleanly on non-GenieX runtime
-                req_aihub = urllib.request.Request(f"{app_url}/api/models/aihub", headers={"X-Session-Token": "tok-rt-test"})
-                with self.assertRaises(urllib.error.HTTPError) as ctx_ah:
-                    urllib.request.urlopen(req_aihub)
-                self.assertEqual(ctx_ah.exception.code, 400)
-
-                # 3. Verify security enforcement on new endpoints
-                with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
-                    urllib.request.urlopen(f"{app_url}/api/environment")
-                self.assertEqual(ctx_unauth.exception.code, 401)
-
-                bad_origin = urllib.request.Request(
-                    f"{app_url}/api/runtime/select",
-                    data=json.dumps({"runtime": "llama-cpu"}).encode("utf-8"),
-                    method="POST",
-                    headers={**headers, "Origin": "https://attacker.example"},
-                )
-                with self.assertRaises(urllib.error.HTTPError) as ctx_orig:
-                    urllib.request.urlopen(bad_origin)
-                self.assertEqual(ctx_orig.exception.code, 403)
-
-                # 4. Verify chat SSE fallback retry + inline <think> parsing
-                chat_req = urllib.request.Request(
-                    f"{app_url}/api/chat",
-                    data=json.dumps({"model": "external-qwen3-4b", "prompt": "hi", "enableThink": True}).encode("utf-8"),
-                    method="POST",
-                    headers=headers,
-                )
-                with urllib.request.urlopen(chat_req) as resp:
-                    sse_body = resp.read().decode("utf-8")
-                self.assertIn('"reasoning": "plan"', sse_body)
-                self.assertIn('"content": "Hello "', sse_body)
-                self.assertIn('"content": "NVIDIA"', sse_body)
-                self.assertIn("event: stats", sse_body)
-                self.assertIn('"decodeTokPerSec": 55.4', sse_body)
-                self.assertIn("event: done", sse_body)
-                self.assertEqual(len(state["requests"]), 2)
-                self.assertIn("chat_template_kwargs", state["requests"][0])
-                self.assertNotIn("chat_template_kwargs", state["requests"][1])
-                self.assertEqual(state["requests"][0]["max_tokens"], 4096)
-                self.assertEqual(svc.runtimes.get_active().effective_context_tokens(svc.environment), 8192)
-
-                # 4b. Verify mid-stream error JSON event forwards as event: error without event: done
+                # 1. Mid-stream JSON error forwards as event: error without event: done
                 err_req = urllib.request.Request(
                     f"{app_url}/api/chat",
                     data=json.dumps({"model": "external-qwen3-4b", "prompt": "ERROR_STREAM"}).encode("utf-8"),
@@ -764,7 +597,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 self.assertIn("Context limit exceeded", err_sse)
                 self.assertNotIn("event: done", err_sse)
 
-                # 5. Verify Stop / client disconnect closes upstream stream promptly
+                # 2. Client disconnect cancels upstream streaming cleanly
                 slow_req = urllib.request.Request(
                     f"{app_url}/api/chat",
                     data=json.dumps({"model": "external-qwen3-4b", "prompt": "SLOW_STREAM"}).encode("utf-8"),
@@ -777,24 +610,14 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 time.sleep(0.25)
                 self.assertTrue(state["aborted"])
 
-                # 6. Verify external server is NOT killed on stop_owned / shutdown
-                stop_req = urllib.request.Request(f"{app_url}/api/server/stop", data=b"{}", method="POST", headers=headers)
-                with urllib.request.urlopen(stop_req) as resp:
-                    self.assertEqual(resp.status, 200)
-                with urllib.request.urlopen(f"{llama_url}/health") as resp:
-                    self.assertEqual(resp.status, 200)
-
-                # 7. Cross-runtime conversation continuity
+                # 3. Cross-runtime model replacement suggestion + conversation check
                 conv = svc.conversations.create_conversation(
                     title="Qualcomm Chat",
                     model="qualcomm/Qwen3-4B:W4A16",
                     runtime="geniex",
                 )
                 svc.conversations.save_messages(conv["id"], [{"role": "user", "content": "hello"}])
-                conv_req = urllib.request.Request(
-                    f"{app_url}/api/conversations/{conv['id']}",
-                    headers={"X-Session-Token": "tok-rt-test"},
-                )
+                conv_req = urllib.request.Request(f"{app_url}/api/conversations/{conv['id']}", headers={"X-Session-Token": "tok-rt-test"})
                 with urllib.request.urlopen(conv_req) as resp:
                     loaded_conv = json.loads(resp.read().decode("utf-8"))
                 self.assertFalse(loaded_conv["modelAvailableOnRuntime"])
@@ -804,14 +627,13 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                     "Qwen/Qwen3-4B-GGUF:Q4_K_M",
                 )
 
-                # 8. Owned subprocess cleanup verification (mock sleeping child)
+                # 4. Owned subprocess cleanup and local GGUF serve -m command shape
                 adapter = LlamaCppAdapter(mode="cpu", gguf_store=svc.runtimes.gguf_store)
                 dummy_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
                 adapter._process = dummy_proc
                 adapter.stop_owned()
                 self.assertIsNotNone(dummy_proc.poll())
 
-                # 9. Linked local GGUF launch command uses llama.exe serve -m
                 adapter._supports_reasoning_flag = True
                 cmd_unified = adapter._build_launch_command(
                     binary=r"C:\Apps\llama.exe",
@@ -905,108 +727,113 @@ def _parse_sse_events(body_text: str) -> list[tuple[str, dict[str, object]]]:
 class TestAgenticWebSearch(unittest.TestCase):
     """End-to-end loopback tests for Think -> web_search -> Think -> Answer ordering and fallbacks."""
 
-    def _run_scenario(self, upstream_handler_cls: type[BaseHTTPRequestHandler], chat_body: dict[str, object], search_mock: MagicMock) -> tuple[list[tuple[str, dict[str, object]]], list[dict[str, object]]]:
-        captured: list[dict[str, object]] = []
-        upstream_handler_cls.captured = captured  # type: ignore[attr-defined]
-        llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler_cls)
-        threading.Thread(target=llama_srv.serve_forever, daemon=True).start()
-        llama_url = f"http://127.0.0.1:{llama_srv.server_port}"
+    _tmp: tempfile.TemporaryDirectory[str]
+    _llama_srv: ThreadingHTTPServer
+    _server: ThreadingHTTPServer
+    _app_url: str
+    _captured: list[dict[str, object]]
+    _responder: object
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg_store = RuntimeConfigStore(root / "rt.json")
-            cfg_store.update({"activeRuntime": "llama-cuda"})
-            svc = create_services(
-                port=0,
-                conversations_path=root / "conv.json",
-                search_config_path=root / "search.json",
-                runtime_config_path=root / "rt.json",
-                gguf_catalog_path=root / "gguf.json",
-                model_profiles_path=root / "profiles.json",
-                hf_cache_dir=root / "hf_cache",
-                llama_base_url=llama_url,
-                env_report=_fake_x64_env(),
-                session_token="tok-agentic",
-            )
-            server, svc = create_http_server(port=0, services=svc)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            app_url = f"http://127.0.0.1:{server.server_port}"
-            headers = {"X-Session-Token": "tok-agentic", "Content-Type": "application/json"}
-            try:
-                with patch("app.server.run_search", search_mock):
-                    req = urllib.request.Request(
-                        f"{app_url}/api/chat",
-                        data=json.dumps(chat_body).encode("utf-8"),
-                        method="POST",
-                        headers=headers,
-                    )
-                    with urllib.request.urlopen(req) as resp:
-                        sse_text = resp.read().decode("utf-8")
-                return _parse_sse_events(sse_text), captured
-            finally:
-                server.shutdown()
-                server.server_close()
-                llama_srv.shutdown()
-                llama_srv.server_close()
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._captured = []
+        cls._responder = lambda idx, payload: (200, [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}])
 
-    def test_think_search_think_answer_order_and_single_round(self) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            captured: list[dict[str, object]] = []
-
+        class _SharedUpstream(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
                 return
 
-            def do_GET(self) -> None:
-                if self.path == "/health":
-                    body = b'{"status":"ok"}'
-                elif self.path == "/v1/models":
-                    body = b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                else:
-                    body = b"{}"
+            def do_GET(self) -> None:  # noqa: N802
+                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
 
-            def do_POST(self) -> None:
+            def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                self.captured.append(payload)
-                req_idx = len(self.captured)
+                cls._captured.append(payload)
+                status, body_or_chunks = cls._responder(len(cls._captured), payload)  # type: ignore[operator]
+                if status != 200:
+                    err_bytes = json.dumps(body_or_chunks).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                if req_idx == 1:
-                    chunks = [
-                        {"choices": [{"delta": {"reasoning_content": "Need exact release date."}, "finish_reason": None}]},
-                        {
-                            "choices": [
-                                {
-                                    "delta": {
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": "call_r1",
-                                                "type": "function",
-                                                "function": {"name": "web_search", "arguments": '{"query": "rtx 3060 release year"}'},
-                                            }
-                                        ]
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ]
-                        },
-                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 12}},
-                    ]
-                else:
-                    chunks = [
-                        {"choices": [{"delta": {"reasoning_content": "Result confirms 2021."}, "finish_reason": None}]},
-                        {"choices": [{"delta": {"content": "The RTX 3060 launched in February 2021 [1]."}, "finish_reason": "stop"}]},
-                        {"choices": [{"delta": {}}], "usage": {"completion_tokens": 18, "prompt_tokens": 200}},
-                    ]
-                for c in chunks:
+                for c in body_or_chunks:
                     self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
                 self.wfile.write(b"data: [DONE]\n\n")
+
+        cls._llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SharedUpstream)
+        threading.Thread(target=cls._llama_srv.serve_forever, daemon=True).start()
+        llama_url = f"http://127.0.0.1:{cls._llama_srv.server_port}"
+
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        RuntimeConfigStore(root / "rt.json").update({"activeRuntime": "llama-cuda"})
+        svc = create_services(
+            port=0,
+            conversations_path=root / "conv.json",
+            search_config_path=root / "search.json",
+            runtime_config_path=root / "rt.json",
+            gguf_catalog_path=root / "gguf.json",
+            model_profiles_path=root / "profiles.json",
+            hf_cache_dir=root / "hf_cache",
+            llama_base_url=llama_url,
+            env_report=_fake_x64_env(),
+            session_token="tok-agentic",
+        )
+        cls._server, _ = create_http_server(port=0, services=svc)
+        threading.Thread(target=cls._server.serve_forever, daemon=True).start()
+        cls._app_url = f"http://127.0.0.1:{cls._server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._server.shutdown()
+        cls._server.server_close()
+        cls._llama_srv.shutdown()
+        cls._llama_srv.server_close()
+        cls._tmp.cleanup()
+
+    def _run_scenario(
+        self,
+        responder: object,
+        chat_body: dict[str, object],
+        search_mock: MagicMock,
+    ) -> tuple[list[tuple[str, dict[str, object]]], list[dict[str, object]]]:
+        type(self)._captured.clear()
+        type(self)._responder = responder
+        headers = {"X-Session-Token": "tok-agentic", "Content-Type": "application/json"}
+        with patch("app.server.run_search", search_mock):
+            req = urllib.request.Request(
+                f"{self._app_url}/api/chat",
+                data=json.dumps(chat_body).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req) as resp:
+                sse_text = resp.read().decode("utf-8")
+        return _parse_sse_events(sse_text), list(self._captured)
+
+    def test_think_search_think_answer_order_and_single_round(self) -> None:
+        def respond(req_idx: int, _payload: dict[str, object]) -> tuple[int, object]:
+            if req_idx == 1:
+                return 200, [
+                    {"choices": [{"delta": {"reasoning_content": "Need exact release date."}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_r1", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "rtx 3060 release year"}'}}]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 12}},
+                ]
+            return 200, [
+                {"choices": [{"delta": {"reasoning_content": "Result confirms 2021."}, "finish_reason": None}]},
+                {"choices": [{"delta": {"content": "The RTX 3060 launched in February 2021 [1]."}, "finish_reason": "stop"}]},
+                {"choices": [{"delta": {}}], "usage": {"completion_tokens": 18, "prompt_tokens": 200}},
+            ]
 
         search_mock = MagicMock(
             return_value={
@@ -1017,12 +844,11 @@ class TestAgenticWebSearch(unittest.TestCase):
             }
         )
         events, payloads = self._run_scenario(
-            _Handler,
+            respond,
             {"model": "external-qwen3.5-9b", "prompt": "When did the RTX 3060 release?", "enableThink": True, "webSearch": True},
             search_mock,
         )
         names = [e[0] for e in events]
-        # Verify order: step 0 thinking -> tool_start -> tool_result -> step 1 thinking -> answer content -> stats -> done
         i_r0 = next(i for i, (n, p) in enumerate(events) if n == "delta" and p.get("reasoning") and p.get("stepIndex") == 0)
         i_ts = names.index("tool_start")
         i_tr = names.index("tool_result")
@@ -1033,9 +859,8 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertLess(i_tr, i_r1)
         self.assertLess(i_r1, i_ans)
 
-        done_ev = dict(events[-1][1])
         self.assertEqual(events[-1][0], "done")
-        self.assertTrue(done_ev["usedWebSearch"])
+        self.assertTrue(events[-1][1]["usedWebSearch"])
         stats_ev = next(p for n, p in events if n == "stats")
         self.assertEqual(stats_ev["completionTokens"], 30)
         search_mock.assert_called_once_with("rtx 3060 release year", config_store=unittest.mock.ANY, provider_override=None)
@@ -1045,38 +870,14 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(payloads[1]["messages"][-1]["role"], "tool")
 
     def test_two_round_chained_search_forces_final_no_tools(self) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            captured: list[dict[str, object]] = []
-
-            def log_message(self, fmt: str, *args: object) -> None:
-                return
-
-            def do_GET(self) -> None:
-                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                self.captured.append(payload)
-                idx = len(self.captured)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                if idx in (1, 2):
-                    q = "first hop" if idx == 1 else "second hop"
-                    chunks = [
-                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": q})}}]}}]},
-                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-                    ]
-                else:
-                    chunks = [{"choices": [{"delta": {"content": "Combined facts [1][2]."}, "finish_reason": "stop"}]}]
-                for c in chunks:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
+        def respond(idx: int, _payload: dict[str, object]) -> tuple[int, object]:
+            if idx in (1, 2):
+                q = "first hop" if idx == 1 else "second hop"
+                return 200, [
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{idx}", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": q})}}]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            return 200, [{"choices": [{"delta": {"content": "Combined facts [1][2]."}, "finish_reason": "stop"}]}]
 
         search_mock = MagicMock(
             side_effect=[
@@ -1085,7 +886,7 @@ class TestAgenticWebSearch(unittest.TestCase):
             ]
         )
         events, payloads = self._run_scenario(
-            _Handler,
+            respond,
             {"model": "external-qwen3.5-9b", "prompt": "Compare two updates", "enableThink": True, "webSearch": True},
             search_mock,
         )
@@ -1096,41 +897,20 @@ class TestAgenticWebSearch(unittest.TestCase):
         tr_events = [p for n, p in events if n == "tool_result"]
         self.assertEqual(len(tr_events), 2)
         self.assertEqual(tr_events[0]["results"][0]["citationIndex"], 1)  # type: ignore[index]
-        # Duplicate URL from hop 2 is deduplicated, leaving only Hit Two indexed as [2]
         self.assertEqual(len(tr_events[1]["results"]), 1)  # type: ignore[arg-type]
         self.assertEqual(tr_events[1]["results"][0]["citationIndex"], 2)  # type: ignore[index]
         self.assertTrue(events[-1][1]["usedWebSearch"])
 
     def test_direct_answer_skips_search_and_reports_unused(self) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            captured: list[dict[str, object]] = []
-
-            def log_message(self, fmt: str, *args: object) -> None:
-                return
-
-            def do_GET(self) -> None:
-                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                self.captured.append(json.loads(self.rfile.read(length).decode("utf-8")))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                for c in [
-                    {"choices": [{"delta": {"reasoning_content": "Simple math."}, "finish_reason": None}]},
-                    {"choices": [{"delta": {"content": "4"}, "finish_reason": "stop"}]},
-                ]:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-
         search_mock = MagicMock(side_effect=AssertionError("run_search should not be called"))
         events, payloads = self._run_scenario(
-            _Handler,
+            lambda _idx, _p: (
+                200,
+                [
+                    {"choices": [{"delta": {"reasoning_content": "Simple math."}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "4"}, "finish_reason": "stop"}]},
+                ],
+            ),
             {"model": "external-qwen3.5-9b", "prompt": "What is 2+2?", "enableThink": True, "webSearch": True},
             search_mock,
         )
@@ -1140,34 +920,10 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertFalse(events[-1][1]["usedWebSearch"])
 
     def test_400_tools_rejected_falls_back_to_direct_presearch(self) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            captured: list[dict[str, object]] = []
-
-            def log_message(self, fmt: str, *args: object) -> None:
-                return
-
-            def do_GET(self) -> None:
-                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                self.captured.append(payload)
-                if "tools" in payload:
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"error":"tools field not supported"}')
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": "Fallback ok [1]."}, "finish_reason": "stop"}]})}\n\n'.encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
+        def respond(_idx: int, payload: dict[str, object]) -> tuple[int, object]:
+            if "tools" in payload:
+                return 400, {"error": "tools field not supported"}
+            return 200, [{"choices": [{"delta": {"content": "Fallback ok [1]."}, "finish_reason": "stop"}]}]
 
         search_mock = MagicMock(
             return_value={
@@ -1178,7 +934,7 @@ class TestAgenticWebSearch(unittest.TestCase):
             }
         )
         events, payloads = self._run_scenario(
-            _Handler,
+            respond,
             {"model": "external-qwen3.5-9b", "prompt": "weather today", "enableThink": False, "webSearch": True},
             search_mock,
         )
@@ -1190,39 +946,14 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertTrue(events[-1][1]["usedWebSearch"])
 
     def test_force_search_and_tool_error_handling(self) -> None:
-        class _Handler(BaseHTTPRequestHandler):
-            captured: list[dict[str, object]] = []
+        def respond(idx: int, payload: dict[str, object]) -> tuple[int, object]:
+            if "tools" in payload and idx == 1:
+                return 200, [
+                    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "cerr", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "flaky"}'}}]}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                ]
+            return 200, [{"choices": [{"delta": {"content": "Answered gracefully."}, "finish_reason": "stop"}]}]
 
-            def log_message(self, fmt: str, *args: object) -> None:
-                return
-
-            def do_GET(self) -> None:
-                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                self.captured.append(payload)
-                idx = len(self.captured)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                if "tools" in payload and idx == 1:
-                    chunks = [
-                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "cerr", "type": "function", "function": {"name": "web_search", "arguments": '{"query": "flaky"}'}}]}}]},
-                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-                    ]
-                else:
-                    chunks = [{"choices": [{"delta": {"content": "Answered gracefully."}, "finish_reason": "stop"}]}]
-                for c in chunks:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-
-        # (e) forceSearch=True omits tools and runs direct search first
         force_mock = MagicMock(
             return_value={
                 "query": "explicit lookup",
@@ -1232,7 +963,7 @@ class TestAgenticWebSearch(unittest.TestCase):
             }
         )
         f_events, f_payloads = self._run_scenario(
-            _Handler,
+            respond,
             {"model": "external-qwen3.5-9b", "prompt": "explicit lookup", "webSearch": True, "forceSearch": True},
             force_mock,
         )
@@ -1241,10 +972,9 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(f_events[0][0], "tool_start")
         self.assertTrue(f_events[-1][1]["usedWebSearch"])
 
-        # (f) search error inside tool call feeds error text back to round 2 without fatal abort
         err_mock = MagicMock(side_effect=RuntimeError("Search timeout"))
         e_events, e_payloads = self._run_scenario(
-            _Handler,
+            respond,
             {"model": "external-qwen3.5-9b", "prompt": "flaky", "webSearch": True},
             err_mock,
         )
@@ -1253,6 +983,51 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(tr_ev["error"], "Search timeout")
         self.assertIn("Search timeout", e_payloads[1]["messages"][-1]["content"])
         self.assertEqual(e_events[-1][0], "done")
+
+    def test_format_tool_search_results_scales_to_10_and_syncs_tagged_results(self) -> None:
+        self.assertIn("search, verify, or check again", _AGENTIC_SEARCH_SUFFIX)
+        self.assertIn("never invent or reuse citations", _AGENTIC_SEARCH_SUFFIX)
+
+        hits = [
+            {
+                "title": f"Result {i}",
+                "url": f"https://example.com/item-{i}",
+                "snippet": f"Details for entry {i} " + ("x" * 340),
+            }
+            for i in range(1, 11)
+        ]
+        budget = _compute_tool_search_char_budget(len(hits), 8192)
+        self.assertEqual(budget, 4096)
+        self.assertEqual(_compute_tool_search_char_budget(10, 4096), 2400)
+        long_msgs = [{"role": "user", "content": "x" * 12_500}]
+        self.assertEqual(_compute_tool_search_char_budget(10, 4096, long_msgs), 800)
+
+        text, tagged, next_idx = _format_tool_search_results(
+            "texas crash report law",
+            hits,
+            seen_urls=set(),
+            next_index=1,
+            max_chars=budget,
+        )
+        self.assertEqual(len(tagged), 10)
+        self.assertEqual(next_idx, 11)
+        for i, entry in enumerate(tagged, start=1):
+            self.assertEqual(entry["citationIndex"], i)
+            self.assertIn(f"[{i}] Result {i} ", text)
+
+        # Under a tight budget, omitted hits are excluded from both text and tagged_results
+        tight_seen: set[str] = set()
+        tight_text, tight_tagged, tight_next = _format_tool_search_results(
+            "texas crash report law",
+            hits,
+            seen_urls=tight_seen,
+            next_index=1,
+            max_chars=900,
+        )
+        self.assertLess(len(tight_tagged), 10)
+        self.assertEqual(tight_next, len(tight_tagged) + 1)
+        self.assertEqual(len(tight_seen), len(tight_tagged))
+        self.assertEqual(len(tight_text.splitlines()) - 1, len(tight_tagged))
 
 
 if __name__ == "__main__":

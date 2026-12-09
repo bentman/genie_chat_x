@@ -4,7 +4,9 @@
   const MODEL_KEY = 'genie_chat_x.model.v1';
   const SEARCH_KEY = 'genie_chat_x.search.v1';
   const THINK_KEY = 'genie_chat_x.think.v1';
+  const SIDEBAR_KEY = 'genie_chat_x.sidebar.v1';
 
+  const toggleSidebarBtn = document.getElementById('toggleSidebarBtn');
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const startGeniexBtn = document.getElementById('startGeniexBtn');
@@ -22,10 +24,13 @@
   const quitAppBtn = document.getElementById('quitAppBtn');
 
   const newChatBtn = document.getElementById('newChatBtn');
+  const sidebar = document.getElementById('sidebar');
+  const convSearchInput = document.getElementById('convSearchInput');
   const convList = document.getElementById('convList');
   const dropTarget = document.getElementById('dropTarget');
   const dropOverlay = document.getElementById('dropOverlay');
   const messagesEl = document.getElementById('messages');
+  const jumpBottomBtn = document.getElementById('jumpBottomBtn');
   const emptyStateEl = document.getElementById('emptyState');
   const emptySubtitle = document.getElementById('emptySubtitle');
   const noticeBanner = document.getElementById('noticeBanner');
@@ -35,6 +40,8 @@
 
   const attachmentsBar = document.getElementById('attachmentsBar');
   const quickActions = document.getElementById('quickActions');
+  const contextMeter = document.getElementById('contextMeter');
+  const exportChatBtn = document.getElementById('exportChatBtn');
   const fileInput = document.getElementById('fileInput');
   const attachBtn = document.getElementById('attachBtn');
   const chatForm = document.getElementById('chatForm');
@@ -208,8 +215,54 @@
     return `${Math.round(bytes / (1024 ** 2))} MiB`;
   }
 
+  async function copyTextWithFeedback(text, btn) {
+    const val = String(text || '');
+    if (!val) return;
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(val);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+      ta.remove();
+    }
+    if (copied && btn) {
+      const prev = btn.textContent;
+      btn.textContent = 'Copied';
+      window.setTimeout(() => {
+        if (btn.textContent === 'Copied') btn.textContent = prev;
+      }, 1500);
+    }
+  }
+
+  function isMessagesNearBottom(threshold = 90) {
+    return (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) <= threshold;
+  }
+
+  function syncJumpBottomBtn() {
+    if (!jumpBottomBtn) return;
+    const hasOverflow = messagesEl.scrollHeight > messagesEl.clientHeight + 40;
+    const shouldShow = hasOverflow && activeMessages.length > 0 && !isMessagesNearBottom();
+    jumpBottomBtn.classList.toggle('hidden', !shouldShow);
+  }
+
   function appendInlineFormatted(parent, text) {
-    const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    const re = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
     let last = 0;
     let match;
     while ((match = re.exec(text)) !== null) {
@@ -217,11 +270,35 @@
         parent.appendChild(document.createTextNode(text.slice(last, match.index)));
       }
       const tok = match[0];
-      if (tok.startsWith('**') && tok.endsWith('**')) {
+      if (tok.startsWith('[') && tok.includes('](')) {
+        const splitIdx = tok.indexOf('](');
+        const label = tok.slice(1, splitIdx);
+        const url = tok.slice(splitIdx + 2, -1);
+        const a = document.createElement('a');
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = label;
+        parent.appendChild(a);
+      } else if (tok.startsWith('http://') || tok.startsWith('https://')) {
+        const cleanUrl = tok.replace(/[.,;:!?)]+$/, '');
+        const trailing = tok.slice(cleanUrl.length);
+        const a = document.createElement('a');
+        a.href = cleanUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = cleanUrl;
+        parent.appendChild(a);
+        if (trailing) parent.appendChild(document.createTextNode(trailing));
+      } else if (tok.startsWith('**') && tok.endsWith('**')) {
         const el = document.createElement('strong');
         el.textContent = tok.slice(2, -2);
         parent.appendChild(el);
-      } else {
+      } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+        const el = document.createElement('em');
+        el.textContent = tok.slice(1, -1);
+        parent.appendChild(el);
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
         const el = document.createElement('code');
         el.textContent = tok.slice(1, -1);
         parent.appendChild(el);
@@ -233,6 +310,17 @@
     }
   }
 
+  function _parseTableRow(line) {
+    const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+    return trimmed.split('|').map((c) => c.trim());
+  }
+
+  function _isTableSeparator(line) {
+    const t = line.trim();
+    if (!t.includes('|') || !t.includes('-')) return false;
+    return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(t);
+  }
+
   function renderFormattedText(container, text) {
     container.innerHTML = '';
     const value = String(text || '');
@@ -240,40 +328,123 @@
 
     const lines = value.split('\n');
     let listEl = null;
-    let codeEl = null;
+    let listTag = null;
+    let codeBlock = null;
+    let codeLines = [];
 
-    for (const rawLine of lines) {
-      if (rawLine.trim().startsWith('```')) {
+    const closeCodeBlock = () => {
+      if (!codeBlock) return;
+      const codeStr = codeLines.join('\n');
+      codeBlock.codeEl.textContent = codeStr;
+      codeBlock.copyBtn.addEventListener('click', () => {
+        void copyTextWithFeedback(codeStr, codeBlock.copyBtn);
+      });
+      codeBlock = null;
+      codeLines = [];
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const rawLine = lines[i];
+      const fenceMatch = rawLine.trim().match(/^```([A-Za-z0-9_+.-]*)/);
+      if (fenceMatch) {
         listEl = null;
-        if (!codeEl) {
+        listTag = null;
+        if (!codeBlock) {
+          const wrap = document.createElement('div');
+          wrap.className = 'code-block';
+          const head = document.createElement('div');
+          head.className = 'code-block-head';
+          const langSpan = document.createElement('span');
+          langSpan.textContent = fenceMatch[1] || 'code';
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'btn-copy-inline';
+          copyBtn.textContent = 'Copy';
+          head.append(langSpan, copyBtn);
           const pre = document.createElement('pre');
-          codeEl = document.createElement('code');
+          const codeEl = document.createElement('code');
           pre.appendChild(codeEl);
-          container.appendChild(pre);
+          wrap.append(head, pre);
+          container.appendChild(wrap);
+          codeBlock = { codeEl, copyBtn };
+          codeLines = [];
         } else {
-          codeEl = null;
+          closeCodeBlock();
         }
         continue;
       }
 
-      if (codeEl) {
-        codeEl.textContent += (codeEl.textContent ? '\n' : '') + rawLine;
+      if (codeBlock) {
+        codeLines.push(rawLine);
         continue;
       }
 
-      const bullet = rawLine.match(/^\s*[-*]\s+(.+)$/);
-      if (bullet) {
-        if (!listEl) {
-          listEl = document.createElement('ul');
+      if (
+        rawLine.includes('|')
+        && i + 1 < lines.length
+        && _isTableSeparator(lines[i + 1])
+      ) {
+        listEl = null;
+        listTag = null;
+        const wrap = document.createElement('div');
+        wrap.className = 'table-wrap';
+        const table = document.createElement('table');
+        table.className = 'md-table';
+        const thead = document.createElement('thead');
+        const headTr = document.createElement('tr');
+        for (const h of _parseTableRow(rawLine)) {
+          const th = document.createElement('th');
+          appendInlineFormatted(th, h);
+          headTr.appendChild(th);
+        }
+        thead.appendChild(headTr);
+        const tbody = document.createElement('tbody');
+        i += 1;
+        while (i + 1 < lines.length && lines[i + 1].trim().includes('|') && lines[i + 1].trim() !== '') {
+          i += 1;
+          const tr = document.createElement('tr');
+          for (const cell of _parseTableRow(lines[i])) {
+            const td = document.createElement('td');
+            appendInlineFormatted(td, cell);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.append(thead, tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
+
+      const heading = rawLine.match(/^(#{1,4})\s+(.+)$/);
+      if (heading) {
+        listEl = null;
+        listTag = null;
+        const level = heading[1].length;
+        const hEl = document.createElement(`h${level}`);
+        hEl.className = `md-h${level}`;
+        appendInlineFormatted(hEl, heading[2]);
+        container.appendChild(hEl);
+        continue;
+      }
+
+      const ulMatch = rawLine.match(/^\s*[-*]\s+(.+)$/);
+      const olMatch = !ulMatch ? rawLine.match(/^\s*\d+\.\s+(.+)$/) : null;
+      if (ulMatch || olMatch) {
+        const wantTag = ulMatch ? 'ul' : 'ol';
+        if (!listEl || listTag !== wantTag) {
+          listEl = document.createElement(wantTag);
+          listTag = wantTag;
           container.appendChild(listEl);
         }
         const li = document.createElement('li');
-        appendInlineFormatted(li, bullet[1]);
+        appendInlineFormatted(li, (ulMatch || olMatch)[1]);
         listEl.appendChild(li);
         continue;
       }
 
       listEl = null;
+      listTag = null;
       if (!rawLine.trim()) {
         container.appendChild(document.createElement('br'));
         continue;
@@ -282,6 +453,8 @@
       appendInlineFormatted(lineDiv, rawLine);
       container.appendChild(lineDiv);
     }
+
+    closeCodeBlock();
   }
 
   function renderSources(container, sources) {
@@ -422,7 +595,71 @@
 
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
-    meta.textContent = msg.role === 'user' ? 'You' : (msg.model || 'GenieX');
+    const metaLabel = document.createElement('span');
+    metaLabel.textContent = msg.role === 'user' ? 'You' : (msg.model || 'GenieX');
+    meta.appendChild(metaLabel);
+    if (msg.role === 'user') {
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn-copy-inline';
+      editBtn.title = 'Edit and resend';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => {
+        if (abortController || article.querySelector('.edit-prompt-wrap')) return;
+        const msgIdx = activeMessages.indexOf(msg);
+        if (msgIdx < 0) return;
+        article._body.classList.add('hidden');
+        editBtn.classList.add('hidden');
+        const wrap = document.createElement('div');
+        wrap.className = 'edit-prompt-wrap';
+        const ta = document.createElement('textarea');
+        ta.className = 'edit-prompt-input';
+        ta.rows = 3;
+        ta.value = msg.content || '';
+        const btnRow = document.createElement('div');
+        btnRow.className = 'inline-row';
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'btn btn-primary btn-xs';
+        saveBtn.textContent = 'Save & Resend';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'btn btn-secondary btn-xs';
+        cancelBtn.textContent = 'Cancel';
+
+        const closeEditor = () => {
+          wrap.remove();
+          article._body.classList.remove('hidden');
+          editBtn.classList.remove('hidden');
+        };
+        const submitEdit = () => {
+          const edited = ta.value.trim();
+          const attPayloads = Array.isArray(msg.attachmentPayloads) ? msg.attachmentPayloads : [];
+          if (!edited && attPayloads.length === 0) return;
+          activeMessages.splice(msgIdx);
+          void sendChat({
+            promptText: edited || 'Summarize the attached document(s).',
+            attachmentsOverride: attPayloads,
+          });
+        };
+        saveBtn.addEventListener('click', submitEdit);
+        cancelBtn.addEventListener('click', closeEditor);
+        ta.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            closeEditor();
+          } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault();
+            submitEdit();
+          }
+        });
+        btnRow.append(saveBtn, cancelBtn);
+        wrap.append(ta, btnRow);
+        article._body.after(wrap);
+        ta.focus();
+      });
+      meta.appendChild(editBtn);
+    }
     article.appendChild(meta);
 
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
@@ -476,12 +713,27 @@
       article.appendChild(disc);
       article._disclosure = disc;
 
+      const footer = document.createElement('div');
+      footer.className = 'msg-footer';
+
       const statsEl = document.createElement('div');
       const statsText = formatStatsText(msg.stats);
       statsEl.className = statsText ? 'msg-stats' : 'msg-stats hidden';
       statsEl.textContent = statsText;
-      article.appendChild(statsEl);
       article._statsEl = statsEl;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = msg.content && !msg._streaming ? 'btn-copy-inline' : 'btn-copy-inline hidden';
+      copyBtn.title = 'Copy reply';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', () => {
+        void copyTextWithFeedback(msg.content || '', copyBtn);
+      });
+      article._copyBtn = copyBtn;
+
+      footer.append(copyBtn, statsEl);
+      article.appendChild(footer);
 
       const searchAnywayRow = document.createElement('div');
       const showSearchAnyway = Boolean(
@@ -532,6 +784,75 @@
     }
     const canRetry = !abortController && activeMessages.some((m) => m.role === 'user');
     retryBtn.classList.toggle('hidden', !canRetry);
+    syncJumpBottomBtn();
+    updateContextMeter();
+  }
+
+  function updateContextMeter() {
+    if (exportChatBtn) {
+      exportChatBtn.classList.toggle('hidden', activeMessages.length === 0);
+    }
+    if (!contextMeter) return;
+    if (!modelSelect.value && activeMessages.length === 0 && attachments.length === 0 && !promptInput.value) {
+      contextMeter.textContent = '';
+      contextMeter.className = 'ctx-meter';
+      return;
+    }
+    let used = 0;
+    for (const m of activeMessages) {
+      used += 8 + Math.ceil(String(m.content || '').length / 3.5);
+      for (const a of (m.attachmentPayloads || [])) {
+        used += a && a.kind === 'image' ? 512 : Math.ceil(String(a?.text || '').length / 3.5);
+      }
+    }
+    for (const a of attachments) {
+      used += a && a.kind === 'image' ? 512 : Math.ceil(String(a?.text || '').length / 3.5);
+    }
+    used += Math.ceil((promptInput.value || '').length / 3.5);
+
+    const summary = (modelSelect.value && installedSummaryById[modelSelect.value]) || {};
+    const limit = Number(summary.effectiveContextTokens)
+      || Number(currentStatus?.runtimeConfig?.contextSize)
+      || Number(currentStatus?.recommendation?.recommendedContext)
+      || 8192;
+    const pct = Math.min(999, Math.round((used / Math.max(1024, limit)) * 100));
+    const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+    contextMeter.textContent = `Context: ~${fmtK(used)} / ${fmtK(limit)} (${pct}%)`;
+    contextMeter.className = pct >= 92 ? 'ctx-meter err' : (pct >= 75 ? 'ctx-meter warn' : 'ctx-meter');
+  }
+
+  function exportActiveConversationMarkdown() {
+    if (activeMessages.length === 0) return;
+    const conv = conversations.find((c) => c.id === activeConvId);
+    const title = (conv && conv.title) || 'GenieChatX Export';
+    const lines = [`# ${title}`, '', `_Model: ${modelSelect.value || conv?.model || 'Local AI'}_`, ''];
+    for (const m of activeMessages) {
+      lines.push(`## ${m.role === 'user' ? 'You' : (m.model || 'Assistant')}`, '');
+      if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+        lines.push(`_Attachments: ${m.attachments.join(', ')}_`, '');
+      }
+      if (m.reasoning) {
+        lines.push('<details><summary>Thinking</summary>', '', m.reasoning, '', '</details>', '');
+      }
+      lines.push(m.content || '', '');
+      if (Array.isArray(m.sources) && m.sources.length > 0) {
+        lines.push('**Sources:**');
+        m.sources.forEach((s, idx) => {
+          lines.push(`- [${s.citationIndex || (idx + 1)}] ${s.title || s.url} (${s.url})`);
+        });
+        lines.push('');
+      }
+    }
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'chat';
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   }
 
   function renderAttachments() {
@@ -539,6 +860,7 @@
     if (attachments.length === 0) {
       attachmentsBar.classList.add('hidden');
       quickActions.classList.add('hidden');
+      updateContextMeter();
       return;
     }
     attachmentsBar.classList.remove('hidden');
@@ -574,11 +896,14 @@
       chip.append(lbl, btn);
       attachmentsBar.appendChild(chip);
     }
+    updateContextMeter();
   }
 
   function renderConversations() {
     convList.innerHTML = '';
+    const filter = (convSearchInput?.value || '').trim().toLowerCase();
     for (const c of conversations) {
+      if (filter && !(c.title || 'New Chat').toLowerCase().includes(filter)) continue;
       const row = document.createElement('div');
       row.className = `conv-item${c.id === activeConvId ? ' active' : ''}`;
       row.addEventListener('click', () => { void selectConversation(c.id); });
@@ -586,6 +911,7 @@
       const title = document.createElement('span');
       title.className = 'conv-title';
       title.textContent = c.title || 'New Chat';
+      title.title = c.title || 'New Chat';
 
       const actions = document.createElement('div');
       actions.className = 'conv-actions';
@@ -852,14 +1178,14 @@
       localImportHint.textContent = 'Copy a local model folder or .zip into GenieX.';
       localSubmitBtn.textContent = 'Import Copy';
       emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
-      promptInput.placeholder = 'Message GenieX or drop a file/image… (Enter to send, Shift+Enter for new line)';
+      promptInput.placeholder = 'Message GenieX, paste screenshot, or drop file…';
       quitAppBtn.title = 'Stop app and any owned GenieX server';
     } else {
       installedHeading.textContent = `Installed Models — ${status.runtimeLabel || 'llama.cpp'}`;
       localImportHint.textContent = 'Link an existing .gguf file or folder in place (no copy; removing never deletes your files).';
       localSubmitBtn.textContent = 'Link Local GGUF';
       emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
-      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'} or drop a file/image… (Enter to send, Shift+Enter for new line)`;
+      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'}, paste screenshot, or drop file…`;
       quitAppBtn.title = 'Stop app and any owned llama serve process';
     }
   }
@@ -993,6 +1319,7 @@
         modelSelect.disabled = false;
       }
       applyModelThinkState(modelSelect.value);
+      updateContextMeter();
     } catch (err) {
       statusDot.classList.remove('online');
       statusDot.classList.add('offline');
@@ -1031,7 +1358,8 @@
     let currentAttachments = attachmentsOverride;
     let priorHistory = activeMessages.slice();
     if (!isRetry) {
-      currentAttachments = attachments.slice();
+      const useDraftAttachments = attachmentsOverride === null;
+      currentAttachments = useDraftAttachments ? attachments.slice() : attachmentsOverride.slice();
       const userMsg = {
         role: 'user',
         content: promptText,
@@ -1039,10 +1367,13 @@
         attachmentPayloads: currentAttachments,
       };
       activeMessages.push(userMsg);
-      attachments = [];
-      renderAttachments();
-      promptInput.value = '';
-      promptInput.style.height = 'auto';
+      if (useDraftAttachments) {
+        attachments = [];
+        renderAttachments();
+        promptInput.value = '';
+        promptInput.style.height = 'auto';
+        promptInput.style.overflowY = 'hidden';
+      }
     } else {
       priorHistory = activeMessages.slice(0, -1);
     }
@@ -1143,6 +1474,7 @@
             assistantNode._disclosure.textContent = payload.disclosures.join(' ');
             assistantNode._disclosure.classList.remove('hidden');
           } else if (currentEvent === 'tool_start') {
+            const stick = isMessagesNearBottom();
             assistantMsg.steps.push({
               type: 'search',
               id: payload.id || `search_${assistantMsg.steps.length}`,
@@ -1156,8 +1488,10 @@
             if (!assistantMsg.content) {
               renderFormattedText(assistantNode._body, 'Searching web…');
             }
-            messagesEl.scrollTop = messagesEl.scrollHeight;
+            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
+            syncJumpBottomBtn();
           } else if (currentEvent === 'tool_result') {
+            const stick = isMessagesNearBottom();
             const targetId = payload.id;
             let searchStep = null;
             for (let k = assistantMsg.steps.length - 1; k >= 0; k -= 1) {
@@ -1196,12 +1530,14 @@
             if (!assistantMsg.content) {
               renderFormattedText(assistantNode._body, thinkToggle.checked ? 'Thinking…' : 'Generating…');
             }
-            messagesEl.scrollTop = messagesEl.scrollHeight;
+            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
+            syncJumpBottomBtn();
           } else if (currentEvent === 'done') {
             if (typeof payload.usedWebSearch === 'boolean') {
               assistantMsg.usedWebSearch = payload.usedWebSearch;
             }
           } else if (currentEvent === 'delta') {
+            const stick = isMessagesNearBottom();
             if (payload.reasoning) {
               const stepIdx = typeof payload.stepIndex === 'number' ? payload.stepIndex : 0;
               let tStep = assistantMsg.steps.find((s) => s.type === 'thinking' && s.stepIndex === stepIdx);
@@ -1224,8 +1560,10 @@
             if (payload.content) {
               assistantMsg.content += payload.content;
               renderFormattedText(assistantNode._body, assistantMsg.content);
+              if (assistantNode._copyBtn) assistantNode._copyBtn.classList.remove('hidden');
             }
-            messagesEl.scrollTop = messagesEl.scrollHeight;
+            if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
+            syncJumpBottomBtn();
           }
         }
       }
@@ -1313,7 +1651,7 @@
       return;
     }
     thinkToggle.disabled = false;
-    if (label) label.title = 'Show model reasoning when supported';
+    if (label) label.title = 'Show step-by-step reasoning before answering';
     if (modelId && !sessionThinkManualByModel[modelId] && summary && summary.thinkDefaultEnabled) {
       thinkToggle.checked = true;
     } else {
@@ -1478,7 +1816,8 @@
         const variantMeta = (m.variants && m.variants[p]) || {};
         const isExternal = Boolean(variantMeta.external || m.externalModelId);
         const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
-        const summary = variantMeta.profileSummary || m.profileSummary || {};
+        const summary = Object.assign({}, variantMeta.profileSummary || m.profileSummary || {});
+        summary.effectiveContextTokens = variantMeta.effectiveContextTokens || m.effectiveContextTokens || null;
         installedSummaryById[target] = summary;
         const isLinked = isLlama && !isExternal && variantMeta.managed === false;
         const isLoaded = isLlama && (currentStatus?.loadedModel === target || isExternal) && currentStatus?.serverRunning;
@@ -1768,6 +2107,7 @@
     tabChat.classList.toggle('active', isChat);
     tabModels.classList.toggle('active', isModels);
     tabSearch.classList.toggle('active', isSearch);
+    toggleSidebarBtn.classList.toggle('hidden', !isChat);
     chatView.classList.toggle('hidden', !isChat);
     modelsView.classList.toggle('hidden', !isModels);
     searchView.classList.toggle('hidden', !isSearch);
@@ -2057,9 +2397,15 @@
     }
   });
 
+  function syncSearchProviderVisibility() {
+    searchProviderSelect.classList.toggle('hidden', !webSearchToggle.checked);
+  }
+
   webSearchToggle.checked = localStorage.getItem(SEARCH_KEY) === 'true';
+  syncSearchProviderVisibility();
   webSearchToggle.addEventListener('change', () => {
     localStorage.setItem(SEARCH_KEY, String(webSearchToggle.checked));
+    syncSearchProviderVisibility();
   });
 
   searchProviderSelect.addEventListener('change', async () => {
@@ -2172,6 +2518,16 @@
   });
 
   newChatBtn.addEventListener('click', () => void createNewChat());
+  if (localStorage.getItem(SIDEBAR_KEY) === 'true') {
+    sidebar.classList.add('collapsed');
+  }
+  toggleSidebarBtn.addEventListener('click', () => {
+    const collapsed = sidebar.classList.toggle('collapsed');
+    localStorage.setItem(SIDEBAR_KEY, String(collapsed));
+  });
+  convSearchInput.addEventListener('input', renderConversations);
+  exportChatBtn.addEventListener('click', exportActiveConversationMarkdown);
+  modelSelect.addEventListener('change', updateContextMeter);
 
   continueNoSearchBtn.addEventListener('click', () => {
     if (!pendingRetryPrompt) return;
@@ -2223,6 +2579,27 @@
   promptInput.addEventListener('input', () => {
     promptInput.style.height = 'auto';
     promptInput.style.height = `${Math.min(promptInput.scrollHeight, 170)}px`;
+    promptInput.style.overflowY = promptInput.scrollHeight > 170 ? 'auto' : 'hidden';
+    updateContextMeter();
+  });
+  promptInput.addEventListener('paste', (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const images = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        const ext = (item.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+        const named = blob.name && blob.name !== 'image.png'
+          ? blob
+          : new File([blob], `screenshot-${Date.now()}.${ext}`, { type: item.type });
+        images.push(named);
+      }
+    }
+    if (images.length > 0) {
+      e.preventDefault();
+      void uploadFiles(images);
+    }
   });
   promptInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2231,6 +2608,18 @@
       if (txt || attachments.length) {
         void sendChat({ promptText: txt || 'Summarize the attached document(s).' });
       }
+    }
+  });
+
+  messagesEl.addEventListener('scroll', syncJumpBottomBtn);
+  jumpBottomBtn.addEventListener('click', () => {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    syncJumpBottomBtn();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && abortController) {
+      abortController.abort();
     }
   });
 

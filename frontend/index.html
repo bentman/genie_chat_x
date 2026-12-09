@@ -10,6 +10,7 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
+        <button class="btn btn-secondary btn-sm" id="toggleSidebarBtn" type="button" title="Toggle conversations sidebar" aria-label="Toggle conversations sidebar">☰</button>
         <span class="dot" id="statusDot"></span>
         <div>
           <h1>genie_chat_x</h1>
@@ -19,44 +20,36 @@
       </div>
 
       <div class="nav-tabs">
-        <button class="tab-btn active" id="tabChat" type="button">Chat</button>
-        <button class="tab-btn" id="tabModels" type="button">Models</button>
-        <button class="tab-btn" id="tabSearch" type="button">Search</button>
+        <button class="tab-btn active" id="tabChat" type="button" title="Chat workspace">Chat</button>
+        <button class="tab-btn" id="tabModels" type="button" title="Manage installed models, profiles, and hardware settings">Models</button>
+        <button class="tab-btn" id="tabSearch" type="button" title="Configure web search providers and result limits">Search</button>
       </div>
 
-      <div class="top-controls">
-        <select id="runtimeSelect" class="hidden" aria-label="Select runtime" title="Select inference runtime"></select>
-        <select id="modelSelect" aria-label="Select model" disabled>
-          <option value="">No installed models</option>
-        </select>
-        <label class="toggle" title="Show model reasoning when supported">
-          <input type="checkbox" id="thinkToggle" />
-          <span>Think</span>
-        </label>
-        <label class="toggle" title="Allow the model to search the web on demand when needed">
-          <input type="checkbox" id="webSearchToggle" />
-          <span>Web Search</span>
-        </label>
-        <select id="searchProviderSelect" aria-label="Search provider" title="Select search provider">
-          <option value="auto">Auto (Free)</option>
-          <option value="google_free">Google (Free)</option>
-          <option value="ddgs">DDGS (Auto Meta)</option>
-          <option value="searxng">SearXNG (Local)</option>
-          <option value="tavily">Tavily</option>
-        </select>
-        <button class="btn btn-secondary" id="quitAppBtn" type="button" title="Stop app and any owned GenieX server">Quit App</button>
+      <div class="app-actions">
+        <button class="btn btn-secondary" id="quitAppBtn" type="button" title="Stop app and any owned runtime server">Quit App</button>
       </div>
     </header>
 
     <section class="view-chat" id="chatView">
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-head">
-          <button class="btn btn-primary full-width" id="newChatBtn" type="button">+ New Chat</button>
+          <button class="btn btn-primary full-width" id="newChatBtn" type="button" title="Start a new conversation">+ New Chat</button>
+          <input type="text" id="convSearchInput" class="conv-search" placeholder="Filter chats…" aria-label="Filter conversations" title="Filter saved conversations by title" />
         </div>
         <div class="conv-list" id="convList"></div>
       </aside>
 
       <div class="chat-main" id="dropTarget">
+        <div class="chat-header" role="toolbar" aria-label="Chat header">
+          <div class="chat-model-row">
+            <select id="runtimeSelect" class="hidden" aria-label="Select runtime" title="Inference runtime (Qualcomm NPU or llama.cpp)"></select>
+            <select id="modelSelect" class="model-switcher" aria-label="Select model" title="Active model for chat replies" disabled>
+              <option value="">No installed models</option>
+            </select>
+          </div>
+          <button class="btn-copy-inline hidden" id="exportChatBtn" type="button" title="Save this chat as a Markdown (.md) file">Export .md</button>
+        </div>
+
         <div class="drop-overlay hidden" id="dropOverlay">
           <div class="drop-card">
             <strong>Drop files or images to attach</strong>
@@ -76,6 +69,8 @@
           </div>
         </div>
 
+        <button class="btn btn-secondary jump-bottom-btn hidden" id="jumpBottomBtn" type="button" title="Scroll to latest message">↓ Jump to bottom</button>
+
         <div class="notice-banner hidden" id="noticeBanner">
           <span id="noticeText"></span>
           <div class="inline-row">
@@ -85,21 +80,42 @@
         </div>
 
         <footer class="composer-wrap">
-          <div class="attachments-bar hidden" id="attachmentsBar"></div>
-          <div class="quick-actions hidden" id="quickActions">
-            <span class="quick-label">Quick ask:</span>
-            <button class="chip-btn" type="button" data-quick="Summarize the attached file in clear bullet points.">Summarize</button>
-            <button class="chip-btn" type="button" data-quick="List all dates, fees, or action items from the attached file.">Dates &amp; actions</button>
-            <button class="chip-btn" type="button" data-quick="Explain the attached file in plain English.">Plain English</button>
-          </div>
-
-          <form class="composer" id="chatForm">
+          <form class="composer-card" id="chatForm">
+            <div class="attachments-bar hidden" id="attachmentsBar"></div>
+            <div class="quick-actions hidden" id="quickActions">
+              <span class="quick-label">Quick ask:</span>
+              <button class="chip-btn" type="button" data-quick="Summarize the attached file in clear bullet points.">Summarize</button>
+              <button class="chip-btn" type="button" data-quick="List all dates, fees, or action items from the attached file.">Dates &amp; actions</button>
+              <button class="chip-btn" type="button" data-quick="Explain the attached file in plain English.">Plain English</button>
+            </div>
             <input type="file" id="fileInput" class="hidden" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.tsv,.json,.log,.xml,.yaml,.yml,.ini,.cfg,.py,.js,.ts,.ps1,.html,.css,.png,.jpg,.jpeg,.webp,.gif" />
-            <button class="btn btn-secondary" id="attachBtn" type="button" title="Attach .pdf, .docx, text file, or image (VLM)">+ File</button>
-            <textarea id="promptInput" rows="1" placeholder="Message local AI or drop a file… (Enter to send, Shift+Enter for new line)"></textarea>
-            <button class="btn btn-secondary hidden" id="retryBtn" type="button" title="Regenerate last response">Retry</button>
-            <button class="btn btn-primary" id="sendBtn" type="submit">Send</button>
-            <button class="btn btn-danger hidden" id="stopBtn" type="button">Stop</button>
+            <textarea id="promptInput" rows="1" placeholder="Ask anything, paste screenshot, or drop file…"></textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <button class="btn btn-secondary btn-pill" id="attachBtn" type="button" title="Attach .pdf, .docx, text file, or image (VLM)">+ Attach</button>
+                <label class="pill-toggle" title="Show step-by-step reasoning before answering">
+                  <input type="checkbox" id="thinkToggle" />
+                  <span>Think</span>
+                </label>
+                <label class="pill-toggle" title="Let the model search the web on demand when fresh facts are needed">
+                  <input type="checkbox" id="webSearchToggle" />
+                  <span>Web Search</span>
+                </label>
+                <select id="searchProviderSelect" class="inline-select" aria-label="Search provider" title="Search engine used when Web Search runs">
+                  <option value="auto">Auto (Free)</option>
+                  <option value="google_free">Google (Free)</option>
+                  <option value="ddgs">DDGS (Auto Meta)</option>
+                  <option value="searxng">SearXNG (Local)</option>
+                  <option value="tavily">Tavily</option>
+                </select>
+              </div>
+              <div class="composer-right">
+                <span class="ctx-meter" id="contextMeter" title="Estimated prompt + history tokens vs model context limit"></span>
+                <button class="btn btn-secondary btn-pill hidden" id="retryBtn" type="button" title="Regenerate last response">Retry</button>
+                <button class="btn btn-primary btn-send" id="sendBtn" type="submit" title="Send message (Enter)">Send ↑</button>
+                <button class="btn btn-danger btn-send hidden" id="stopBtn" type="button" title="Stop generation (Esc)">Stop</button>
+              </div>
+            </div>
           </form>
         </footer>
       </div>
@@ -111,7 +127,7 @@
           <h2>Models</h2>
           <p class="subtitle" id="hostStatsText">Checking memory and disk…</p>
         </div>
-        <button class="btn btn-secondary" id="refreshModelsBtn" type="button">Refresh</button>
+        <button class="btn btn-secondary" id="refreshModelsBtn" type="button" title="Re-check installed models and server status">Refresh</button>
       </div>
 
       <div class="pull-banner hidden" id="pullBanner">
@@ -160,12 +176,6 @@
           <div class="form-grid">
             <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" max="131072" step="1024" placeholder="Inherit" /></label>
             <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" max="32768" step="128" placeholder="Inherit" /></label>
-            <label class="field"><span>Temperature</span><input type="number" id="profTemperature" min="0" max="2" step="0.05" placeholder="Inherit" /></label>
-            <label class="field"><span>Top P</span><input type="number" id="profTopP" min="0" max="1" step="0.05" placeholder="Inherit" /></label>
-            <label class="field"><span>Top K</span><input type="number" id="profTopK" min="0" max="500" step="1" placeholder="Inherit" /></label>
-            <label class="field"><span>Min P</span><input type="number" id="profMinP" min="0" max="1" step="0.01" placeholder="Inherit" /></label>
-            <label class="field"><span>Repeat Penalty</span><input type="number" id="profRepeatPenalty" min="0.5" max="2" step="0.05" placeholder="Inherit" /></label>
-            <label class="field"><span>Presence Penalty</span><input type="number" id="profPresencePenalty" min="-2" max="2" step="0.1" placeholder="Inherit" /></label>
             <label class="field"><span>Think Support</span>
               <select id="profThinkSupported">
                 <option value="">Inherit / Unknown</option>
@@ -181,30 +191,41 @@
               </select>
             </label>
             <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" max="32768" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
-            <label class="field" id="profGpuLayersField"><span>GPU Layers (-ngl)</span><input type="number" id="profGpuLayers" min="0" max="999" step="1" placeholder="Inherit auto-fit" /></label>
-            <label class="field" id="profFlashAttnField"><span>Flash Attention (-fa)</span>
-              <select id="profFlashAttn">
-                <option value="">Inherit</option>
-                <option value="auto">auto</option>
-                <option value="on">on</option>
-                <option value="off">off</option>
-              </select>
-            </label>
-            <label class="field" id="profKvKField"><span>KV Cache Type K (-ctk)</span>
-              <select id="profKvK">
-                <option value="">Inherit (f16)</option>
-                <option value="f16">f16</option>
-                <option value="q8_0">q8_0</option>
-              </select>
-            </label>
-            <label class="field" id="profKvVField"><span>KV Cache Type V (-ctv)</span>
-              <select id="profKvV">
-                <option value="">Inherit (f16)</option>
-                <option value="f16">f16</option>
-                <option value="q8_0">q8_0 (requires Flash Attn)</option>
-              </select>
-            </label>
           </div>
+          <details class="profile-advanced" id="profileAdvancedDetails">
+            <summary>Advanced — Sampling &amp; GPU/KV Memory</summary>
+            <div class="form-grid">
+              <label class="field"><span>Temperature</span><input type="number" id="profTemperature" min="0" max="2" step="0.05" placeholder="Inherit" /></label>
+              <label class="field"><span>Top P</span><input type="number" id="profTopP" min="0" max="1" step="0.05" placeholder="Inherit" /></label>
+              <label class="field"><span>Top K</span><input type="number" id="profTopK" min="0" max="500" step="1" placeholder="Inherit" /></label>
+              <label class="field"><span>Min P</span><input type="number" id="profMinP" min="0" max="1" step="0.01" placeholder="Inherit" /></label>
+              <label class="field"><span>Repeat Penalty</span><input type="number" id="profRepeatPenalty" min="0.5" max="2" step="0.05" placeholder="Inherit" /></label>
+              <label class="field"><span>Presence Penalty</span><input type="number" id="profPresencePenalty" min="-2" max="2" step="0.1" placeholder="Inherit" /></label>
+              <label class="field" id="profGpuLayersField"><span>GPU Layers (-ngl)</span><input type="number" id="profGpuLayers" min="0" max="999" step="1" placeholder="Inherit auto-fit" /></label>
+              <label class="field" id="profFlashAttnField"><span>Flash Attention (-fa)</span>
+                <select id="profFlashAttn">
+                  <option value="">Inherit</option>
+                  <option value="auto">auto</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label class="field" id="profKvKField"><span>KV Cache Type K (-ctk)</span>
+                <select id="profKvK">
+                  <option value="">Inherit (f16)</option>
+                  <option value="f16">f16</option>
+                  <option value="q8_0">q8_0</option>
+                </select>
+              </label>
+              <label class="field" id="profKvVField"><span>KV Cache Type V (-ctv)</span>
+                <select id="profKvV">
+                  <option value="">Inherit (f16)</option>
+                  <option value="f16">f16</option>
+                  <option value="q8_0">q8_0 (requires Flash Attn)</option>
+                </select>
+              </label>
+            </div>
+          </details>
           <div class="inline-row" style="flex-wrap:wrap">
             <button class="btn btn-primary btn-sm" id="saveProfileBtn" type="submit">Save Profile</button>
             <button class="btn btn-secondary btn-sm" id="resetVariantProfileBtn" type="button">Reset Variant</button>
