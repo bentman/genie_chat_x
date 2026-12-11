@@ -1,0 +1,9 @@
+# `agy` (Antigravity CLI) Usage Summary — `genie_chat_x`
+
+- **Role & Harness:** Google Antigravity CLI (`agy`) is a Go-based terminal coding agent harness (successor to Gemini CLI) that supports non-interactive runs (`-p` / `--prompt`), execution modes (`--mode=accept-edits`), slash commands (`/config`, `/model`, `/agents`, `/mcp`), and workspace/global rules (`~/.gemini/antigravity-cli/settings.json`, `.agents/rules/`).
+- **API-Key & Base-URL Mode:** Since `agy` `1.1.13+`, setting `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` together with `GEMINI_API_KEY` enables API-key mode rather than browser/keyring OAuth; `GOOGLE_GEMINI_BASE_URL` can point Gemini-format requests at an alternate endpoint (such as a local loopback translation proxy).
+- **Local `llama.cpp` Translation Architecture (`genie_chat_x`):** Because `llama.cpp` (`llama-server` / `llama serve`) exposes OpenAI/Anthropic-style endpoints rather than Gemini's native `generateContent` (`/v1beta`) API, `agy` is wired through a local loopback proxy (`http://127.0.0.1:<proxy-port>`) that translates Gemini `contents`/`parts`/system instructions, tool declarations/calls/responses, streaming events, and model names to `llama.cpp` (`http://127.0.0.1:<port>/v1/chat/completions`).
+- **Implementation Guardrails for `agy`:**
+  - Preserve existing keys when updating `~/.gemini/antigravity-cli/settings.json` (which rewrites/normalizes settings on startup) and scope `GOOGLE_GEMINI_BASE_URL` and `GEMINI_API_KEY` cleanly per session/process.
+  - Map `agy`'s requested model identifier inside the translation proxy to the active `llama.cpp` model alias instead of assuming `agy` accepts raw GGUF aliases directly.
+  - Start/reuse only owned local processes and verify both `llama.cpp` (`/v1/models`) and proxy readiness before invoking `agy`.
