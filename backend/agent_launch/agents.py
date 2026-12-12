@@ -1,0 +1,197 @@
+"""How each coding agent is found and pointed at the gateway, for one session only.
+
+Every recipe uses the agent's own per-session mechanism. The user's saved agent
+configuration is never edited.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from agent_launch.common import MODEL_ALIAS
+
+# Agents are built for about 200,000 tokens. Below this, some defaults overfill the context by
+# themselves, so they are scaled down; from here up, each agent keeps its own.
+ROOMY_CONTEXT = 100_000
+
+
+@dataclass
+class Session:
+    """What a recipe needs to know about the running gateway."""
+
+    url: str
+    key: str
+    context: int
+    model_name: str
+    folder: Path  # temporary; deleted when the session ends
+
+    def write_json(self, name: str, payload: object) -> str:
+        path = self.folder / name
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return str(path)
+
+    @property
+    def reply_limit(self) -> int:
+        # Part of the context must be kept free for the reply; 32,000 is Claude Code's own default.
+        return min(32_000, self.context // 4)
+
+
+@dataclass
+class Launch:
+    """Extra arguments (placed before the user's own) and environment changes."""
+
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    unset: tuple[str, ...] = ()  # inherited variables, or prefixes ending in *, to drop
+
+
+@dataclass(frozen=True)
+class Agent:
+    id: str
+    label: str
+    install_url: str
+    recipe: Callable[[Session], Launch]
+
+    def find(self) -> str | None:
+        return shutil.which(self.id)
+
+
+def _claude(session: Session) -> Launch:
+    env = {
+        "ANTHROPIC_BASE_URL": session.url,
+        "ANTHROPIC_AUTH_TOKEN": session.key,
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": MODEL_ALIAS,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": MODEL_ALIAS,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": MODEL_ALIAS,
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(session.context),
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(session.reply_limit),
+        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "API_TIMEOUT_MS": "3600000",
+    }
+    if session.context < ROOMY_CONTEXT:
+        # Claude's default is 25,000 per file: one or two would fill the context. It can read the rest in parts.
+        env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] = str(max(2048, session.context // 16))
+    settings = session.write_json("claude.settings.json", {"env": env})
+    return Launch(
+        args=["--settings", settings, "--model", MODEL_ALIAS],
+        unset=("ANTHROPIC_*", "CLAUDE_CODE_USE_*"),
+    )
+
+
+def _broken_codex_servers() -> list[str]:
+    """Names of the user's Codex MCP servers whose program is gone, e.g. after a Codex app update."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        servers = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("mcp_servers") or {}
+    except (OSError, ValueError):
+        return []
+    broken = []
+    for name, server in servers.items():
+        command = str(server.get("command") or "") if isinstance(server, dict) else ""
+        if not os.path.isabs(command) or not re.fullmatch(r"[\w-]+", name):
+            continue
+        try:
+            os.stat(command)
+        except FileNotFoundError:
+            broken.append(name)
+        except OSError:
+            pass  # present but not readable by us
+    return broken
+
+
+def _codex(session: Session) -> Launch:
+    provider = "model_providers.genie"
+    overrides = {
+        "model": MODEL_ALIAS,
+        "model_provider": "genie",
+        f"{provider}.name": "genie-launch",
+        f"{provider}.base_url": f"{session.url}/v1",
+        f"{provider}.wire_api": "responses",
+        f"{provider}.env_key": "GENIE_SESSION_KEY",
+        f"{provider}.requires_openai_auth": False,
+        f"{provider}.supports_websockets": False,
+        f"{provider}.stream_idle_timeout_ms": 3600000,
+        "model_context_window": session.context,
+        "model_auto_compact_token_limit": session.context * 3 // 4,
+        # These run on OpenAI's servers; account connectors alone can overfill a local model.
+        "web_search": "disabled",
+        "features.apps": False,
+        **{f"mcp_servers.{name}.enabled": False for name in _broken_codex_servers()},
+    }
+    if session.context < ROOMY_CONTEXT:
+        # Desktop-app plugins add tools and instructions a small context has no room for.
+        overrides["features.plugins"] = False
+    args: list[str] = []
+    for key, value in overrides.items():
+        args += ["-c", f"{key}={json.dumps(value)}"]
+    return Launch(args=args, env={"GENIE_SESSION_KEY": session.key})
+
+
+def _copilot(session: Session) -> Launch:
+    registry = {
+        "providers": [
+            {"name": "genie", "type": "openai", "baseUrl": f"{session.url}/v1", "bearerToken": session.key}
+        ],
+        "models": [
+            {
+                "id": MODEL_ALIAS,
+                "provider": "genie",
+                "maxPromptTokens": session.context - session.reply_limit,
+                "maxOutputTokens": session.reply_limit,
+                "capabilities": {"supports": {"toolCalls": True}},
+            }
+        ],
+    }
+    return Launch(
+        args=["--model", f"genie/{MODEL_ALIAS}"],
+        env={
+            "COPILOT_PROVIDERS_CONFIG": session.write_json("copilot.providers.json", registry),
+            # No GitHub sign-in, repository indexing, telemetry or cloud models in a local session.
+            "COPILOT_OFFLINE": "true",
+        },
+        unset=("COPILOT_PROVIDER_*", "COPILOT_MODEL"),
+    )
+
+
+def _agy(session: Session) -> Launch:
+    # Registering the model shows its real name and lets agy compact before its context is full.
+    model = {
+        "modelName": f"gemini-api://{session.url.removeprefix('http://')}/models/{MODEL_ALIAS}",
+        "label": f"{session.model_name} (local)",
+        "maxTokens": session.context,
+        "maxOutputTokens": session.reply_limit,
+    }
+    settings = {"modelProvider": "gemini", "customModelsConfig": {"customModels": {MODEL_ALIAS: model}}}
+    return Launch(
+        args=["--settings", session.write_json("agy.settings.json", settings), "--model", MODEL_ALIAS],
+        env={"GEMINI_API_KEY": session.key, "GOOGLE_GEMINI_BASE_URL": session.url},
+    )
+
+
+AGENTS: dict[str, Agent] = {
+    agent.id: agent
+    for agent in (
+        Agent("claude", "Claude Code", "https://code.claude.com/docs", _claude),
+        Agent("codex", "Codex CLI", "https://developers.openai.com/codex/cli/", _codex),
+        Agent("copilot", "Copilot CLI", "https://github.com/features/copilot/cli/", _copilot),
+        Agent("agy", "Antigravity CLI", "https://antigravity.google/docs/cli/install", _agy),
+    )
+}
+
+
+def build_environment(launch: Launch, inherited: dict[str, str]) -> dict[str, str]:
+    def dropped(name: str) -> bool:
+        upper = name.upper()
+        return any(upper.startswith(u[:-1]) if u.endswith("*") else upper == u for u in launch.unset)
+
+    return {**{k: v for k, v in inherited.items() if not dropped(k)}, **launch.env}

@@ -26,6 +26,7 @@
       </div>
 
       <div class="app-actions">
+        <button class="btn btn-secondary" id="codingAgentsBtn" type="button" title="Use this model with a coding agent in a terminal">Coding agents</button>
         <button class="btn btn-secondary" id="quitAppBtn" type="button" title="Stop app and any owned runtime server">Quit App</button>
       </div>
     </header>
@@ -391,6 +392,16 @@
       </div>
     </section>
   </div>
+
+  <dialog class="agents-dialog" id="codingAgentsDialog" aria-labelledby="codingAgentsTitle">
+    <div class="models-header">
+      <h2 id="codingAgentsTitle">Coding agents</h2>
+      <form method="dialog"><button class="btn btn-secondary btn-sm" type="submit">Close</button></form>
+    </div>
+    <p class="subtitle">Model: <strong id="codingAgentsModel"></strong></p>
+    <p class="subtitle">Copy a command, open PowerShell in your project folder, and paste it. GenieChatX saves your chats and closes so the agent can use the model. Coding agents can read and change files in that folder.</p>
+    <div class="agents-list" id="codingAgentsList"></div>
+  </dialog>
 
   <script>window.__GENIE_CHAT_X__ = /*__BOOTSTRAP_JSON__*/null;</script>
   <script type="module" src="/app.js"></script>

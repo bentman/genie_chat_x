@@ -52,6 +52,11 @@ class PullJobManager:
                         if proc.poll() is None:
                             _LOGGER.warning("Could not stop model pull process %s", proc.pid, exc_info=True)
 
+    def has_active(self) -> bool:
+        """Return True while any download or import is running."""
+        with self._lock:
+            return any(job.get("status") == "running" for job in self._jobs.values())
+
     def get_job(self, job_id: str) -> dict[str, object] | None:
         with self._lock:
             job = self._jobs.get(job_id)

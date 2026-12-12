@@ -114,6 +114,37 @@ Open **Search**. **Auto**, **DDGS**, and **Google** search work without configur
 
 For another provider, add a local SearXNG URL or a Tavily endpoint and API key.
 
+### Use a model with a coding agent
+
+If you have Claude Code, Codex CLI, Copilot CLI, or Antigravity CLI (`agy`) installed, it can run on your local model.
+
+In the app, select **Coding agents**, copy a command, and paste it into PowerShell in your project folder. GenieChatX saves your chats and closes first, so the agent can use the memory.
+
+Or use the terminal directly. Run this once, then open a new terminal:
+
+```powershell
+.\genie.cmd --install
+```
+
+After that, in any project folder:
+
+```powershell
+genie claude
+genie codex --model unsloth/Qwen3.5-4B-GGUF:Q4_0
+genie copilot -- -p "explain this project"
+```
+
+Everything after `--` goes to the agent. `genie --list` shows usable models, and `genie --uninstall` removes the command.
+
+* Settings apply to that session only; your usual agent setup is not changed.
+* Replies come only from the local model. The agent's own web tools and extensions may still go online. Copilot runs in its offline mode.
+* This applies only when you start the agent with `genie`. Typing `copilot` or `codex` on its own uses its usual cloud model.
+* `genie` gives the model hints, such as PowerShell equivalents for Linux commands, but never stops it or turns its tools off. Press Esc or Ctrl+C in the agent to stop a model that is stuck.
+* `genie` uses the most context the model supports that fits comfortably in free memory (GPU memory on NVIDIA). Use `--context 32768` to choose a size yourself; smaller uses less memory.
+* Agents need about 32,000 tokens of context or more, so Qualcomm AI Hub models (4,096) cannot be used.
+* Small models can be slow or make mistakes. Review changes before keeping them.
+* For Codex, ChatGPT account connectors are off, and so are plugins when the context is under 100,000 tokens. Add `-- -c features.apps=true -c features.plugins=true` to turn them on.
+
 ---
 
 ## 🛠️ Troubleshooting

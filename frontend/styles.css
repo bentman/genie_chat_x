@@ -864,3 +864,26 @@ th { color: var(--muted); font-weight: 600; font-size: 0.79rem; }
   flex-direction: column;
   gap: 8px;
 }
+
+.agents-dialog {
+  width: min(680px, calc(100vw - 32px));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.agents-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+.agents-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.agent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+.agent-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.agent-row code { font-size: 0.8rem; overflow-wrap: anywhere; user-select: all; }

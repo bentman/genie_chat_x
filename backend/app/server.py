@@ -8,7 +8,7 @@ import os
 import secrets
 import threading
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +26,7 @@ from app.api.chat import (
 )
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
+from app.api.launch import LaunchHelper, launch_commands
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -54,6 +55,7 @@ STATIC_ASSETS: dict[str, tuple[Path, str]] = {
     "/styles.css": (FRONTEND_DIR / "styles.css", "text/css; charset=utf-8"),
     "/app.js": (FRONTEND_DIR / "app.js", "application/javascript; charset=utf-8"),
     "/chat_ui.js": (FRONTEND_DIR / "chat_ui.js", "application/javascript; charset=utf-8"),
+    "/launch_ui.js": (FRONTEND_DIR / "launch_ui.js", "application/javascript; charset=utf-8"),
     "/message_rendering.js": (FRONTEND_DIR / "message_rendering.js", "application/javascript; charset=utf-8"),
     "/model_ui.js": (FRONTEND_DIR / "model_ui.js", "application/javascript; charset=utf-8"),
     "/search_ui.js": (FRONTEND_DIR / "search_ui.js", "application/javascript; charset=utf-8"),
@@ -73,6 +75,7 @@ class AppServices:
     session_token: str
     port: int
     shutdown_event: threading.Event
+    launch: LaunchHelper = field(default_factory=LaunchHelper)
 
     @property
     def environment(self) -> dict[str, object]:
@@ -159,6 +162,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
         "/styles.css": (frontend_dir / "styles.css", "text/css; charset=utf-8"),
         "/app.js": (frontend_dir / "app.js", "application/javascript; charset=utf-8"),
         "/chat_ui.js": (frontend_dir / "chat_ui.js", "application/javascript; charset=utf-8"),
+        "/launch_ui.js": (frontend_dir / "launch_ui.js", "application/javascript; charset=utf-8"),
         "/message_rendering.js": (frontend_dir / "message_rendering.js", "application/javascript; charset=utf-8"),
         "/model_ui.js": (frontend_dir / "model_ui.js", "application/javascript; charset=utf-8"),
         "/search_ui.js": (frontend_dir / "search_ui.js", "application/javascript; charset=utf-8"),
@@ -366,6 +370,16 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 self._send_json(HTTPStatus.OK, services.profiles.get_all())
                 return
 
+            if path == "/api/launch/commands":
+                model = (qs.get("model") or [""])[0]
+                self._send_json(HTTPStatus.OK, {"agents": launch_commands(model)})
+                return
+
+            if path == "/api/launch/wait":
+                window = (qs.get("window") or [""])[0]
+                self._send_json(HTTPStatus.OK, {"state": services.launch.wait(window)})
+                return
+
             if path == "/api/profiles/resolve":
                 model_id = (qs.get("model") or [""])[0]
                 if not model_id.strip():
@@ -531,6 +545,27 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     for failure in failures:
                         print(f"- {failure}")
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
+            if path in ("/api/launch/selection", "/api/launch/answer", "/api/launch/handoff"):
+                body = self._read_json_body(max_bytes=4_096)
+                if body is None:
+                    return
+                try:
+                    if path == "/api/launch/selection":
+                        services.launch.select_model(str(body.get("model") or ""))
+                    elif path == "/api/launch/answer":
+                        services.launch.answer(str(body.get("window") or ""), str(body.get("busy") or ""))
+                    else:
+                        status = services.launch.command(str(body.get("action") or ""))
+                        status["downloading"] = services.pulls.has_active()
+                        self._send_json(HTTPStatus.OK, status)
+                        return
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except OSError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if path == "/api/profiles":

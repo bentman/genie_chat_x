@@ -1,6 +1,7 @@
 import { createChatUi } from './chat_ui.js';
 import { createSearchUi } from './search_ui.js';
 import { createModelUi } from './model_ui.js';
+import { createLaunchUi } from './launch_ui.js';
 import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources } from './message_rendering.js';
 
 (() => {
@@ -1627,6 +1628,20 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       if (q) void sendChat({ promptText: q });
     });
   }
+
+  createLaunchUi({
+    apiJson,
+    modelSelect,
+    copyTextWithFeedback,
+    showNotice,
+    getBusyReason: () => {
+      if (abortController) return 'a reply is still being written.';
+      if (promptInput.value.trim() || attachments.length) return 'there is a message you have not sent.';
+      if (document.querySelector('.edit-prompt-wrap')) return 'a message is being edited.';
+      if (!profileEditorCard.classList.contains('hidden')) return 'model settings are open for editing.';
+      return '';
+    },
+  });
 
   async function loadProfilesSettings() {
     try {

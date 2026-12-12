@@ -1,0 +1,819 @@
+"""genie-launch tests. Every agent must pass the same scenarios through the same gateway.
+
+A scripted HTTP server stands in for the model; no model, agent, or user file is touched.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from agent_launch import cli, gateway as gateway_module
+from agent_launch.agents import AGENTS, Session, build_environment
+from agent_launch.app_handoff import close_app
+from agent_launch.coaching import note_repeats
+from agent_launch.common import AgentRequest, clean_schema, prepare_messages
+from agent_launch.engine import LocalModel
+from agent_launch.gateway import Gateway
+from agent_launch.install import edit_path
+from agent_launch.serving import Choice, LaunchError, ModelServer
+from app.api.geniex import GenieXManager
+from app.api.launch import AGENT_LABELS, LaunchHelper, launch_commands
+from app.runtimes import GenieXAdapter
+from app.server import create_http_server, create_services
+
+SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+
+def delta(**fields: object) -> dict[str, object]:
+    return {"choices": [{"index": 0, "delta": fields, "finish_reason": None}]}
+
+
+def finish(reason: str) -> dict[str, object]:
+    return {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+USAGE = {"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 20}}}
+TEXT_REPLY = [delta(content="Hel"), delta(content="lo"), finish("stop"), USAGE]
+TOOL_REPLY = [
+    delta(tool_calls=[{"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": '{"path":'}}]),
+    delta(tool_calls=[{"index": 0, "function": {"arguments": '"a.txt"}'}}]),
+    finish("tool_calls"),
+    USAGE,
+]
+
+
+class FakeModel:
+    """Scripted /v1/chat/completions server; each script entry answers one request."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+        self.script: list[object] = []
+        self.hung_up = threading.Event()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                fake.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                answer = fake.script.pop(0)
+                if isinstance(answer, tuple):
+                    self.send_response(answer[0])
+                    self.end_headers()
+                    self.wfile.write(json.dumps(answer[1]).encode())
+                    return
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for chunk in answer:
+                        if isinstance(chunk, float):
+                            time.sleep(chunk)
+                            continue
+                        self.wfile.write(b"data:" + json.dumps(chunk).encode() + b"\n\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                except OSError:
+                    fake.hung_up.set()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Wire:
+    """How one agent phrases the shared scenarios, and how its replies are read back."""
+
+    path = ""
+
+    def body(self, stream: bool = True, **extra: object) -> dict[str, object]:
+        raise NotImplementedError
+
+    def url(self, stream: bool) -> str:
+        return self.path
+
+    def read(self, events: list[dict[str, object]]) -> dict[str, object]:
+        """Return {"text", "thinking", "tool": (id, name, args) | None, "finish", "prompt", "error"}."""
+        raise NotImplementedError
+
+
+class ClaudeWire(Wire):
+    path = "/v1/messages?beta=true"
+
+    def body(self, stream: bool = True, **extra: object) -> dict[str, object]:
+        return {
+            "model": "x",
+            "max_tokens": 32000,
+            "stream": stream,
+            "thinking": {"type": "adaptive"},
+            "system": [{"type": "text", "text": "SYSTEM", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": "first"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "secret", "signature": "s"},
+                        {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "b"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "RESULT"}]},
+                        {"type": "text", "text": "next"},
+                    ],
+                },
+            ],
+            "tools": [
+                {"name": "read_file", "description": "Reads", "input_schema": SCHEMA},
+                {"type": "web_search_20250305", "name": "web_search"},
+            ],
+            **extra,
+        }
+
+    def read(self, events: list[dict[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {"text": "", "thinking": "", "tool": None, "finish": None, "prompt": None, "error": None}
+        block: dict = {}
+        raw = ""
+        for event in events:
+            kind = event["type"]
+            if kind == "content_block_start":
+                block, raw = event["content_block"], ""
+            elif kind == "content_block_delta":
+                d = event["delta"]
+                out["text"] += d.get("text", "")
+                out["thinking"] += d.get("thinking", "")
+                raw += d.get("partial_json", "")
+            elif kind == "content_block_stop" and block["type"] == "tool_use":
+                out["tool"] = (block["id"], block["name"], json.loads(raw))
+            elif kind == "message_delta":
+                usage = event["usage"]
+                out["finish"] = event["delta"]["stop_reason"]
+                out["prompt"] = usage["input_tokens"] + usage["cache_read_input_tokens"]
+            elif kind == "error":
+                out["error"] = event["error"]["message"]
+        return out
+
+
+class CodexWire(Wire):
+    path = "/v1/responses"
+
+    def body(self, stream: bool = True, **extra: object) -> dict[str, object]:
+        def message(role: str, kind: str, text: str) -> dict[str, object]:
+            return {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+        return {
+            "model": "x",
+            "stream": stream,
+            "instructions": "SYSTEM",
+            "input": [
+                message("user", "input_text", "first"),
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "secret"}]},
+                {"type": "function_call", "call_id": "t1", "name": "read_file", "arguments": '{"path":"b"}'},
+                {"type": "function_call_output", "call_id": "t1", "output": "RESULT"},
+                message("user", "input_text", "next"),
+                {"type": "something_new"},
+            ],
+            "tools": [
+                {"type": "function", "name": "read_file", "description": "Reads", "parameters": SCHEMA},
+                {"type": "web_search"},
+            ],
+            **extra,
+        }
+
+    def read(self, events: list[dict[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {"text": "", "thinking": "", "tool": None, "finish": None, "prompt": None, "error": None}
+        for event in events:
+            kind = event["type"]
+            if kind == "response.output_text.delta":
+                out["text"] += event["delta"]
+            elif kind == "response.reasoning_summary_text.delta":
+                out["thinking"] += event["delta"]
+            elif kind == "response.output_item.done" and event["item"]["type"] == "function_call":
+                item = event["item"]
+                out["tool"] = (item["call_id"], item["name"], json.loads(item["arguments"]))
+            elif kind == "response.completed":
+                out["finish"], out["prompt"] = "completed", event["response"]["usage"]["input_tokens"]
+            elif kind == "response.failed":
+                out["error"] = event["response"]["error"]["message"]
+        return out
+
+
+class CopilotWire(Wire):
+    path = "/v1/chat/completions"
+
+    def body(self, stream: bool = True, **extra: object) -> dict[str, object]:
+        call = {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"b"}'}}
+        return {
+            "model": "x",
+            "stream": stream,
+            "messages": [
+                {"role": "system", "content": "SYSTEM"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "t1", "content": "RESULT"},
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            ],
+            "tools": [{"type": "function", "function": {"name": "read_file", "description": "Reads", "parameters": SCHEMA}}],
+            **extra,
+        }
+
+    def read(self, events: list[dict[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {"text": "", "thinking": "", "tool": None, "finish": None, "prompt": None, "error": None}
+        for event in events:
+            if "error" in event:
+                out["error"] = event["error"]["message"]
+                continue
+            if event.get("usage"):
+                out["prompt"] = event["usage"]["prompt_tokens"]
+            for choice in event["choices"]:
+                d = choice["delta"]
+                out["text"] += d.get("content") or ""
+                out["thinking"] += d.get("reasoning_content") or ""
+                for call in d.get("tool_calls") or []:
+                    out["tool"] = (call["id"], call["function"]["name"], json.loads(call["function"]["arguments"]))
+                out["finish"] = choice["finish_reason"] or out["finish"]
+        return out
+
+
+class AgyWire(Wire):
+    def url(self, stream: bool) -> str:
+        return "/v1beta/models/any:" + ("streamGenerateContent?alt=sse" if stream else "generateContent")
+
+    def body(self, stream: bool = True, **extra: object) -> dict[str, object]:
+        return {
+            "systemInstruction": {"parts": [{"text": "SYSTEM"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "first"}]},
+                {
+                    "role": "model",
+                    "parts": [{"text": "secret", "thought": True}, {"functionCall": {"name": "read_file", "args": {"path": "b"}}}],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "RESULT"}}}]},
+                {"role": "user", "parts": [{"text": "next"}]},
+            ],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "read_file",
+                            "description": "Reads",
+                            "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}, "required": ["path"]},
+                        }
+                    ]
+                },
+                {"googleSearch": {}},
+            ],
+            **extra,
+        }
+
+    def read(self, events: list[dict[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {"text": "", "thinking": "", "tool": None, "finish": None, "prompt": None, "error": None}
+        for event in events:
+            if "error" in event:
+                out["error"] = event["error"]["message"]
+                continue
+            candidate = event["candidates"][0]
+            for part in candidate["content"]["parts"]:
+                if "functionCall" in part:
+                    call = part["functionCall"]
+                    out["tool"] = (call["id"], call["name"], call["args"])
+                else:
+                    out["thinking" if part.get("thought") else "text"] += part["text"]
+            out["finish"] = candidate.get("finishReason") or out["finish"]
+            if event.get("usageMetadata"):
+                out["prompt"] = event["usageMetadata"]["promptTokenCount"]
+        return out
+
+
+WIRES: dict[str, Wire] = {"claude": ClaudeWire(), "codex": CodexWire(), "copilot": CopilotWire(), "agy": AgyWire()}
+
+
+class GatewayTestCase(unittest.TestCase):
+    context = 32768
+
+    def setUp(self) -> None:
+        self.fake = FakeModel()
+        self.addCleanup(self.fake.close)
+        adapter = GenieXAdapter(manager=GenieXManager(base_url=self.fake.url))
+        self.enterContext(mock.patch.object(GenieXAdapter, "list_installed_models", return_value=[]))
+        self.gateway = Gateway(
+            LocalModel(
+                name="org/Model-GGUF:Q4_0",
+                context=self.context,
+                build_request=adapter.build_chat_request,
+                profile={"sampling": {"temperature": 0.1, "top_p": None}},
+                thinking=True,
+            )
+        )
+        self.gateway.start()
+        self.addCleanup(self.gateway.stop)
+
+    def post(self, path: str, body: dict[str, object], **headers: str) -> tuple[int, bytes]:
+        headers = {"Authorization": f"Bearer {self.gateway.key}", **headers}
+        request = urllib.request.Request(self.gateway.url + path, json.dumps(body).encode(), headers)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, exc.read()
+
+    def stream(self, wire: Wire, **extra: object) -> dict[str, object]:
+        status, raw = self.post(wire.url(True), wire.body(**extra))
+        self.assertEqual(status, 200, raw)
+        lines = [line[6:] for line in raw.decode().splitlines() if line.startswith("data: ")]
+        return wire.read([json.loads(line) for line in lines if line != "[DONE]"])
+
+    def each_agent(self):
+        self.assertEqual(set(WIRES), set(AGENTS))
+        for name, wire in WIRES.items():
+            with self.subTest(agent=name):
+                self.fake.requests.clear()
+                self.fake.script.clear()
+                yield name, wire
+
+
+class SharedAgentScenarios(GatewayTestCase):
+    def test_text_reply_and_identical_upstream_history(self) -> None:
+        for _, wire in self.each_agent():
+            self.fake.script = [TEXT_REPLY]
+            reply = self.stream(wire)
+            self.assertEqual((reply["text"], reply["tool"], reply["prompt"]), ("Hello", None, 50))
+            self.assertIn(reply["finish"], ("end_turn", "completed", "stop", "STOP"))
+
+            sent = self.fake.requests[0]
+            self.assertEqual([m["role"] for m in sent["messages"]], ["system", "user", "assistant", "tool", "user"])
+            system, _, assistant, result, last = sent["messages"]
+            self.assertEqual((system["content"], result["content"], last["content"]), ("SYSTEM", "RESULT", "next"))
+            self.assertEqual(assistant["tool_calls"][0]["id"], result["tool_call_id"])
+            self.assertEqual(json.loads(assistant["tool_calls"][0]["function"]["arguments"]), {"path": "b"})
+            self.assertEqual([t["function"]["name"] for t in sent["tools"]], ["read_file"])
+            self.assertEqual(sent["tools"][0]["function"]["parameters"], SCHEMA)
+            self.assertNotIn("secret", json.dumps(sent))
+            self.assertEqual((sent["nctx"], sent["temperature"]), (self.context, 0.1))
+            self.assertLess(sent["max_tokens"], self.context)
+
+    def test_tool_call(self) -> None:
+        for _, wire in self.each_agent():
+            self.fake.script = [TOOL_REPLY]
+            self.assertEqual(self.stream(wire)["tool"], ("call_1", "read_file", {"path": "a.txt"}))
+
+    def test_thinking_is_kept_apart_from_the_answer(self) -> None:
+        for _, wire in self.each_agent():
+            for script in (
+                [delta(reasoning_content="hmm"), delta(content="ok"), finish("stop")],
+                [delta(content="<thi"), delta(content="nk>hmm</think>ok"), finish("stop")],
+            ):
+                self.fake.script = [script]
+                reply = self.stream(wire)
+                self.assertEqual((reply["thinking"], reply["text"]), ("hmm", "ok"))
+
+    def test_non_streaming_reply(self) -> None:
+        for _, wire in self.each_agent():
+            self.fake.script = [TOOL_REPLY]
+            status, raw = self.post(wire.url(False), wire.body(stream=False))
+            self.assertEqual(status, 200)
+            self.assertIn("a.txt", raw.decode())
+            self.assertIn("read_file", raw.decode())
+
+    def test_model_errors_are_reported_not_retried(self) -> None:
+        for _, wire in self.each_agent():
+            self.fake.script = [(500, {"error": "boom"})]
+            status, raw = self.post(wire.url(True), wire.body())
+            self.assertEqual(status, 400)
+            self.assertIn("boom", raw.decode())
+            self.assertEqual(len(self.fake.requests), 1)
+
+            self.fake.script = [[delta(content="par"), {"error": {"message": "broke"}}]]
+            reply = self.stream(wire)
+            self.assertEqual(reply["text"], "par")
+            self.assertIn("broke", reply["error"])
+
+            self.fake.script = [[delta(content="cut")]]
+            self.assertIn("before finishing", self.stream(wire)["error"])
+
+    def test_context_overflow_uses_the_wording_each_agent_compacts_on(self) -> None:
+        wording = {
+            "claude": "prompt is too long",
+            "codex": "context_length_exceeded",
+            "copilot": "context_length_exceeded",
+            "agy": "exceeds the maximum number of tokens",
+        }
+        for name, wire in self.each_agent():
+            # Reported by the model server (GenieX's own wording)...
+            self.fake.script = [[{"code": -200103, "error": "SDKError(Input prompt too long)"}]]
+            status, raw = self.post(wire.url(True), wire.body())
+            self.assertEqual(status, 200 if name == "codex" else 400)
+            self.assertIn(wording[name], raw.decode())
+            # ...and caught before it is even sent.
+            with mock.patch.object(self.gateway.engine.model, "context", 300):
+                status, raw = self.post(wire.url(True), wire.body())
+            self.assertIn(wording[name], raw.decode())
+            self.assertEqual(len(self.fake.requests), 1)
+
+    def test_slow_replies_keep_the_connection_alive(self) -> None:
+        with mock.patch.object(gateway_module, "PING_SECONDS", 0.05):
+            for _, wire in self.each_agent():
+                self.fake.script = [[0.3, *TEXT_REPLY]]
+                status, raw = self.post(wire.url(True), wire.body())
+                self.assertEqual(status, 200)
+                self.fake.script = [[0.3, *TEXT_REPLY]]
+                self.assertEqual(self.stream(wire)["text"], "Hello")
+                self.assertGreater(len(raw.split(b"\n\n")), 5)
+
+    def test_hanging_up_stops_the_model(self) -> None:
+        with mock.patch.object(gateway_module, "PING_SECONDS", 0.05):
+            for _, wire in self.each_agent():
+                self.fake.hung_up.clear()
+                self.fake.script = [[delta(content="x"), *([0.02, delta(content="y")] * 400)], TEXT_REPLY]
+                request = urllib.request.Request(
+                    self.gateway.url + wire.url(True),
+                    json.dumps(wire.body()).encode(),
+                    {"x-api-key": self.gateway.key},
+                )
+                response = urllib.request.urlopen(request, timeout=20)
+                response.readline()
+                response.close()
+                self.assertTrue(self.fake.hung_up.wait(5))
+                self.assertEqual(self.stream(wire)["text"], "Hello")  # the next turn is not blocked
+
+    def test_half_a_tool_call_never_runs(self) -> None:
+        for _, wire in self.each_agent():
+            self.fake.script = [[TOOL_REPLY[0], finish("length")]]
+            reply = self.stream(wire)
+            self.assertIsNone(reply["tool"])
+            self.assertTrue(reply["finish"] in ("max_tokens", "length", "MAX_TOKENS") or "cut off" in reply["text"])
+
+
+    def test_repeated_calls_get_a_hint_and_tools_stay_available(self) -> None:
+        def repeated(name: str, wire: Wire, times: int) -> dict[str, object]:
+            body = wire.body()
+            key = {"codex": "input", "agy": "contents"}.get(name, "messages")
+            start, stop = {"claude": (1, 3), "codex": (2, 4), "copilot": (2, 4), "agy": (1, 3)}[name]
+            history = body[key]
+            if name == "claude":
+                history[2]["content"].pop()  # the user's follow-up question
+            return {key: history[: 2 if name == "copilot" else 1] + history[start:stop] * times}
+
+        for name, wire in self.each_agent():
+            sent = []
+            for times in (1, 2, 12):
+                self.fake.script = [TEXT_REPLY]
+                self.assertEqual(self.stream(wire, **repeated(name, wire, times))["text"], "Hello")
+                sent.append(self.fake.requests[-1])
+            results = [[m["content"] for m in r["messages"] if m["role"] == "tool"] for r in sent]
+            self.assertEqual(results[0], ["RESULT"])
+            self.assertIn("already gave this same result", results[1][1])
+            self.assertEqual(results[2][:2], results[1])  # earlier turns never change
+            self.assertEqual(sent[2]["tools"], sent[0]["tools"])
+
+
+class GatewayDetails(GatewayTestCase):
+    def test_only_real_repeats_count(self) -> None:
+        def noted(*steps: tuple[str, str] | str, tool: str = "run") -> bool:
+            messages: list[dict[str, object]] = []
+            for number, step in enumerate(steps):
+                if isinstance(step, str):
+                    messages.append({"role": "user", "content": step})
+                    continue
+                call = {"id": f"c{number}", "function": {"name": tool, "arguments": step[0]}}
+                messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+                messages.append({"role": "tool", "tool_call_id": f"c{number}", "content": step[1]})
+            note_repeats(messages)
+            return "already gave this same result" in str(messages[-1]["content"])
+
+        timed = [("a", f"Chunk ID: {i}f Wall time: 0.{i} seconds failed") for i in range(5)]
+        self.assertTrue(noted(*timed))
+        self.assertTrue(noted(timed[0], "[System note]\nhurry", timed[1]))
+        self.assertFalse(noted(timed[0], "please try again", timed[1]))
+        self.assertFalse(noted(*[("a", f"{i} tests failed") for i in range(5)]))
+        self.assertFalse(noted(*timed, tool="write_stdin"))
+
+    def test_powershell_note_is_only_for_agents_without_bash(self) -> None:
+        def tool(name: str, argument: str) -> dict[str, object]:
+            return {"type": "function", "function": {"name": name, "parameters": {"properties": {argument: {}}}}}
+
+        shell, bash = tool("run", "CommandLine"), tool("Bash", "command")
+        for tools, expected in (([shell], True), ([shell, bash], False), ([tool("read_file", "path")], False)):
+            self.fake.script = [TEXT_REPLY]
+            self.stream(WIRES["copilot"], tools=tools)
+            self.assertEqual("Get-ChildItem" in self.fake.requests[-1]["messages"][0]["content"], expected)
+
+    def test_only_this_session_may_connect(self) -> None:
+        body = ClaudeWire().body()
+        self.assertEqual(self.post("/v1/messages", body, Authorization="Bearer wrong")[0], 401)
+        self.assertEqual(self.post("/v1/messages", body, Origin="https://example.com")[0], 403)
+        self.assertEqual(self.post("/v1/messages", body, Host="example.com")[0], 403)
+        self.assertEqual(self.fake.requests, [])
+        self.assertEqual(self.post("/v1/unknown", body)[0], 404)
+        self.assertEqual(self.post("/v1/messages", {"messages": "nonsense"})[0], 400)
+
+    def test_rejected_settings_are_retried_more_simply(self) -> None:
+        self.fake.script = [(400, {"error": "unknown parameter"}), TEXT_REPLY]
+        self.assertEqual(self.stream(ClaudeWire())["text"], "Hello")
+        self.assertEqual(len(self.fake.requests), 2)
+
+    def test_codex_custom_namespaced_and_late_tools(self) -> None:
+        body = CodexWire().body()
+        body["tools"] = [{"type": "custom", "name": "apply_patch", "description": "Patch", "format": {"definition": "GRAMMAR"}}]
+        body["input"].append(
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [{"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "run", "parameters": SCHEMA}]}],
+            }
+        )
+        calls = [
+            {"index": 0, "id": "c1", "function": {"name": "apply_patch", "arguments": '{"input":"*** Begin"}'}},
+            {"index": 1, "id": "c2", "function": {"name": "functions__run", "arguments": "{}"}},
+        ]
+        self.fake.script = [[delta(tool_calls=calls), finish("tool_calls")]]
+        _, raw = self.post("/v1/responses", body)
+        self.assertIn("GRAMMAR", json.dumps(self.fake.requests[0]["tools"]))
+        events = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: ")]
+        custom, namespaced = events[-1]["response"]["output"]
+        self.assertEqual((custom["type"], custom["name"], custom["input"]), ("custom_tool_call", "apply_patch", "*** Begin"))
+        self.assertEqual((namespaced["namespace"], namespaced["name"]), ("functions", "run"))
+
+    def test_long_tool_descriptions_are_shortened_only_when_space_is_tight(self) -> None:
+        words = "word " * 12000
+        schema = {"type": "object", "properties": {"description": {"type": "string", "description": words}}}
+        for _, wire in self.each_agent():
+            body = wire.body()
+            tool = body["tools"][0]
+            tool = tool.get("function") or (tool.get("functionDeclarations") or [tool])[0]
+            tool["description"] = words
+            tool["input_schema" if "input_schema" in tool else "parameters"] = schema
+            self.fake.script = [TEXT_REPLY, TEXT_REPLY]
+            self.stream(wire, tools=body["tools"])
+            with mock.patch.object(self.gateway.engine.model, "context", 1_000_000):
+                self.stream(wire, tools=body["tools"])
+            slim, full = (r["tools"][0]["function"] for r in self.fake.requests)
+            self.assertLess(len(json.dumps(slim)), 1500)
+            self.assertEqual((slim["name"], list(slim["parameters"]["properties"])), ("read_file", ["description"]))
+            self.assertEqual(full["description"], words)
+
+    def test_token_counting(self) -> None:
+        for path, field in (("/v1/messages/count_tokens", "input_tokens"), ("/v1beta/models/m:countTokens", "totalTokens")):
+            wire = ClaudeWire() if "messages" in path else AgyWire()
+            status, raw = self.post(path, wire.body())
+            self.assertEqual(status, 200)
+            self.assertGreater(json.loads(raw)[field], 10)
+
+    def test_messages_are_arranged_for_local_templates(self) -> None:
+        picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+        request = AgentRequest(
+            messages=[
+                {"role": "system", "content": "a"},
+                {"role": "system", "content": "b"},
+                {"role": "user", "content": "one"},
+                {"role": "system", "content": "late"},
+                {"role": "user", "content": [picture]},
+                {"role": "tool", "tool_call_id": "lost", "content": "orphan"},
+            ]
+        )
+        blind = prepare_messages(request, vision=False)
+        self.assertEqual([m["role"] for m in blind], ["system", "user"])
+        self.assertEqual(blind[0]["content"], "a\n\nb")
+        for expected in ("one", "late", "cannot view images", "orphan"):
+            self.assertIn(expected, blind[1]["content"])
+        self.assertIn(picture, prepare_messages(request, vision=True)[1]["content"])
+
+    def test_schema_cleaning_keeps_properties_named_like_keywords(self) -> None:
+        schema = {"type": "OBJECT", "$schema": "x", "properties": {"pattern": {"type": "STRING", "pattern": "a+"}}}
+        self.assertEqual(clean_schema(schema), {"type": "object", "properties": {"pattern": {"type": "string"}}})
+
+
+class RecipeAndCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_every_recipe_is_session_only_and_keeps_the_key_off_the_command_line(self) -> None:
+        self.assertEqual(set(AGENTS), set(AGENT_LABELS))
+        session = Session("http://127.0.0.1:5", "genie-KEY", 32768, "m", self.folder)
+        inherited = {
+            "PATH": "p", "ANTHROPIC_API_KEY": "real", "CLAUDE_CODE_USE_BEDROCK": "1",
+            "COPILOT_PROVIDER_BASE_URL": "https://cloud", "GEMINI_API_KEY": "real",
+        }
+        for agent in AGENTS.values():
+            with self.subTest(agent=agent.id):
+                launch = agent.recipe(session)
+                env = build_environment(launch, inherited)
+                written = "".join(f.read_text(encoding="utf-8") for f in self.folder.iterdir())
+                everything = " ".join(launch.args) + json.dumps(launch.env) + written
+                self.assertNotIn("genie-KEY", " ".join(launch.args))
+                self.assertIn("genie-KEY", everything)
+                self.assertIn("http://127.0.0.1:5", everything)
+                self.assertEqual(env["PATH"], "p")
+        claude = build_environment(AGENTS["claude"].recipe(session), inherited)
+        self.assertFalse({"ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"} & set(claude))
+        self.assertNotIn("COPILOT_PROVIDER_BASE_URL", build_environment(AGENTS["copilot"].recipe(session), inherited))
+        self.assertEqual(build_environment(AGENTS["copilot"].recipe(session), inherited)["COPILOT_OFFLINE"], "true")
+        self.assertEqual(build_environment(AGENTS["agy"].recipe(session), inherited)["GEMINI_API_KEY"], "genie-KEY")
+
+    def test_agent_defaults_are_scaled_down_only_for_a_small_context(self) -> None:
+        for context, scaled in ((32768, True), (200_000, False)):
+            session = Session("http://127.0.0.1:5", "k", context, "m", self.folder)
+            AGENTS["claude"].recipe(session)
+            claude = (self.folder / "claude.settings.json").read_text(encoding="utf-8")
+            self.assertEqual("FILE_READ_MAX" in claude, scaled)
+            self.assertEqual("features.plugins=false" in AGENTS["codex"].recipe(session).args, scaled)
+
+    def test_codex_skips_only_servers_whose_program_is_gone(self) -> None:
+        config = {"gone": str(self.folder / "gone.exe"), "works": sys.executable, "on_path": "node"}
+        text = "".join(f"[mcp_servers.{name}]\ncommand = '{command}'\n" for name, command in config.items())
+        (self.folder / "config.toml").write_text(text, encoding="utf-8")
+        with mock.patch.dict("os.environ", {"CODEX_HOME": str(self.folder)}):
+            args = AGENTS["codex"].recipe(Session("http://127.0.0.1:5", "k", 32768, "m", self.folder)).args
+        self.assertEqual([a for a in args if a.startswith("mcp_servers")], ["mcp_servers.gone.enabled=false"])
+
+    @unittest.skipUnless(sys.platform == "win32", "relies on Windows file locking")
+    def test_leftover_folders_are_removed_unless_in_use(self) -> None:
+        for name in ("genie-launch-old", "genie-launch-live", "genie-launch-starting", "other"):
+            (self.folder / name).mkdir()
+        (self.folder / "genie-launch-old" / cli.IN_USE).touch()
+        with open(self.folder / "genie-launch-live" / cli.IN_USE, "w", encoding="utf-8"):
+            cli.clear_old_folders(self.folder)
+            left = sorted(f.name for f in self.folder.iterdir())
+        self.assertEqual(left, ["genie-launch-live", "genie-launch-starting", "other"])
+
+    def test_command_line(self) -> None:
+        args, passed = cli.parse_args(["codex", "qwen", "--context", "16384", "--no-think", "--", "exec", "--model", "x"])
+        self.assertEqual((args.agent, args.model, args.context, args.think), ("codex", "qwen", 16384, False))
+        self.assertEqual(passed, ["exec", "--model", "x"])
+
+    def test_model_choice(self) -> None:
+        small = Choice("org/Small-GGUF:Q4_0", {"runtime": "llama_cpp"})
+        large = Choice("org/Large-GGUF:Q4_0", {"runtime": "llama_cpp"})
+        hub = Choice("qualcomm/Tiny:W4A16", {"runtime": "qairt"})
+        choices = [small, large, hub]
+        self.assertIs(cli.choose_model("large", None, choices), large)
+        self.assertIs(cli.choose_model("ORG/small-gguf", None, choices), small)
+        self.assertIs(cli.choose_model(None, large.id, choices), large)
+        self.assertIs(cli.choose_model(None, "removed", [small, hub]), small)
+        with mock.patch.object(cli, "interactive", return_value=False):
+            for wanted, models in (("tiny", choices), ("gguf", choices), ("nope", choices), (None, choices), (None, [hub])):
+                with self.subTest(wanted=wanted), self.assertRaises(LaunchError):
+                    cli.choose_model(wanted, None, models)
+
+    def test_context_fits_memory_and_model(self) -> None:
+        registry = mock.Mock(environment={"gpus": []})
+        registry.get_active.return_value = mock.Mock(runtime_id="geniex")
+        server = ModelServer(registry=registry, profiles=mock.Mock())
+        self.addCleanup(server.stop)
+        choice = Choice("org/M-8B-GGUF:Q4_0", {"name": "org/M-8B-GGUF"})
+        gib = 1024**3
+
+        def pick(free: float, limit: int | None, requested: int | None = None) -> tuple[int, list[str]]:
+            memory = {"availBytes": int(free * gib), "totalBytes": 64 * gib}
+            with (
+                mock.patch("agent_launch.serving.get_memory_info", return_value=memory),
+                mock.patch.object(server, "_model_facts", return_value=(5 * gib, {"contextLength": limit})),
+            ):
+                return server.pick_context(choice, {}, requested)
+
+        self.assertEqual(pick(60, 262144), (262144, []))
+        self.assertEqual(pick(60, 200_000), (200_000, []))
+        self.assertEqual(pick(60, None), (65536, []))
+        self.assertEqual(pick(24, 262144), (65536, []))
+        self.assertEqual(pick(60, 40960), (40960, []))
+        tight, warnings = pick(6, 262144)
+        self.assertEqual((tight, len(warnings)), (16384, 1))
+        self.assertEqual(pick(6, 262144, 65536), (65536, []))
+        self.assertEqual(pick(60, 32768, 65536)[0], 32768)
+        with self.assertRaises(LaunchError):
+            pick(60, 8192)
+
+        # On NVIDIA, the GPU's free memory decides, however much system memory there is.
+        server.is_geniex, server.adapter.runtime_id = False, "llama-cuda"
+        for vram, expected in ((8, 32768), (12, 49152), (24, 131072)):
+            registry.environment["gpus"] = [{"vendor": "nvidia", "totalVramBytes": vram * gib, "freeVramBytes": vram * gib}]
+            self.assertEqual(pick(60, 262144)[0], expected, vram)
+
+    def test_path_edit_only_touches_our_folder(self) -> None:
+        added = edit_path(r"C:\A;;%X%\b", r"C:\G\bin", add=True)
+        self.assertEqual(added, r"C:\A;;%X%\b;C:\G\bin")
+        self.assertEqual(edit_path(added, "c:\\g\\BIN\\", add=True), added)
+        self.assertEqual(edit_path(added, r"C:\G\bin", add=False), r"C:\A;;%X%\b")
+
+    def test_app_commands_are_safe_to_paste(self) -> None:
+        with mock.patch("app.api.launch.shutil.which", return_value=None):
+            commands = launch_commands("org/it's $(x)")
+        self.assertEqual([c["id"] for c in commands], list(AGENTS))
+        self.assertTrue(commands[0]["command"].endswith("genie.cmd' claude --model 'org/it''s $(x)'"))
+
+
+class HandOverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        services = create_services(
+            port=0,
+            conversations_path=folder / "c.json",
+            search_config_path=folder / "s.json",
+            runtime_config_path=folder / "r.json",
+            gguf_catalog_path=folder / "g.json",
+            model_profiles_path=folder / "p.json",
+            hf_cache_dir=folder / "hf",
+            geniex_base_url="http://127.0.0.1:9",
+            llama_base_url="http://127.0.0.1:9",
+            env_report={"os": {"nativeArch": "arm64"}, "runtimes": {}, "recommendation": {}},
+        )
+        services.launch = LaunchHelper(folder / "launch.json")
+        self.server, self.services = create_http_server(port=0, services=services)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def window(self, name: str, busy: str, seen: list[str]) -> threading.Thread:
+        def run() -> None:
+            while True:
+                state = self.services.launch.wait(name, 10)
+                seen.append(state)
+                if state != "asking":
+                    return
+                self.services.launch.answer(name, busy)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        while not self.services.launch._windows.get(name, {}).get("waiting"):
+            time.sleep(0.01)
+        return thread
+
+    def close(self, confirm: bool = False) -> None:
+        # Once the test server stops answering, the app counts as closed.
+        shutdown = self.server.shutdown
+
+        def stop() -> None:
+            shutdown()
+            self.server.socket.close()
+
+        with mock.patch.object(self.server, "shutdown", stop):
+            close_app(self.server.server_port, confirm=lambda _: confirm, say=lambda _: None)
+
+    def test_idle_windows_close_then_the_app_quits(self) -> None:
+        seen: list[str] = []
+        windows = [self.window("a", "", seen), self.window("b", "", seen)]
+        self.close()
+        for thread in windows:
+            thread.join(5)
+        self.assertEqual(sorted(seen), ["asking", "asking", "closing", "closing"])
+        self.assertTrue(self.services.shutdown_event.is_set())
+
+    def test_anything_unfinished_keeps_the_app_open(self) -> None:
+        self.window("a", "", [])
+        self.window("b", "a reply is still being written.", [])
+        with self.assertRaisesRegex(LaunchError, "still being written"):
+            self.close()
+        self.assertFalse(self.services.shutdown_event.is_set())
+        self.assertEqual(self.services.launch._state, "idle")
+
+    def test_download_or_refusal_keeps_the_app_open(self) -> None:
+        with mock.patch.object(self.services.pulls, "has_active", return_value=True):
+            with self.assertRaisesRegex(LaunchError, "downloading"):
+                self.close(confirm=True)
+        with self.assertRaisesRegex(LaunchError, "left running"):
+            self.close(confirm=False)
+        self.assertFalse(self.services.shutdown_event.is_set())
+
+    def test_selection_is_remembered_and_routes_need_the_token(self) -> None:
+        self.assertIsNone(self.services.launch.selected_model())
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        for path in ("/api/launch/commands", "/api/launch/wait?window=x"):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + path, timeout=5)
+            caught.exception.close()
+            self.assertEqual(caught.exception.code, 401)
+        request = urllib.request.Request(
+            f"{base}/api/launch/selection", b'{"model": "org/M:Q4"}', {"X-Session-Token": self.services.session_token}
+        )
+        urllib.request.urlopen(request, timeout=5).close()
+        self.assertEqual(self.services.launch.selected_model(), "org/M:Q4")
+
+
+if __name__ == "__main__":
+    unittest.main()
