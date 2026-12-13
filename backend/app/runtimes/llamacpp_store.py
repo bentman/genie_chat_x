@@ -119,14 +119,27 @@ def _read_gguf_int_array(fh: Any, *, file_size: int | None = None) -> list[int] 
     return list(struct.unpack(f"<{count}{fmt}", raw))
 
 
+_GGUF_META_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_GGUF_META_LOCK = threading.Lock()
+
+
 def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
     """Read basic architecture, block count, KV heads, and context length from a GGUF header."""
     target = Path(path)
+    try:
+        st = target.stat()
+    except OSError:
+        return {}
     if not target.is_file():
         return {}
+    cache_key = (str(target.resolve()), st.st_mtime_ns, st.st_size)
+    with _GGUF_META_LOCK:
+        cached = _GGUF_META_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
     raw_meta: dict[str, Any] = {}
     try:
-        file_size = target.stat().st_size
+        file_size = st.st_size
         with target.open("rb") as fh:
             magic = fh.read(4)
             if magic != b"GGUF":
@@ -202,6 +215,10 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                     out["attentionLayers"] = len(attention)
             elif isinstance(val, int) and val > 0:
                 out[field] = val
+    with _GGUF_META_LOCK:
+        if len(_GGUF_META_CACHE) >= 512:
+            _GGUF_META_CACHE.clear()
+        _GGUF_META_CACHE[cache_key] = dict(out)
     return out
 
 _CACHE_LIST_RE = re.compile(r"^\s*\d+\.\s+(\S+)\s*$")

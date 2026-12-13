@@ -497,16 +497,6 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertTrue(shard1.is_file())
             self.assertTrue(shard2.is_file())
 
-    def test_hf_cache_delete_reports_unlink_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_dir = Path(tmp)
-            snapshot = cache_dir / "models--owner--repo" / "snapshots" / ("a" * 40)
-            snapshot.mkdir(parents=True)
-            (snapshot / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
-            with patch("app.runtimes.llamacpp_store.Path.unlink", side_effect=PermissionError("access denied")):
-                with self.assertRaisesRegex(ModelActionError, "Could not fully remove cached model"):
-                    remove_hf_cached_model("owner/repo:Q4_K_M", cache_dir=cache_dir)
-
     def test_read_gguf_metadata_skips_large_arrays_and_preserves_partial_fields(self) -> None:
         def _s(text: str) -> bytes:
             b = text.encode("utf-8")

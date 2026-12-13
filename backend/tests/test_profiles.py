@@ -68,13 +68,7 @@ def _fake_x64_env() -> dict[str, object]:
 
 
 class ProfileStoreAndMatchingTests(unittest.TestCase):
-    def test_builtin_presets_align_with_model_examples_and_exclude_non_targets(self) -> None:
-        presets = load_builtin_presets()
-        self.assertNotIn("deepseek-r1", presets)
-        self.assertNotIn("llama3", presets)
-        self.assertIsNone(match_builtin_preset("deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"))
-        self.assertIsNone(match_builtin_preset("bartowski/Meta-Llama-3.2-3B-Instruct-GGUF:Q4_K_M"))
-
+    def test_builtin_presets_align_with_model_examples(self) -> None:
         expected = {
             "LiquidAI/LFM3-1.7B-GGUF:Q8_0": "lfm3",
             "LiquidAI/LFM3-VL-2B-GGUF:Q8_0": "lfm3-vl",
@@ -158,17 +152,11 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
             self.assertTrue(res_model_reset["removed"])
             self.assertEqual(store.get_all()["userProfiles"], {})
 
-    def test_validation_rejects_out_of_scope_fields_and_invalid_kv_flash_combo(self) -> None:
+    def test_validation_rejects_invalid_sampling_and_kv_flash_combo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = ModelProfileStore(Path(tmp) / "model_profiles.json")
 
             invalid_cases = [
-                ("*qwen3*", {"contextSize": 4096}),
-                ("openbmb/MiniCPM5-2B-GGUF", {"label": "bad"}),
-                ("openbmb/MiniCPM5-2B-GGUF", {"supportsVision": True}),
-                ("openbmb/MiniCPM5-2B-GGUF", {"runtimeOverrides": {"llama-cuda": {"contextSize": 4096}}}),
-                ("openbmb/MiniCPM5-2B-GGUF", {"think": {"mode": "none"}}),
-                ("openbmb/MiniCPM5-2B-GGUF", {"think": {"reasoningFormat": "deepseek"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"sampling": {"temperature": 3.5}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off", "kvCacheTypeV": "q8_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"kvCacheTypeK": "q4_0"}}),

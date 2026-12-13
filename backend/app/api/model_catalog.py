@@ -14,6 +14,7 @@ from typing import Callable
 
 from app.api.geniex import find_geniex_binary, get_memory_info
 from app.api.model_support import ModelActionError, _ANSI_RE, _resolve_hf_token
+from app.environment_hardware import probe_nvidia_free_vram as _probe_live_nvidia_free_vram
 
 _HF_API_BASE = "https://huggingface.co/api"
 
@@ -426,31 +427,6 @@ def fetch_model_shape(repo_id: str, card_data: object) -> dict[str, int] | None:
         if shape:
             return shape
     return None
-
-def _probe_live_nvidia_free_vram() -> int | None:
-    """Return current free VRAM in bytes for GPU[0] via nvidia-smi, or None if unavailable."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1.5,
-            creationflags=flags,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    first = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
-    try:
-        mib = int(float(first))
-    except ValueError:
-        return None
-    return mib * 1024 * 1024 if mib > 0 else None
 
 TIGHT_FIT_LIMIT = 32_768  # a tight or partly offloaded fit is worth it up to here, not beyond
 

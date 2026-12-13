@@ -291,71 +291,18 @@ def detect_cpu_info(os_info: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
-def _normalize_gpu_vendor(text: str | None) -> str:
-    from app.environment_hardware import _normalize_gpu_vendor as normalize
-
-    return normalize(text)
-
-
-def _infer_compute_cap_from_name(name: str) -> str | None:
-    from app.environment_hardware import _infer_compute_cap_from_name as infer
-
-    return infer(name)
-
-
-def _probe_nvidia_smi() -> tuple[list[dict[str, Any]], str | None]:
-    from app.environment_hardware import _probe_nvidia_smi as probe
-
-    return probe()
-
-
-def _probe_display_adapters_registry() -> list[dict[str, Any]]:
-    from app.environment_hardware import _probe_display_adapters_registry as probe
-
-    return probe()
-
-
-def _probe_display_adapters_wmi() -> list[dict[str, Any]]:
-    from app.environment_hardware import _probe_display_adapters_wmi as probe
-
-    return probe()
-
-
-def detect_gpus() -> list[dict[str, Any]]:
-    from app.environment_hardware import detect_gpus as detect
-
-    return detect()
-
-
-def evaluate_nvidia_cuda_compatibility(
-    gpu: dict[str, Any],
-    binary_cuda: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    from app.environment_hardware import evaluate_nvidia_cuda_compatibility as evaluate
-
-    return evaluate(gpu, binary_cuda)
-
-
-def _probe_pnp_qualcomm() -> bool:
-    from app.environment_hardware import _probe_pnp_qualcomm as probe
-
-    return probe()
-
-
-def _probe_http_models(base_url: str, timeout: float = 0.8) -> tuple[bool, list[str]]:
-    from app.environment_hardware import _probe_http_models as probe
-
-    return probe(base_url, timeout)
-
-
-def detect_qualcomm_and_geniex(
-    os_info: dict[str, Any],
-    cpu_info: dict[str, Any],
-    gpus: list[dict[str, Any]],
-) -> dict[str, Any]:
-    from app.environment_hardware import detect_qualcomm_and_geniex as detect
-
-    return detect(os_info, cpu_info, gpus)
+from app.environment_hardware import (  # noqa: E402
+    _infer_compute_cap_from_name,
+    _normalize_gpu_vendor,
+    _probe_display_adapters_registry,
+    _probe_display_adapters_wmi,
+    _probe_http_models,
+    _probe_nvidia_smi,
+    _probe_pnp_qualcomm,
+    detect_gpus,
+    detect_qualcomm_and_geniex,
+    evaluate_nvidia_cuda_compatibility,
+)
 
 
 def llama_server_command_prefix(path: str | Path) -> list[str]:
@@ -368,91 +315,20 @@ def llama_download_command_prefix(path: str | Path) -> list[str]:
     return [str(Path(path)), "download"]
 
 
-def detect_cuda_toolkit() -> dict[str, Any]:
-    from app.environment_runtime import detect_cuda_toolkit as detect
-
-    return detect()
-
-
-def build_cuda_subprocess_env(cuda_toolkit: dict[str, Any] | None) -> dict[str, str] | None:
-    from app.environment_runtime import build_cuda_subprocess_env as build
-
-    return build(cuda_toolkit)
-
-
-def find_llama_binary(custom_path: str | None = None, repo_root: Path | None = None) -> str | None:
-    from app.environment_runtime import find_llama_binary as find
-
-    return find(custom_path, repo_root)
-
-
-def inspect_llama_binary(
-    path: str | Path,
-    *,
-    cuda_toolkit: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    from app.environment_runtime import inspect_llama_binary as inspect
-
-    return inspect(path, cuda_toolkit=cuda_toolkit)
-
-
-def detect_llama_runtimes(
-    repo_root: Path,
-    os_info: dict[str, Any],
-    gpus: list[dict[str, Any]],
-    *,
-    custom_path: str | None = None,
-    llama_base_url: str | None = None,
-    cuda_toolkit: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    from app.environment_runtime import detect_llama_runtimes as detect
-
-    return detect(
-        repo_root,
-        os_info,
-        gpus,
-        custom_path=custom_path,
-        llama_base_url=llama_base_url,
-        cuda_toolkit=cuda_toolkit,
-    )
-
-
-def _read_dist_version(site_packages: Path, package_name: str) -> str | None:
-    from app.environment_python import _read_dist_version as read
-
-    return read(site_packages, package_name)
-
-
-def _parse_pyvenv_cfg(cfg_path: Path) -> dict[str, str]:
-    from app.environment_python import _parse_pyvenv_cfg as parse
-
-    return parse(cfg_path)
-
-
-def _discover_python_interpreters() -> list[dict[str, Any]]:
-    from app.environment_python import _discover_python_interpreters as discover
-
-    return discover()
-
-
-def select_recommended_python(
-    interpreters: list[dict[str, Any]],
-    native_arch: str,
-) -> dict[str, Any] | None:
-    from app.environment_python import select_recommended_python as select
-
-    return select(interpreters, native_arch)
-
-
-def detect_python_and_venv(
-    repo_root: Path,
-    os_info: dict[str, Any],
-    *,
-    required_packages: tuple[str, ...] = ("pypdf", "ddgs"),
-) -> dict[str, Any]:
-    from app.environment_python import detect_python_and_venv as detect
-
-    return detect(repo_root, os_info, required_packages=required_packages)
+from app.environment_python import (  # noqa: E402
+    _discover_python_interpreters,
+    _parse_pyvenv_cfg,
+    _read_dist_version,
+    detect_python_and_venv,
+    select_recommended_python,
+)
+from app.environment_runtime import (  # noqa: E402
+    build_cuda_subprocess_env,
+    detect_cuda_toolkit,
+    detect_llama_runtimes,
+    find_llama_binary,
+    inspect_llama_binary,
+)
 
 
 _NVIDIA_FIT_HINTS = (  # by total GPU memory; each bound sits half a GiB above a real card size

@@ -112,3 +112,32 @@ class RuntimeAdapter(ABC):
     def supports_vision(self, model: str) -> bool | None:
         """Return True if model supports images, False if text-only, None if unknown."""
         return None
+
+    @staticmethod
+    def resolve_think_and_sampling(
+        enable_think: bool,
+        profile: dict[str, Any] | None,
+        *,
+        unsupported_message: str,
+    ) -> tuple[bool, dict[str, Any], list[str]]:
+        """Resolve effective think state, merged sampling overrides, and any unsupported-think disclosure."""
+        disclosures: list[str] = []
+        think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
+        if think_cfg.get("supported") is False:
+            eff_think = False
+            if enable_think:
+                disclosures.append(unsupported_message)
+        else:
+            eff_think = bool(enable_think)
+
+        active_sampling: dict[str, Any] = {}
+        raw_sampling = profile.get("sampling") if isinstance(profile, dict) else None
+        if isinstance(raw_sampling, dict):
+            for k, v in raw_sampling.items():
+                if v is not None:
+                    active_sampling[k] = v
+        if eff_think and isinstance(think_cfg.get("thinkSampling"), dict):
+            for k, v in think_cfg["thinkSampling"].items():
+                if v is not None:
+                    active_sampling[k] = v
+        return eff_think, active_sampling, disclosures

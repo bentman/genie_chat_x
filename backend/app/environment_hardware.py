@@ -46,6 +46,24 @@ def _infer_compute_cap_from_name(name: str) -> str | None:
             return cc
     return None
 
+def probe_nvidia_free_vram() -> int | None:
+    """Return current free VRAM in bytes for GPU[0] via nvidia-smi, or None if unavailable."""
+    from app import environment
+
+    code, out, _ = environment._run_probe(
+        ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+        timeout=1.5,
+    )
+    if code != 0 or not out:
+        return None
+    first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    try:
+        mib = int(float(first))
+    except ValueError:
+        return None
+    return mib * 1024 * 1024 if mib > 0 else None
+
+
 def _probe_nvidia_smi() -> tuple[list[dict[str, Any]], str | None]:
     """Query NVIDIA GPUs via nvidia-smi; returns (gpus, driver_max_cuda)."""
     from app import environment

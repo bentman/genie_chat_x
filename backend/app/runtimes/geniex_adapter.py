@@ -291,25 +291,11 @@ class GenieXAdapter(RuntimeAdapter):
         profile: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        disclosures: list[str] = []
-        think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
-        if think_cfg.get("supported") is False:
-            eff_think = False
-            if enable_think:
-                disclosures.append("Thinking is unsupported for this model per profile; sent enable_think=false.")
-        else:
-            eff_think = bool(enable_think)
-
-        raw_active: dict[str, Any] = {}
-        raw_sampling = profile.get("sampling") if isinstance(profile, dict) else None
-        if isinstance(raw_sampling, dict):
-            for k, v in raw_sampling.items():
-                if v is not None:
-                    raw_active[k] = v
-        if eff_think and isinstance(think_cfg.get("thinkSampling"), dict):
-            for k, v in think_cfg["thinkSampling"].items():
-                if v is not None:
-                    raw_active[k] = v
+        eff_think, raw_active, disclosures = self.resolve_think_and_sampling(
+            enable_think,
+            profile,
+            unsupported_message="Thinking is unsupported for this model per profile; sent enable_think=false.",
+        )
 
         supported_samplers = set(self._probe_supported_samplers())
         applied_sampling: dict[str, Any] = {}

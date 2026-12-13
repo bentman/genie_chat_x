@@ -341,6 +341,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 active = services.runtimes.get_active()
                 try:
                     installed = active.list_installed_models()
+                    is_llama = hasattr(active, "_probe_live_context")
+                    live_ctx = active._probe_live_context() if is_llama else None  # type: ignore[attr-defined]
+                    ctx_kw = {"live_ctx": live_ctx, "probe_live": False} if is_llama else {}
                     for item in installed:
                         base_target = str(item.get("externalModelId") or item.get("name") or "")
                         item["profileSummary"] = services.profiles.summarize(base_target)
@@ -348,6 +351,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             services.environment,
                             model=base_target,
                             profile=services.profiles.resolve(base_target)["effective"],
+                            **ctx_kw,
                         )
                         variants = item.get("variants")
                         if isinstance(variants, dict):
@@ -360,6 +364,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                     services.environment,
                                     model=target,
                                     profile=services.profiles.resolve(target)["effective"],
+                                    **ctx_kw,
                                 )
                     self._send_json(HTTPStatus.OK, {"models": installed})
                 except ModelActionError as exc:

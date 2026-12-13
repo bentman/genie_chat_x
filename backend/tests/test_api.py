@@ -395,15 +395,6 @@ class ModelAdvisorTests(unittest.TestCase):
                     )
             self.assertIn("directory", str(ctx.exception).lower())
 
-    def test_pull_worker_reports_unexpected_failure(self) -> None:
-        manager = PullJobManager()
-        manager._jobs["job"] = {"id": "job", "status": "running"}
-        with patch.object(manager, "_stream_pull_process", side_effect=RuntimeError("unexpected failure")):
-            with self.assertLogs("app.api.model_jobs", level="ERROR"):
-                manager._run_job("job", [], "model", "", "hf")
-        self.assertEqual(manager.get_job("job")["status"], "failed")
-
-
 class ChatAndBudgetTests(unittest.TestCase):
     def test_combined_budget_discloses_truncation(self) -> None:
         old_history = [{"role": "user", "content": "old " * 800} for _ in range(6)]

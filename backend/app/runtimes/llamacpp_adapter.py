@@ -837,28 +837,13 @@ class LlamaCppAdapter(RuntimeAdapter):
         profile: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        disclosures: list[str] = []
+        eff_think, active_sampling, disclosures = self.resolve_think_and_sampling(
+            enable_think,
+            profile,
+            unsupported_message="Thinking is unsupported for this model per profile; sent without thinking mode.",
+        )
         think_cfg = profile.get("think") if isinstance(profile, dict) and isinstance(profile.get("think"), dict) else {}
-        think_supported = think_cfg.get("supported")
-        if think_supported is False:
-            eff_think = False
-            include_think_kwarg = False
-            if enable_think:
-                disclosures.append("Thinking is unsupported for this model per profile; sent without thinking mode.")
-        else:
-            eff_think = bool(enable_think)
-            include_think_kwarg = True
-
-        active_sampling: dict[str, Any] = {}
-        raw_sampling = profile.get("sampling") if isinstance(profile, dict) else None
-        if isinstance(raw_sampling, dict):
-            for k, v in raw_sampling.items():
-                if v is not None:
-                    active_sampling[k] = v
-        if eff_think and isinstance(think_cfg.get("thinkSampling"), dict):
-            for k, v in think_cfg["thinkSampling"].items():
-                if v is not None:
-                    active_sampling[k] = v
+        include_think_kwarg = think_cfg.get("supported") is not False
 
         base_payload: dict[str, Any] = {
             "model": model,
@@ -904,11 +889,14 @@ class LlamaCppAdapter(RuntimeAdapter):
         *,
         model: str | None = None,
         profile: dict[str, Any] | None = None,
+        live_ctx: int | None = None,
+        probe_live: bool = True,
     ) -> int:
-        live_ctx = self._probe_live_context()
-        if live_ctx is not None:
+        if probe_live and live_ctx is None:
+            live_ctx = self._probe_live_context()
+        if live_ctx is not None and (model is None or not self._loaded_model or model == self._loaded_model):
             return live_ctx
-        if self._active_ctx_len:
+        if self._active_ctx_len and (model is None or model == self._loaded_model):
             return self._active_ctx_len
         if isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0:
             return int(profile["contextSize"])
