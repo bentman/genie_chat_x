@@ -175,8 +175,8 @@
             <textarea id="profSystemPrompt" rows="2" placeholder="Inherit default local assistant prompt"></textarea>
           </label>
           <div class="form-grid">
-            <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" max="131072" step="1024" placeholder="Inherit" /></label>
-            <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" max="32768" step="128" placeholder="Inherit" /></label>
+            <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" step="1024" placeholder="Inherit" /></label>
+            <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" step="128" placeholder="Inherit" /></label>
             <label class="field"><span>Think Support</span>
               <select id="profThinkSupported">
                 <option value="">Inherit / Unknown</option>
@@ -191,7 +191,7 @@
                 <option value="true">On</option>
               </select>
             </label>
-            <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" max="32768" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
+            <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
           </div>
           <details class="profile-advanced" id="profileAdvancedDetails">
             <summary>Advanced — Sampling &amp; GPU/KV Memory</summary>
@@ -251,7 +251,7 @@
             </label>
             <label class="field" id="cfgContextSizeField">
               <span>Context Length (optional GGUF override, e.g. 4096 / 8192)</span>
-              <input type="number" id="cfgContextSize" min="1024" max="131072" step="1024" placeholder="Auto (GGUF: 8192)" />
+              <input type="number" id="cfgContextSize" min="1024" step="1024" placeholder="Auto (GGUF: 8192)" />
             </label>
             <label class="field" id="cfgKeepAliveField">
               <span>Keep Model Warm (GenieX idle seconds, takes effect on start)</span>

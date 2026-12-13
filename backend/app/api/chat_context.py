@@ -203,7 +203,8 @@ def compute_prompt_char_budget(context_tokens: int, *, enable_think: bool = Fals
         return DEFAULT_PROMPT_CHAR_BUDGET
     if ctx <= 8192:
         return 16_000
-    return min(48_000, int(ctx * 1.75))
+    # Use the whole loaded context, keeping a quarter (up to 32K tokens) for the reply; ~3 chars per token.
+    return int((ctx - min(ctx // 4, 32_768)) * 3)
 
 def _estimate_messages_tokens(api_messages: list[dict[str, object]]) -> int:
     """Estimate prompt tokens from serialized chat messages and image attachments."""
@@ -236,13 +237,8 @@ def compute_max_tokens(
     est_prompt_tokens = _estimate_messages_tokens(api_messages)
     remaining = max(256, ctx - est_prompt_tokens - 128)
 
-    if isinstance(max_tokens_override, int) and max_tokens_override > 0:
-        cap = int(max_tokens_override)
-    elif enable_think:
-        cap = 6144 if ctx >= 16384 else (4096 if ctx >= 8192 else 2560)
-    else:
-        cap = 4096 if ctx >= 16384 else (3072 if ctx >= 8192 else 1536)
-
+    # The reply may use all the room left; the model stops on its own. A profile setting still caps it.
+    cap = int(max_tokens_override) if isinstance(max_tokens_override, int) and max_tokens_override > 0 else remaining
     return max(256, min(remaining, cap))
 
 def _is_valid_image_attachment(item: object) -> bool:
@@ -276,7 +272,7 @@ def budget_context(
     remaining = max(1_000, max_prompt_chars - len(base_sys_prompt))
 
     clean_prompt = (user_prompt or "").strip()
-    max_user_only = min(4_500, int(remaining * 0.5))
+    max_user_only = int(remaining * 0.5)
     if len(clean_prompt) > max_user_only:
         clean_prompt = clean_prompt[:max_user_only]
         disclosures.append(f"Current prompt was truncated to {max_user_only:,} characters.")
@@ -292,9 +288,9 @@ def budget_context(
     if len(raw_images) > 3:
         disclosures.append(f"Omitted {len(raw_images) - 3} extra image(s); max 3 images per message.")
 
-    # Reserve up to 42% of remaining budget for text attachments, up to 24% for search snippets.
-    att_budget = min(4_200, int(remaining * 0.55)) if text_attachments else 0
-    search_budget = min(2_200, int(remaining * 0.35)) if search_context else 0
+    # Shares of what is left, so they grow with the loaded context: 55% for text attachments, 35% for search snippets.
+    att_budget = int(remaining * 0.55) if text_attachments else 0
+    search_budget = int(remaining * 0.35) if search_context else 0
 
     attachment_blocks: list[str] = []
     if text_attachments and att_budget > 120:

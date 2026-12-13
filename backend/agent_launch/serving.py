@@ -19,12 +19,12 @@ from typing import Any
 
 from agent_launch.engine import LocalModel
 from app.api.geniex import GenieXManager, find_geniex_binary, get_memory_info
-from app.api.model_catalog import estimate_llama_fit
+from app.api.model_catalog import TIGHT_FIT_LIMIT, choose_fitting_context, context_steps, estimate_llama_fit
 from app.runtimes import ModelProfileStore, RuntimeRegistry, read_gguf_metadata
 
 # Agents spend thousands of tokens on instructions and tools before the first question.
 UNREPORTED_CONTEXT = 65536  # assumed when a model does not say how much it can hold
-COMFORTABLE_CONTEXT = 32768
+COMFORTABLE_CONTEXT = TIGHT_FIT_LIMIT
 SMALLEST_CONTEXT = 16384
 KEEPALIVE_SECONDS = 86400
 START_SECONDS = 300.0
@@ -38,15 +38,6 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-def context_steps(largest: int) -> list[int]:
-    """Sizes to try, from the most the model can hold down to the smallest usable one."""
-    steps, size = {largest, SMALLEST_CONTEXT}, SMALLEST_CONTEXT
-    while size < largest:
-        steps.update(s for s in (size, size * 3 // 2) if s < largest)
-        size *= 2
-    return sorted(steps, reverse=True)
 
 
 @dataclass
@@ -97,8 +88,8 @@ class ModelServer:
         match = next((f for f in files if precision in f.name.lower()), None)
         return int(choice.entry.get("sizeBytes") or 0), read_gguf_metadata(match) if match else {}
 
-    def pick_context(self, choice: Choice, profile: dict[str, Any], requested: int | None) -> tuple[int, list[str]]:
-        """Choose the most context the model supports that also fits this PC, with any warnings to show."""
+    def _refuse_short_model(self, choice: Choice) -> tuple[int, dict[str, Any], int | None]:
+        """Return (file size, metadata, model maximum); refuse a model too short for coding agents."""
         size, meta = self._model_facts(choice)
         limit = meta.get("contextLength") if isinstance(meta.get("contextLength"), int) else None
         if limit and limit < SMALLEST_CONTEXT:
@@ -106,6 +97,11 @@ class ModelServer:
                 f"{choice.id} can only hold {limit:,} tokens. Coding agents need at least {SMALLEST_CONTEXT:,}; "
                 "please choose another model."
             )
+        return size, meta, limit
+
+    def pick_context(self, choice: Choice, profile: dict[str, Any], requested: int | None) -> tuple[int, list[str]]:
+        """Choose the most context the model supports that also fits this PC, with any warnings to show."""
+        size, meta, limit = self._refuse_short_model(choice)
         if requested:
             if limit and requested > limit:
                 return limit, [f"This model holds at most {limit:,} tokens, so --context {requested:,} was lowered."]
@@ -138,30 +134,38 @@ class ModelServer:
                 head_dim_v=meta.get("headDimV"),
                 kv_type_k=llama.get("kvCacheTypeK"),
                 kv_type_v=llama.get("kvCacheTypeV"),
+                attention_layers=meta.get("attentionLayers"),
             )
 
-        for context in options:
-            tier = fit(context)["tier"]
-            # A tight fit, or one that spills off the GPU, is worth it for a workable size but not for more.
-            if tier == "exceeds" or tier != "comfortable" and context > COMFORTABLE_CONTEXT:
-                continue
-            warnings = []
-            if context < COMFORTABLE_CONTEXT:
-                warnings.append(f"Only {context:,} tokens of context fit in free memory. Longer tasks may run out of room.")
-            return context, warnings
-        return options[-1], ["Free memory looks too low for this model. Close other apps if it fails to start or runs slowly."]
+        # A tight fit is worth it for a workable size but not for more; spilling off the GPU never is.
+        context, tier = choose_fitting_context(options, fit)
+        if tier == "exceeds":
+            return context, ["Free memory looks too low for this model. Close other apps if it fails to start or runs slowly."]
+        if context < COMFORTABLE_CONTEXT:
+            return context, [f"Only {context:,} tokens of context fit in free memory. Longer tasks may run out of room."]
+        return context, []
 
     def start(self, choice: Choice, *, context: int | None = None, thinking: bool | None = None) -> tuple[LocalModel, list[str]]:
         """Start serving; returns the ready model and any notes for the user."""
         profile = self.profiles.resolve(choice.id)["effective"]
-        context, notes = self.pick_context(choice, profile, context)
-        profile = {**profile, "contextSize": context}
         if self.is_geniex:
+            context, notes = self.pick_context(choice, profile, context)
+            profile = {**profile, "contextSize": context}
             self._start_geniex(choice.id, context)
             prepared = self.adapter.prepare_model(choice.id, env_report=self.registry.environment, profile=profile)
         else:
-            prepared = self._start_llama(choice.id, profile)
+            # llama serve uses the model's own context and fits it to free memory, unless --context is given.
+            notes = []
+            profile = {k: v for k, v in profile.items() if k != "contextSize"}
+            if context:
+                context, notes = self.pick_context(choice, profile, context)
+                profile["contextSize"] = context
+            else:
+                self._refuse_short_model(choice)
+            prepared = self._start_llama(choice.id, profile, model_context=not context)
             context = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=profile)  # type: ignore[attr-defined]
+            if context < COMFORTABLE_CONTEXT:
+                notes.append(f"Only {context:,} tokens of context fit in free memory. Longer tasks may run out of room.")
         notes += prepared.get("disclosures") or []
 
         think = profile.get("think") or {}
@@ -206,7 +210,7 @@ class ModelServer:
             time.sleep(0.2)
         raise LaunchError("GenieX did not start within 30 seconds.")
 
-    def _start_llama(self, model: str, profile: dict[str, Any]) -> dict[str, Any]:
+    def _start_llama(self, model: str, profile: dict[str, Any], *, model_context: bool = False) -> dict[str, Any]:
         adapter: Any = self.adapter
         loaded = threading.Event()
 
@@ -220,7 +224,11 @@ class ModelServer:
         threading.Thread(target=guard, daemon=True).start()
         try:
             return adapter.prepare_model(
-                model, env_report=self.registry.environment, wait_seconds=START_SECONDS, profile=profile
+                model,
+                env_report=self.registry.environment,
+                wait_seconds=START_SECONDS,
+                profile=profile,
+                model_context=model_context,
             )
         finally:
             loaded.set()

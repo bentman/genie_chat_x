@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 from app.api.geniex import find_geniex_binary, get_memory_info
 from app.api.model_support import ModelActionError, _ANSI_RE, _resolve_hf_token
@@ -208,6 +209,11 @@ def _detect_quant_tag(filename: str) -> str:
             return part_match.group(1).upper()
     return Path(stem).stem.upper()
 
+def is_draft_gguf(path: str | Path) -> bool:
+    """MTP draft heads (speculative decoding) ship beside the weights but are not chat models."""
+    p = Path(str(path).replace("\\", "/"))
+    return p.name.lower().startswith("mtp-") or p.parent.name.lower() == "mtp"
+
 def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
     q = quant.upper()
     if q == "Q4_0":
@@ -250,6 +256,18 @@ def _classify_llama_gguf_compatibility(quant: str, runtime_id: str) -> dict[str,
             "label": f"Well-supported GGUF quant for {target_label}",
             "rank": rank,
         }
+    if re.fullmatch(r"UD-Q[4-8]_K_XL", q):
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"Unsloth Dynamic quant, well-supported on {target_label}",
+            "rank": 2,
+        }
+    if re.fullmatch(r"(UD-)?Q[23]_K(_S|_M|_L|_XL)?", q):
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"Low-bit quant for {target_label}: smaller, with some quality loss",
+            "rank": 3,
+        }
     if q.startswith("IQ") or q.startswith("UD-IQ"):
         return {
             "status": "gpu_cpu_supported",
@@ -289,6 +307,7 @@ def _estimate_kv_cache_bytes(
     kv_type_k: str | None = None,
     kv_type_v: str | None = None,
     model_name: str = "",
+    attention_layers: int | None = None,
 ) -> int:
     """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes."""
     ctx = max(1024, int(context_length or 4096))
@@ -308,12 +327,13 @@ def _estimate_kv_cache_bytes(
             2 if param_b <= 2.5 else (4 if param_b <= 14.0 else 8)
         )
         kv = full_layers * kv_heads * (d_k * k_bpe + d_v * v_bpe) * ctx
-        deltanet_state = max(0, eff_layers - full_layers) * 1_600_000
+        # Recurrent state per linear layer (Qwen3.5 config: 32 value heads x 128 x 128, f32) for llama serve's 4 slots.
+        deltanet_state = max(0, eff_layers - full_layers) * 8_800_000
         return int(kv + deltanet_state)
 
     if arch.startswith(("lfm2", "lfm3")) or "lfm2" in name_l or "lfm3" in name_l:
         eff_layers = layers or (16 if param_b <= 2.0 else 24)
-        full_layers = max(2, int(round(eff_layers * 0.35)))
+        full_layers = max(2, int(round(eff_layers * 0.27)))  # LFM3: 6 of 24, LFM2.5: 8 of 30 layers keep a full KV cache
         d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 64
         d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
         kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else 8
@@ -327,17 +347,85 @@ def _estimate_kv_cache_bytes(
         d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 256
         d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
         kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else (4 if param_b <= 5.0 else 8)
-        kv = kv_heads * (d_k * k_bpe + d_v * v_bpe) * (global_layers * ctx + local_layers * min(ctx, 1024))
-        return int(kv)
+        # llama.cpp sizes the sliding-window cache at window x 4 slots + 512 cells (Gemma window: 1024).
+        local = kv_heads * (d_k * k_bpe + d_v * v_bpe) * local_layers * min(ctx, 1024 * 4 + 512)
+        if arch == "gemma4" or "gemma-4" in name_l or "gemma4" in name_l:
+            # Gemma 4 global layers use one 512-dim KV head (google/gemma-4-12b-it config).
+            return int(local + global_layers * 512 * (k_bpe + v_bpe) * ctx)
+        return int(local + kv_heads * (d_k * k_bpe + d_v * v_bpe) * global_layers * ctx)
 
     if layers and isinstance(head_count_kv, int) and head_count_kv > 0:
         d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 128
         d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
-        return int(layers * head_count_kv * (d_k * k_bpe + d_v * v_bpe) * ctx)
+        # Hybrid models (e.g. Nemotron-H, Granite hybrid) keep a KV cache only in their attention layers.
+        kv_layers = attention_layers if isinstance(attention_layers, int) and 0 < attention_layers <= layers else layers
+        return int(kv_layers * head_count_kv * (d_k * k_bpe + d_v * v_bpe) * ctx)
 
     kv_scale = (k_bpe + v_bpe) / 4.0
     mb_per_1k = max(20.0, min(420.0, param_b * 12.0)) * kv_scale
     return int(mb_per_1k * (ctx / 1024.0) * 1024 * 1024)
+
+def model_shape_from_config(cfg: dict[str, object], *, slots: int = 4, ubatch: int = 512) -> dict[str, int] | None:
+    """KV bytes per token and fixed cache bytes (f16) from a Hugging Face config.json, by llama.cpp's sizing rules."""
+    c = {**cfg, **(cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {})}
+    try:
+        layers, hidden, vocab = int(c["num_hidden_layers"]), int(c["hidden_size"]), int(c["vocab_size"])
+        kv_heads = int(c.get("num_key_value_heads") or c["num_attention_heads"])
+        head_dim = int(c.get("head_dim") or hidden // int(c["num_attention_heads"]))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    layer_types = c.get("layer_types") if isinstance(c.get("layer_types"), list) else []
+    pattern = c.get("hybrid_override_pattern") if isinstance(c.get("hybrid_override_pattern"), str) else ""
+    per_kv_layer = kv_heads * head_dim * 2 * 2  # K and V, f16
+    fixed = 0
+    try:
+        if pattern:  # Nemotron-H: "*" attention, "M" Mamba-2
+            per_token = pattern.count("*") * per_kv_layer
+            heads, hdim, state = int(c["mamba_num_heads"]), int(c["mamba_head_dim"]), int(c["ssm_state_size"])
+            conv = (int(c.get("conv_kernel") or 4) - 1) * (heads * hdim + 2 * int(c.get("n_groups") or 1) * state)
+            fixed = pattern.count("M") * slots * 4 * (heads * hdim * state + conv)
+        elif layer_types:
+            full = layer_types.count("full_attention")
+            if c.get("global_head_dim"):  # Gemma 4: own KV head count and size on full-attention layers
+                per_token = full * int(c.get("num_global_key_value_heads") or kv_heads) * int(c["global_head_dim"]) * 2 * 2
+            else:
+                per_token = full * per_kv_layer
+            swa = layer_types.count("sliding_attention")
+            if swa and c.get("sliding_window"):
+                cells = -(-(int(c["sliding_window"]) * slots + ubatch) // 256) * 256
+                fixed += swa * per_kv_layer * cells
+            lin = layer_types.count("linear_attention")
+            if lin:
+                vh, kh = int(c["linear_num_value_heads"]), int(c["linear_num_key_heads"])
+                kd, vd = int(c["linear_key_head_dim"]), int(c["linear_value_head_dim"])
+                k = int(c.get("linear_conv_kernel_dim") or 4)
+                fixed += lin * slots * 4 * (vh * kd * vd + (k - 1) * (2 * kh * kd + vh * vd))
+            fixed += layer_types.count("conv") * slots * 4 * hidden * int(c.get("conv_L_cache") or 3)
+        else:
+            per_token = layers * per_kv_layer
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {
+        "kvPerToken": per_token,
+        "fixedKvBytes": fixed,
+        "vocabSize": vocab,
+        "embeddingParams": 0 if c.get("tie_word_embeddings") else vocab * hidden,
+    }
+
+def fetch_model_shape(repo_id: str, card_data: object) -> dict[str, int] | None:
+    """Shape of a GGUF repo's base model from its published config.json; None when it cannot be read."""
+    bases = (card_data or {}).get("base_model") if isinstance(card_data, dict) else None
+    candidates = [bases] if isinstance(bases, str) else [b for b in (bases or []) if isinstance(b, str)]
+    candidates.append(re.sub(r"[-_]gguf$", "", repo_id, flags=re.IGNORECASE))
+    for base in dict.fromkeys(candidates):
+        try:
+            cfg = _hf_get_json(f"https://huggingface.co/{urllib.parse.quote(base, safe='/')}/resolve/main/config.json")
+        except ModelActionError:
+            continue
+        shape = model_shape_from_config(cfg) if isinstance(cfg, dict) else None
+        if shape:
+            return shape
+    return None
 
 def _probe_live_nvidia_free_vram() -> int | None:
     """Return current free VRAM in bytes for GPU[0] via nvidia-smi, or None if unavailable."""
@@ -364,6 +452,51 @@ def _probe_live_nvidia_free_vram() -> int | None:
         return None
     return mib * 1024 * 1024 if mib > 0 else None
 
+TIGHT_FIT_LIMIT = 32_768  # a tight or partly offloaded fit is worth it up to here, not beyond
+
+
+def context_steps(largest: int, smallest: int = 16_384) -> list[int]:
+    """Sizes to try, from the largest down to the smallest, in steps of x1.5 and x2."""
+    largest = max(largest, smallest)
+    steps, size = {largest, smallest}, smallest
+    while size < largest:
+        steps.update(s for s in (size, size * 3 // 2) if s < largest)
+        size *= 2
+    return sorted(steps, reverse=True)
+
+
+def choose_fitting_context(
+    options: list[int], fit_at: Callable[[int], dict], *, tight_limit: int | None = TIGHT_FIT_LIMIT
+) -> tuple[int, str]:
+    """Largest size that fits comfortably; a tight full-GPU fit only up to tight_limit (None: any); else the smallest.
+
+    Partial GPU offload is never chosen: a smaller context that stays on the GPU is better (llama.cpp's own
+    fit shrinks the context before it moves layers off the GPU).
+    """
+    for context in options:
+        fit = fit_at(context)
+        tier = str(fit.get("tier"))
+        if tier == "comfortable":
+            return context, tier
+        if tier == "tight" and fit.get("offloadMode") != "partial_offload" and (tight_limit is None or context <= tight_limit):
+            return context, tier
+    return options[-1], "exceeds"
+
+
+def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smallest: int = 4096) -> int | None:
+    """Largest context (in 256-token steps) that fits comfortably on the GPU; None if not even the smallest does."""
+    def ok(context: int) -> bool:
+        return str(fit_at(context).get("tier")) == "comfortable"
+    if ok(largest):
+        return largest
+    if not ok(smallest):
+        return None
+    lo, hi = smallest // 256, largest // 256
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if ok(mid * 256) else (lo, mid - 1)
+    return lo * 256
+
 def estimate_llama_fit(
     estimated_model_bytes: int | None,
     *,
@@ -383,8 +516,15 @@ def estimate_llama_fit(
     head_dim_v: int | None = None,
     kv_type_k: str | None = None,
     kv_type_v: str | None = None,
+    attention_layers: int | None = None,
+    model_shape: dict[str, int] | None = None,
+    param_count: int | None = None,
 ) -> dict[str, object]:
-    """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU."""
+    """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
+
+    model_shape (from model_shape_from_config) gives the exact KV cache, logits buffer and the input embedding
+    llama.cpp keeps in system RAM; without it the KV cache is estimated from GGUF metadata or the model family.
+    """
     if not estimated_model_bytes or estimated_model_bytes <= 0:
         return {
             "tier": "unknown",
@@ -403,7 +543,11 @@ def estimate_llama_fit(
         if isinstance(param_billions, (int, float)) and 0.2 <= float(param_billions) <= 500.0
         else _infer_param_billions(model_name, estimated_model_bytes, quant)
     )
-    kv_bytes = _estimate_kv_cache_bytes(
+    shape = model_shape or {}
+    kv_bytes = (
+        int(shape["fixedKvBytes"] + shape["kvPerToken"] * max(1024, int(context_length or 4096)))
+        if shape.get("kvPerToken")
+        else _estimate_kv_cache_bytes(
         param_b,
         context_length,
         architecture=architecture,
@@ -414,10 +558,18 @@ def estimate_llama_fit(
         kv_type_k=kv_type_k,
         kv_type_v=kv_type_v,
         model_name=model_name,
+        attention_layers=attention_layers,
+        )
     )
-    weight_bytes = int(estimated_model_bytes * 1.015)
+    weight_bytes = int(estimated_model_bytes)
     if runtime_id == "llama-cuda":
-        runtime_overhead = int((380 + min(260.0, (max(1024, context_length) / 1024.0) * 20.0)) * 1024 * 1024)
+        # llama.cpp keeps an untied input embedding in system RAM; its share of the file is the share of parameters.
+        embd_params = int(shape.get("embeddingParams") or 0)
+        if embd_params and param_count and param_count > embd_params:
+            weight_bytes -= int(estimated_model_bytes * embd_params / param_count)
+        # Logits buffer for a 512-token batch plus working space, growing slightly with context.
+        vocab = int(shape.get("vocabSize") or 131_072)
+        runtime_overhead = 512 * vocab * 4 + 64 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
     estimated_need = weight_bytes + kv_bytes + runtime_overhead
@@ -446,9 +598,10 @@ def estimate_llama_fit(
         }
 
     # NVIDIA CUDA VRAM + partial CPU/RAM offload calculation
-    usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else (total_vram_bytes or 0)
-    vram_reserve = max(512 * 1024 * 1024, int((total_vram_bytes or usable_vram) * 0.08))
-    vram_budget = max(0, usable_vram - (vram_reserve if free_vram_bytes is None else 256 * 1024 * 1024))
+    # Free GPU memory now; with only the total, about 1 GiB is in use by Windows and apps.
+    gib = 1024 * 1024 * 1024
+    usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else max(0, (total_vram_bytes or 0) - gib)
+    vram_budget = max(0, usable_vram - gib)  # llama serve keeps 1 GiB free when it fits a model
 
     if usable_vram <= 0:
         return {
@@ -463,7 +616,7 @@ def estimate_llama_fit(
             "availVramBytes": None,
         }
 
-    if estimated_need <= int(vram_budget * 0.92):
+    if estimated_need <= vram_budget:
         return {
             "tier": "comfortable",
             "offloadMode": "full_gpu",
@@ -480,7 +633,10 @@ def estimate_llama_fit(
         return {
             "tier": "tight",
             "offloadMode": "full_gpu",
-            "label": f"Tight GPU fit (~{estimated_need / (1024**3):.1f} GiB incl. {context_length} ctx KV cache; close GPU apps)",
+            "label": (
+                f"Nearly fits (~{estimated_need / (1024**3):.1f} GiB at {context_length} ctx): llama serve keeps 1 GiB free, "
+                "so a few layers may run from system RAM unless other GPU apps are closed"
+            ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
             "recommendedContext": context_length if estimated_need <= vram_budget else min(context_length, 4096),
@@ -502,7 +658,7 @@ def estimate_llama_fit(
             "tier": "tight",
             "offloadMode": "partial_offload",
             "label": (
-                f"Partial GPU offload (~{pct}% layers on GPU, rest in system RAM): "
+                f"Partial GPU offload (~{pct}% layers on GPU at {context_length} ctx, rest in system RAM): "
                 "noticeably slower generation over PCIe"
             ),
             "estimatedNeedBytes": estimated_need,
@@ -539,6 +695,8 @@ def analyze_hf_siblings(
     architecture: str = "",
     param_billions: float | None = None,
     live_free_vram_bytes: int | None = None,
+    model_shape: dict[str, int] | None = None,
+    model_context_length: int | None = None,
 ) -> dict[str, object]:
     """Group GGUF files (including split shards and projectors) and score quant fit."""
     projectors: list[dict[str, object]] = []
@@ -556,6 +714,8 @@ def analyze_hf_siblings(
 
         if "mmproj" in Path(rfilename).name.lower():
             projectors.append({"file": rfilename, "sizeBytes": size, "oid": oid})
+            continue
+        if is_draft_gguf(rfilename):
             continue
 
         quant = _detect_quant_tag(rfilename)
@@ -580,12 +740,9 @@ def analyze_hf_siblings(
 
     is_llama = runtime_id in {"llama-cuda", "llama-cpu"}
     nv_gpu = None
-    rec_ctx = 4096
     if is_llama and env_report:
         gpus = env_report.get("gpus") if isinstance(env_report.get("gpus"), list) else []
         nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
-        rec = env_report.get("recommendation") if isinstance(env_report.get("recommendation"), dict) else {}
-        rec_ctx = int(rec.get("recommendedContext") or 4096)
 
     variants: list[dict[str, object]] = []
     for entry in grouped.values():
@@ -599,19 +756,31 @@ def analyze_hf_siblings(
                 if live_free_vram_bytes is not None and live_free_vram_bytes > 0
                 else (nv_gpu or {}).get("freeVramBytes")
             )
-            mem_fit = estimate_llama_fit(
-                total_download_bytes,
-                runtime_id=runtime_id,
-                avail_phys_bytes=avail_bytes,
-                total_phys_bytes=total_bytes,
-                total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-                free_vram_bytes=eff_free_vram if nv_gpu else None,
-                context_length=rec_ctx if runtime_id == "llama-cuda" else 4096,
-                model_name=repo_name,
-                quant=quant,
-                architecture=architecture,
-                param_billions=param_billions,
-            )
+            def fit_at(context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes) -> dict[str, object]:
+                return estimate_llama_fit(
+                    size,
+                    runtime_id=runtime_id,
+                    avail_phys_bytes=avail_bytes,
+                    total_phys_bytes=total_bytes,
+                    total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
+                    free_vram_bytes=eff_free_vram if nv_gpu else None,
+                    context_length=context,
+                    model_name=repo_name,
+                    quant=q,
+                    architecture=architecture,
+                    param_billions=param_billions,
+                    model_shape=model_shape,
+                    # Embedding share applies to the weights only, not the vision projector.
+                    param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
+                )
+
+            if runtime_id == "llama-cuda":
+                # Rate at the largest context that keeps the model on the GPU, up to the model's own maximum,
+                # as llama serve fits it.
+                largest = model_context_length or 262_144
+                mem_fit = fit_at(largest_fitting_context(largest, fit_at) or 4096)
+            else:
+                mem_fit = fit_at(4096)
         else:
             compat = _classify_gguf_compatibility(quant)
             mem_fit = estimate_memory_fit(total_download_bytes, avail_bytes, total_bytes)
@@ -663,6 +832,9 @@ def inspect_hf_repo(
     gguf_total = gguf_info.get("total")
     param_b = (float(gguf_total) / 1_000_000_000) if isinstance(gguf_total, (int, float)) and gguf_total > 0 else None
     live_free_vram = _probe_live_nvidia_free_vram() if runtime_id == "llama-cuda" else None
+    # The base model's published config gives the exact KV cache size (one more request to Hugging Face).
+    model_shape = fetch_model_shape(clean_repo, data.get("cardData")) if runtime_id == "llama-cuda" else None
+    gguf_ctx = gguf_info.get("context_length")
     mem = get_memory_info()
     analyzed = analyze_hf_siblings(
         siblings,
@@ -674,13 +846,17 @@ def inspect_hf_repo(
         architecture=gguf_arch,
         param_billions=param_b,
         live_free_vram_bytes=live_free_vram,
+        model_shape=model_shape,
+        model_context_length=int(gguf_ctx) if isinstance(gguf_ctx, int) and gguf_ctx > 0 else None,
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")
 
     if runtime_id == "llama-cuda":
         advisor_note = (
-            "Estimates include weights + FP16 KV cache + CUDA runtime buffer (not file size alone). "
+            "Estimates include weights + FP16 KV cache + CUDA runtime buffer (not file size alone), at the largest "
+            "context that keeps the model fully on this GPU, up to the model's own maximum. "
+            "llama serve sets the final size when it loads. "
             "Q4_K_M is usually the best balance; partial GPU offload spills excess layers to system RAM and runs slower."
         )
     elif runtime_id == "llama-cpu":

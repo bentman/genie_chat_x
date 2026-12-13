@@ -29,6 +29,7 @@ from app.api.chat import (
     compute_max_tokens,
     compute_prompt_char_budget,
 )
+from app.api.model_catalog import largest_fitting_context, model_shape_from_config
 from app.api.models import ModelActionError, estimate_llama_fit
 from app.runtimes import (
     GenieXAdapter,
@@ -278,21 +279,23 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
 
     def test_algorithmic_max_tokens_and_context_headroom(self) -> None:
         short_msgs = [{"role": "user", "content": "hello"}]
-        self.assertEqual(compute_max_tokens(context_tokens=4096, api_messages=short_msgs, enable_think=False), 1536)
-        self.assertEqual(compute_max_tokens(context_tokens=4096, api_messages=short_msgs, enable_think=True), 2560)
-        self.assertEqual(compute_max_tokens(context_tokens=8192, api_messages=short_msgs, enable_think=False), 3072)
-        self.assertEqual(compute_max_tokens(context_tokens=8192, api_messages=short_msgs, enable_think=True), 4096)
-        self.assertEqual(compute_max_tokens(context_tokens=16384, api_messages=short_msgs, enable_think=True), 6144)
+        # The reply may use all the room the prompt leaves; only a profile setting caps it.
+        prompt_tokens = int((24 + 5) / 3.5)
+        for ctx in (4096, 8192, 131072):
+            self.assertEqual(compute_max_tokens(context_tokens=ctx, api_messages=short_msgs, enable_think=True), ctx - prompt_tokens - 128)
+        self.assertEqual(compute_max_tokens(context_tokens=131072, api_messages=short_msgs, enable_think=False, max_tokens_override=2048), 2048)
 
         # Heavy prompt clamps max_tokens safely within context headroom
         heavy_msgs = [{"role": "user", "content": "x" * 24_000}]
         clamped = compute_max_tokens(context_tokens=8192, api_messages=heavy_msgs, enable_think=True)
-        self.assertLess(clamped, 4096)
+        self.assertLess(clamped, 8192 - 6000)
         self.assertGreaterEqual(clamped, 256)
 
+        # The prompt budget grows with the loaded context (about 3 characters a token, a quarter kept for the reply).
         self.assertEqual(compute_prompt_char_budget(4096), 10_500)
         self.assertEqual(compute_prompt_char_budget(8192), 16_000)
-        self.assertGreater(compute_prompt_char_budget(16384), 16_000)
+        self.assertEqual(compute_prompt_char_budget(98304), (98304 - 24576) * 3)
+        self.assertEqual(compute_prompt_char_budget(262144), (262144 - 32768) * 3)
 
     def test_geniex_adapter_context_vision_status_and_config(self) -> None:
         gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200)
@@ -397,6 +400,10 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             _build_synthetic_gguf(q8_file, blocks=32, kv_heads=8, ctx=8192)
             _build_synthetic_gguf(q4_file, blocks=32, kv_heads=8, ctx=8192)
             mmproj_file.write_bytes(b"MMPROJ_DATA")
+            # MTP draft heads sit beside the weights but are not chat models or extra shards.
+            (vlm_snap / "MTP").mkdir()
+            _build_synthetic_gguf(vlm_snap / "MTP" / "mtp-Qwen3.5-4B-Q8_0.gguf")
+            _build_synthetic_gguf(vlm_snap / "mtp-Qwen3.5-4B.gguf")
 
             txt_repo = cache_dir / "models--bartowski--Llama-3.2-3B-GGUF"
             txt_snap = txt_repo / "snapshots" / ("b" * 40)
@@ -422,6 +429,7 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             assert entry is not None
             self.assertEqual(entry["source"], "hf_cache")
             self.assertTrue(entry["mmprojPath"])
+            self.assertEqual(entry["entryPath"], str(q8_file))
 
             store = GgufModelStore(catalog_path=root / "catalog.json")
             adapter = LlamaCppAdapter(mode="cuda", gguf_store=store, hf_cache_dir=cache_dir)
@@ -445,8 +453,6 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
             )
             self.assertEqual(cmd_hf[:5], [r"C:\Apps\llama.exe", "serve", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q8_0", "--offline"])
-            self.assertIn("--reasoning-budget", cmd_hf)
-            self.assertEqual(cmd_hf[cmd_hf.index("--reasoning-budget") + 1], "2048")
 
             # Removing bare name must fail without allow_whole_model
             with self.assertRaises(ModelActionError):
@@ -546,6 +552,64 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
 
             partial_meta = read_gguf_metadata(partial_path)
             self.assertEqual(partial_meta, {"architecture": "minicpm", "blockCount": 40})
+
+            # Hybrid (e.g. Nemotron-H): KV heads listed per layer, 0 where a layer has no attention.
+            per_layer = [8 if i in (12, 17, 24, 32) else 0 for i in range(42)]
+            hybrid_path = root / "hybrid.gguf"
+            h_items = [
+                ("general.architecture", 8, _s("nemotron_h")),
+                ("nemotron_h.block_count", 4, struct.pack("<I", 42)),
+                ("nemotron_h.attention.head_count_kv", 9, struct.pack("<IQ", 4, 42) + struct.pack("<42I", *per_layer)),
+                ("nemotron_h.attention.key_length", 4, struct.pack("<I", 128)),
+                ("nemotron_h.attention.value_length", 4, struct.pack("<I", 128)),
+                ("nemotron_h.context_length", 4, struct.pack("<I", 1048576)),
+            ]
+            h_buf = bytearray(b"GGUF")
+            h_buf.extend(struct.pack("<IQQ", 3, 0, len(h_items)))
+            for k, vtype, payload in h_items:
+                h_buf.extend(_s(k) + struct.pack("<I", vtype) + payload)
+            hybrid_path.write_bytes(bytes(h_buf))
+
+            hybrid = read_gguf_metadata(hybrid_path)
+            self.assertEqual((hybrid["headCountKv"], hybrid["attentionLayers"], hybrid["blockCount"]), (8, 4, 42))
+            fit_args = dict(
+                runtime_id="llama-cuda",
+                avail_phys_bytes=32 * 1024**3,
+                total_phys_bytes=64 * 1024**3,
+                total_vram_bytes=12 * 1024**3,
+                free_vram_bytes=10 * 1024**3,
+                context_length=131072,
+                layer_count=42,
+                architecture="nemotron_h",
+                head_count_kv=8,
+                head_dim_k=128,
+                head_dim_v=128,
+            )
+            dense_kv = estimate_llama_fit(4 * 1024**3, **fit_args)["estimatedKvBytes"]
+            hybrid_kv = estimate_llama_fit(4 * 1024**3, attention_layers=4, **fit_args)["estimatedKvBytes"]
+            self.assertEqual(hybrid_kv * 42, dense_kv * 4)  # only the 4 attention layers hold a KV cache
+            self.assertEqual(hybrid_kv, 2 * 1024**3)  # 4 layers x 8 heads x 128 x (K+V) x f16 x 131072
+
+            # Exact shapes from published config.json values, sized by llama.cpp's rules.
+            dense = model_shape_from_config({"num_hidden_layers": 40, "hidden_size": 4096, "vocab_size": 100352,
+                                             "num_attention_heads": 32, "num_key_value_heads": 8})
+            self.assertEqual((dense["kvPerToken"], dense["fixedKvBytes"]), (40 * 8 * 128 * 2 * 2, 0))
+            self.assertEqual(dense["embeddingParams"], 100352 * 4096)  # untied: stays in system RAM
+            swa = model_shape_from_config({"text_config": {
+                "num_hidden_layers": 48, "hidden_size": 3840, "vocab_size": 262144, "num_attention_heads": 16,
+                "num_key_value_heads": 8, "head_dim": 256, "sliding_window": 1024, "tie_word_embeddings": True,
+                "num_global_key_value_heads": 1, "global_head_dim": 512,
+                "layer_types": ["sliding_attention"] * 40 + ["full_attention"] * 8}})
+            self.assertEqual(swa["kvPerToken"], 8 * 512 * 2 * 2)  # full-attention layers' own KV head count and size
+            self.assertEqual(swa["fixedKvBytes"], 40 * 8 * 256 * 2 * 2 * 4608)  # window x 4 slots + 512 cells
+            self.assertEqual(swa["embeddingParams"], 0)
+
+            # Largest fitting context, in 256-token steps.
+            def fits_below(limit: int):  # noqa: ANN202
+                return lambda c: {"tier": "comfortable" if c <= limit else "tight"}
+            self.assertEqual(largest_fitting_context(131072, fits_below(50_000)), 49_920)
+            self.assertEqual(largest_fitting_context(131072, fits_below(200_000)), 131072)
+            self.assertIsNone(largest_fitting_context(131072, fits_below(2048)))
 
 
 class LlamaServerProxyAndSecurityTests(unittest.TestCase):

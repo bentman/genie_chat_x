@@ -362,7 +362,7 @@ def _compute_tool_search_char_budget(
     api_messages: list[dict[str, object]] | None = None,
 ) -> int:
     """Scale tool snippet char budget with result count while capping for live context headroom."""
-    scaled = min(6000, max(2400, hit_count * 480))
+    scaled = max(2400, hit_count * 480)
     ctx_cap = max(2400, context_tokens // 2) if context_tokens > 0 else 6000
     budget = min(scaled, ctx_cap)
     if api_messages and context_tokens > 0:

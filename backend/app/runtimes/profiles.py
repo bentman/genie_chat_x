@@ -12,6 +12,8 @@ from typing import Any
 from app.environment import app_data_dir
 
 BUILTIN_PRESETS_PATH = Path(__file__).resolve().with_name("builtin_profiles.json")
+# Highest token count a setting may name; the model and llama serve set the real limit at load time.
+MAX_TOKENS_SETTING = 16_777_216
 PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "think", "llama")
 SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
 THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
@@ -144,9 +146,9 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                     raise ValueError("systemPrompt cannot exceed 4000 characters.")
                 cleaned["systemPrompt"] = text
         elif key == "contextSize":
-            cleaned["contextSize"] = _validate_num_bound("contextSize", val, is_int=True, low=1024, high=131072)
+            cleaned["contextSize"] = _validate_num_bound("contextSize", val, is_int=True, low=1024, high=MAX_TOKENS_SETTING)
         elif key == "maxTokens":
-            cleaned["maxTokens"] = _validate_num_bound("maxTokens", val, is_int=True, low=128, high=32768)
+            cleaned["maxTokens"] = _validate_num_bound("maxTokens", val, is_int=True, low=128, high=MAX_TOKENS_SETTING)
         elif key == "sampling":
             cleaned["sampling"] = _validate_sampling_dict(val, prefix="sampling")
         elif key == "think":
@@ -172,7 +174,7 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                             tval,
                             is_int=True,
                             low=-1,
-                            high=32768,
+                            high=MAX_TOKENS_SETTING,
                         )
                     elif tkey == "thinkSampling":
                         t_clean["thinkSampling"] = _validate_sampling_dict(tval, prefix="think.thinkSampling")

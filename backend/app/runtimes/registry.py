@@ -12,6 +12,7 @@ from typing import Any
 from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager
 from app.environment import app_data_dir, detect_environment
 from app.runtimes.base import RuntimeAdapter
+from app.runtimes.profiles import MAX_TOKENS_SETTING
 from app.runtimes.geniex_adapter import GenieXAdapter
 from app.runtimes.llamacpp_adapter import DEFAULT_LLAMA_BASE_URL, GgufModelStore, LlamaCppAdapter
 
@@ -50,7 +51,7 @@ class RuntimeConfigStore:
             cfg["preferredRuntime"] = None
         cfg["llamaServerPath"] = str(cfg.get("llamaServerPath") or "").strip()
         ctx = cfg.get("contextSize")
-        cfg["contextSize"] = int(ctx) if isinstance(ctx, int) and 1024 <= ctx <= 131072 else None
+        cfg["contextSize"] = int(ctx) if isinstance(ctx, int) and 1024 <= ctx <= MAX_TOKENS_SETTING else None
         ka = cfg.get("keepAliveSeconds")
         cfg["keepAliveSeconds"] = (
             int(ka) if isinstance(ka, int) and 60 <= ka <= 86400 else DEFAULT_KEEPALIVE_SECONDS
@@ -79,9 +80,9 @@ class RuntimeConfigStore:
                 try:
                     val = int(raw_ctx)
                 except (TypeError, ValueError) as exc:
-                    raise ValueError("contextSize must be an integer between 1024 and 131072.") from exc
-                if not (1024 <= val <= 131072):
-                    raise ValueError("contextSize must be between 1024 and 131072.")
+                    raise ValueError(f"contextSize must be an integer between 1024 and {MAX_TOKENS_SETTING:,}.") from exc
+                if not (1024 <= val <= MAX_TOKENS_SETTING):
+                    raise ValueError(f"contextSize must be between 1024 and {MAX_TOKENS_SETTING:,}.")
                 current["contextSize"] = val
 
         if "keepAliveSeconds" in patch:

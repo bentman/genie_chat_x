@@ -708,11 +708,30 @@ class RecipeAndCommandTests(unittest.TestCase):
         with self.assertRaises(LaunchError):
             pick(60, 8192)
 
-        # On NVIDIA, the GPU's free memory decides, however much system memory there is.
+        # On NVIDIA, the GPU's free memory decides, however much system memory there is;
+        # a smaller context that stays on the GPU beats a larger one that spills into system RAM.
         server.is_geniex, server.adapter.runtime_id = False, "llama-cuda"
-        for vram, expected in ((8, 32768), (12, 49152), (24, 131072)):
+        for vram, expected in ((8, 24576), (12, 49152), (24, 131072)):
             registry.environment["gpus"] = [{"vendor": "nvidia", "totalVramBytes": vram * gib, "freeVramBytes": vram * gib}]
             self.assertEqual(pick(60, 262144)[0], expected, vram)
+
+        # Starting on llama.cpp: the model's own context, fitted by llama serve, unless --context is given.
+        server.profiles.resolve.return_value = {"effective": {"contextSize": 8192}}
+        server.adapter._process = None
+        server.adapter.prepare_model.return_value = {"disclosures": []}
+        server.adapter.effective_context_tokens.return_value = 219_904
+        with mock.patch.object(server, "_model_facts", return_value=(3 * gib, {"contextLength": 262144})):
+            model, notes = server.start(choice)
+            kwargs = server.adapter.prepare_model.call_args.kwargs
+            self.assertTrue(kwargs["model_context"])
+            self.assertNotIn("contextSize", kwargs["profile"])  # a saved chat size does not limit agents
+            self.assertEqual((model.context, notes), (219_904, []))
+
+            server.adapter.effective_context_tokens.return_value = 20_480
+            model, notes = server.start(choice, context=20_480)
+            kwargs = server.adapter.prepare_model.call_args.kwargs
+            self.assertEqual((kwargs["model_context"], kwargs["profile"]["contextSize"]), (False, 20_480))
+            self.assertEqual(len(notes), 1)  # below 32,768: the user is told
 
     def test_path_edit_only_touches_our_folder(self) -> None:
         added = edit_path(r"C:\A;;%X%\b", r"C:\G\bin", add=True)

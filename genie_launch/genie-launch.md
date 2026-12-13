@@ -70,9 +70,9 @@ Agents typed without `genie` use their usual cloud models.
 
 ## Context and limits
 
-- Starts at the model's reported maximum and steps down to the largest comfortable fit in free memory: GPU memory on NVIDIA, system memory elsewhere.
-- Tight or partly offloaded fits are accepted only up to 32,768 tokens. Below that, the user is warned.
-- A model with no reported maximum starts at 65,536, or its saved profile size if larger.
+- x64 (`llama serve`): no `-c` or `-ngl` is passed. `llama serve` uses the model's own context and fits it and the GPU layers to free memory (its `--fit` default). The launcher reads the result from `/props`. A saved chat context size does not apply.
+- ARM64 (`geniex serve`): starts at the model's reported maximum and steps down to the largest comfortable fit in free system memory. Tight fits are accepted only up to 32,768 tokens. A model with no reported maximum starts at 65,536, or its saved profile size if larger.
+- Below 32,768 tokens, the user is warned.
 - Models with less than 16,384 tokens are refused.
 - Reply size: a quarter of the context, at most 32,000 tokens.
 - Below 100,000 tokens: Claude's per-file read size is reduced and Codex plugins are off.

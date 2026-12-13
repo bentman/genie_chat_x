@@ -14,6 +14,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.environment import (
+    _build_recommendations,
     build_cuda_subprocess_env,
     detect_cuda_toolkit,
     detect_os_and_arch,
@@ -148,6 +149,37 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
         chosen_arm64 = select_recommended_python(candidates, "arm64")
         self.assertIsNotNone(chosen_arm64)
         self.assertEqual(chosen_arm64["arch"], "arm64")
+
+    def test_check_recommendations_for_geniex_and_nvidia(self) -> None:
+        missing = {"status": "missing", "reason": "not found"}
+        python_info = {"venv": {"status": "detected"}}
+        common = {"memory": {"totalBytes": 16 * 1024**3}, "python_info": python_info}
+
+        geniex = _build_recommendations(
+            os_info={"nativeArch": "arm64"},
+            gpus=[],
+            qualcomm={"status": "detected"},
+            llama_info={"llama-cuda": missing, "llama-cpu": missing, "llama-vulkan": missing},
+            **common,
+        )
+        self.assertEqual((geniex["defaultRuntime"], geniex["recommendedQuant"]), ("geniex", "Q4_0"))
+        self.assertEqual(geniex["recommendedContext"], 8192)  # GenieX GGUF default; AI Hub stays 4096
+        self.assertTrue(any("4,096" in note for note in geniex["notes"]))
+        self.assertTrue(any("genie" in note for note in geniex["notes"]))
+
+        rtx = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 4090", "totalVramBytes": 24 * 1024**3}
+        nvidia = _build_recommendations(
+            os_info={"nativeArch": "x64"},
+            gpus=[rtx],
+            qualcomm={},
+            llama_info={"llama-cuda": {"status": "detected", "reason": ""}, "llama-cpu": missing, "llama-vulkan": missing},
+            **common,
+        )
+        self.assertEqual((nvidia["defaultRuntime"], nvidia["recommendedQuant"]), ("llama-cuda", "Q4_K_M or larger"))
+        self.assertEqual(nvidia["recommendedContext"], 0)  # chat and agents: the model's own, fitted by llama serve
+        self.assertTrue(any("27-32B" in note for note in nvidia["notes"]))
+        self.assertTrue(any("largest quant" in note for note in nvidia["notes"]))
+        self.assertTrue(any(note.startswith("Chats use the model's own context") for note in nvidia["notes"]))
 
     def test_detect_cuda_toolkit_13_x64_and_12_bin_layouts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -72,6 +72,10 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._loaded_model: str | None = None
         self._active_ctx_len: int | None = None
         self._loaded_launch_signature: tuple[Any, ...] | None = None
+        # Launch parameters of the loaded model, reused while it stays loaded: measuring free memory
+        # again with the model in it would shrink the context and force a reload.
+        self._loaded_params_key: tuple[Any, ...] | None = None
+        self._loaded_params: tuple[int, int | None, int, list[str]] | None = None
         self._load_state: str = "idle"
         self._last_error: str | None = None
         self._supports_reasoning_flag: bool | None = None
@@ -154,7 +158,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             n_ctx = int(raw_ctx)
         except (TypeError, ValueError):
             return None
-        return n_ctx if 512 <= n_ctx <= 262_144 else None
+        return n_ctx if 512 <= n_ctx <= 16_777_216 else None  # models now reach 1M+ tokens
 
     def is_owned_running(self) -> bool:
         with self._lock:
@@ -277,14 +281,10 @@ class LlamaCppAdapter(RuntimeAdapter):
             else:
                 reasoning_fmt_eff = "auto"
                 extra.extend(["--reasoning-format", "auto"])
-                if self._supports_reasoning_budget:
-                    think_budget = (
-                        int(prof_budget)
-                        if isinstance(prof_budget, int)
-                        else (3072 if ctx_len >= 16384 else (2048 if ctx_len >= 8192 else 1280))
-                    )
-                    reasoning_budget_eff = think_budget
-                    extra.extend(["--reasoning-budget", str(think_budget)])
+                if self._supports_reasoning_budget and isinstance(prof_budget, int):
+                    # Thinking is unrestricted (llama.cpp's default) unless the profile sets a budget.
+                    reasoning_budget_eff = int(prof_budget)
+                    extra.extend(["--reasoning-budget", str(reasoning_budget_eff)])
                 elif isinstance(prof_budget, int):
                     disclosures.append(
                         f"Installed llama.exe does not support --reasoning-budget; custom budget ({prof_budget}) was not applied."
@@ -350,6 +350,21 @@ class LlamaCppAdapter(RuntimeAdapter):
         sig_part = (reasoning_fmt_eff, reasoning_budget_eff, flash_eff, kv_k_eff, kv_v_eff)
         return extra, sig_part, disclosures
 
+    def _llama_process_env(self, binary: str, env_report: dict[str, Any] | None) -> tuple[dict[str, str] | None, str | None]:
+        """Environment and working folder for llama.exe (CUDA paths, custom model cache)."""
+        sub_env = build_cuda_subprocess_env((env_report or {}).get("cudaToolkit")) if self.mode == "cuda" else None
+        if self._custom_hf_cache_dir is not None:
+            sub_env = dict(sub_env or os.environ)
+            sub_env["LLAMA_CACHE"] = str(self._custom_hf_cache_dir.resolve())
+        bin_parent = Path(binary).parent
+        return sub_env, None if "windowsapps" in str(bin_parent).lower() else str(bin_parent)
+
+    @staticmethod
+    def _flags_context(entry: dict[str, Any], ctx_len: int) -> int:
+        """Context to size other flags by; when llama serve picks it (0), assume the model's own."""
+        model_ctx = (entry.get("ggufMeta") or {}).get("contextLength")
+        return ctx_len or (int(model_ctx) if isinstance(model_ctx, int) and model_ctx > 0 else 32768)
+
     def _build_launch_command(
         self,
         *,
@@ -358,7 +373,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         host: str,
         port: int,
         ctx_len: int,
-        gpu_layers: int,
+        gpu_layers: int | None,
         threads: int,
         model: str,
         profile: dict[str, Any] | None = None,
@@ -371,23 +386,14 @@ class LlamaCppAdapter(RuntimeAdapter):
             mmproj = entry.get("mmprojPath")
             if mmproj and Path(str(mmproj)).is_file():
                 cmd.extend(["--mmproj", str(mmproj)])
-        cmd.extend(
-            [
-                "--host",
-                host,
-                "--port",
-                str(port),
-                "-c",
-                str(ctx_len),
-                "-ngl",
-                str(gpu_layers),
-                "-t",
-                str(threads),
-                "--alias",
-                model,
-            ]
-        )
-        extra, _, _ = self._resolve_launch_flags(binary, ctx_len, profile)
+        cmd.extend(["--host", host, "--port", str(port)])
+        # Left unset, llama serve uses the model's own context and fits it and the GPU layers to free memory.
+        if ctx_len:
+            cmd.extend(["-c", str(ctx_len)])
+        if gpu_layers is not None:
+            cmd.extend(["-ngl", str(gpu_layers)])
+        cmd.extend(["-t", str(threads), "--alias", model])
+        extra, _, _ = self._resolve_launch_flags(binary, self._flags_context(entry, ctx_len), profile)
         cmd.extend(extra)
         return cmd
 
@@ -410,8 +416,14 @@ class LlamaCppAdapter(RuntimeAdapter):
         entry: dict[str, Any],
         env_report: dict[str, Any] | None,
         profile: dict[str, Any] | None = None,
-    ) -> tuple[int, int, int, list[str]]:
-        """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile."""
+        *,
+        model_context: bool = False,
+    ) -> tuple[int, int | None, int, list[str]]:
+        """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile.
+
+        ctx_len 0 leaves the context to `llama serve` (the model's own, fitted to free memory).
+        gpu_layers None leaves GPU layer placement to `llama serve` (its --fit default).
+        """
         disclosures: list[str] = []
         mem = (env_report or {}).get("memory") or get_memory_info()
         gpus = (env_report or {}).get("gpus") or []
@@ -420,44 +432,50 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         prof_ctx = profile.get("contextSize") if isinstance(profile, dict) else None
         has_prof_ctx = isinstance(prof_ctx, int) and prof_ctx > 0
-        default_ctx = int(prof_ctx) if has_prof_ctx else int(self.context_override or rec.get("recommendedContext") or 4096)
-
         meta = entry.get("ggufMeta") or {}
-        if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0:
-            max_model_ctx = int(meta["contextLength"])
-            if default_ctx > max_model_ctx:
-                if has_prof_ctx:
-                    disclosures.append(
-                        f"Profile contextSize ({default_ctx}) exceeded model maximum ({max_model_ctx}); clamped to {max_model_ctx}."
-                    )
-                default_ctx = max_model_ctx
-
+        max_model_ctx = int(meta["contextLength"]) if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
         llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
-        fit = estimate_llama_fit(
-            int(entry.get("sizeBytes") or 0),
-            runtime_id=self.runtime_id,
-            avail_phys_bytes=int(mem["availBytes"]),
-            total_phys_bytes=int(mem["totalBytes"]),
-            total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-            free_vram_bytes=(nv_gpu or {}).get("freeVramBytes") if nv_gpu else None,
-            context_length=default_ctx,
-            model_name=str(entry.get("name") or ""),
-            quant=str(entry.get("precision") or ""),
-            layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
-            architecture=str(meta.get("architecture") or ""),
-            head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
-            head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
-            head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
-            kv_type_k=llama_cfg.get("kvCacheTypeK"),
-            kv_type_v=llama_cfg.get("kvCacheTypeV"),
-        )
+
+        def fit_at(context: int) -> dict[str, Any]:
+            return estimate_llama_fit(
+                int(entry.get("sizeBytes") or 0),
+                runtime_id=self.runtime_id,
+                avail_phys_bytes=int(mem["availBytes"]),
+                total_phys_bytes=int(mem["totalBytes"]),
+                total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
+                free_vram_bytes=(nv_gpu or {}).get("freeVramBytes") if nv_gpu else None,
+                context_length=context,
+                model_name=str(entry.get("name") or ""),
+                quant=str(entry.get("precision") or ""),
+                layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
+                architecture=str(meta.get("architecture") or ""),
+                head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
+                head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
+                head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
+                kv_type_k=llama_cfg.get("kvCacheTypeK"),
+                kv_type_v=llama_cfg.get("kvCacheTypeV"),
+                attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
+            )
 
         if has_prof_ctx or self.context_override:
-            ctx_len = default_ctx
+            ctx_len = int(prof_ctx) if has_prof_ctx else int(self.context_override)
+            if max_model_ctx and ctx_len > max_model_ctx:
+                if has_prof_ctx:
+                    disclosures.append(
+                        f"Profile contextSize ({ctx_len}) exceeded model maximum ({max_model_ctx}); clamped to {max_model_ctx}."
+                    )
+                ctx_len = max_model_ctx
+        elif model_context or self.mode == "cuda":
+            # llama serve fits the model's own context to free GPU memory (its --fit default).
+            ctx_len = 0
         else:
-            ctx_len = int(fit.get("recommendedContext") or default_ctx)
+            default_ctx = int(rec.get("recommendedContext") or 4096)
+            if max_model_ctx:
+                default_ctx = min(default_ctx, max_model_ctx)
+            ctx_len = int(fit_at(default_ctx).get("recommendedContext") or default_ctx)
 
         prof_ngl = llama_cfg.get("gpuLayers")
+        gpu_layers: int | None
         if self.mode == "cpu":
             gpu_layers = 0
             if isinstance(prof_ngl, int) and prof_ngl > 0:
@@ -467,7 +485,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         elif isinstance(prof_ngl, int):
             gpu_layers = prof_ngl
         else:
-            gpu_layers = int(fit.get("recommendedGpuLayers") or 0)
+            gpu_layers = None
 
         cpu_info = (env_report or {}).get("cpu") or {}
         physical = cpu_info.get("physicalCores")
@@ -547,8 +565,12 @@ class LlamaCppAdapter(RuntimeAdapter):
         env_report: dict[str, Any] | None = None,
         wait_seconds: float = 60.0,
         profile: dict[str, Any] | None = None,
+        model_context: bool = False,
     ) -> dict[str, Any]:
-        """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally)."""
+        """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally).
+
+        model_context: without a profile context size, let llama serve use the model's own context.
+        """
         reachable, ready, external_models = self._probe_health()
         if reachable and not self.is_owned_running():
             if not ready:
@@ -573,12 +595,21 @@ class LlamaCppAdapter(RuntimeAdapter):
             rt_reason = ((env_report or {}).get("runtimes") or {}).get(self.runtime_id, {}).get("reason")
             raise FileNotFoundError(rt_reason or f"Compatible llama.exe for {self.runtime_id} was not found.")
 
-        ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(
-            entry,
-            env_report,
-            profile=profile,
+        prof = profile if isinstance(profile, dict) else {}
+        params_key = (
+            model,
+            model_context,
+            json.dumps({k: prof.get(k) for k in ("contextSize", "llama", "think")}, sort_keys=True, default=str),
         )
-        extra_flags, sig_part, flag_disclosures = self._resolve_launch_flags(binary, ctx_len, profile=profile)
+        if self.is_owned_running() and ready and self._loaded_params_key == params_key and self._loaded_params:
+            ctx_len, gpu_layers, threads, param_disclosures = self._loaded_params
+        else:
+            ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(
+                entry, env_report, profile=profile, model_context=model_context
+            )
+        _, sig_part, flag_disclosures = self._resolve_launch_flags(
+            binary, self._flags_context(entry, ctx_len), profile=profile
+        )
         launch_disclosures = [*param_disclosures, *flag_disclosures]
         launch_sig = (model, ctx_len, gpu_layers, sig_part)
 
@@ -587,7 +618,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "ready": True,
                 "model": model,
                 "switched": False,
-                "contextLength": ctx_len,
+                "contextLength": self._active_ctx_len or ctx_len,
                 "gpuLayers": gpu_layers,
                 "disclosures": launch_disclosures,
             }
@@ -598,42 +629,23 @@ class LlamaCppAdapter(RuntimeAdapter):
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 18182
 
-        cmd = llama_server_command_prefix(binary)
-        if entry.get("source") == "hf_cache":
-            cmd.extend(["-hf", model, "--offline"])
-        else:
-            cmd.extend(["-m", str(entry["entryPath"])])
-            mmproj = entry.get("mmprojPath")
-            if mmproj and Path(str(mmproj)).is_file():
-                cmd.extend(["--mmproj", str(mmproj)])
-        cmd.extend(
-            [
-                "--host",
-                host,
-                "--port",
-                str(port),
-                "-c",
-                str(ctx_len),
-                "-ngl",
-                str(gpu_layers),
-                "-t",
-                str(threads),
-                "--alias",
-                model,
-            ]
+        cmd = self._build_launch_command(
+            binary=binary,
+            entry=entry,
+            host=host,
+            port=port,
+            ctx_len=ctx_len,
+            gpu_layers=gpu_layers,
+            threads=threads,
+            model=model,
+            profile=profile,
         )
-        cmd.extend(extra_flags)
 
         self._stderr_tail.clear()
         self._last_error = None
         self._load_state = "loading"
 
-        sub_env = build_cuda_subprocess_env((env_report or {}).get("cudaToolkit")) if self.mode == "cuda" else None
-        if self._custom_hf_cache_dir is not None:
-            sub_env = dict(sub_env or os.environ)
-            sub_env["LLAMA_CACHE"] = str(self._custom_hf_cache_dir.resolve())
-        bin_parent = Path(binary).parent
-        proc_cwd = None if "windowsapps" in str(bin_parent).lower() else str(bin_parent)
+        sub_env, proc_cwd = self._llama_process_env(binary, env_report)
         with self._lock:
             self._process = subprocess.Popen(
                 cmd,
@@ -652,6 +664,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         while time.monotonic() < deadline:
             r_reach, r_ready, _ = self._probe_health(timeout=1.0)
             if r_reach and r_ready:
+                self._loaded_params_key = params_key
+                self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
+                if not ctx_len:
+                    # llama serve chose the context; report what it actually allocated.
+                    ctx_len = self._probe_live_context(timeout=2.0) or self._flags_context(entry, 0)
                 self._loaded_model = model
                 self._active_ctx_len = ctx_len
                 self._loaded_launch_signature = launch_sig
@@ -693,6 +710,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._loaded_model = None
         self._active_ctx_len = None
         self._loaded_launch_signature = None
+        self._loaded_params_key = None
+        self._loaded_params = None
         if self._load_state != "error":
             self._load_state = "idle"
         return {"stopped": True}

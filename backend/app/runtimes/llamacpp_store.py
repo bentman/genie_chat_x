@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from app.api.model_catalog import is_draft_gguf
 from app.api.models import ModelActionError, _SPLIT_RE, _detect_quant_tag
 from app.environment import app_data_dir, llama_hf_cache_dir, llama_server_command_prefix
 
@@ -97,6 +98,27 @@ def _skip_gguf_value(
         return None
     raise ValueError(f"Unsupported GGUF value type {vtype}")
 
+def _read_gguf_int_array(fh: Any, *, file_size: int | None = None) -> list[int] | None:
+    """Read a short array of integers (e.g. per-layer KV heads); skip anything else."""
+    hdr = fh.read(12)
+    if len(hdr) < 12:
+        raise EOFError
+    elem_type, count = struct.unpack("<IQ", hdr)
+    fmt = {4: "I", 5: "i", 10: "Q", 11: "q"}.get(elem_type)
+    if fmt is None or count > 4096:
+        if elem_type not in _GGUF_SCALAR_SIZES:
+            raise ValueError("Unexpected GGUF array type for head_count_kv")
+        byte_len = count * _GGUF_SCALAR_SIZES[elem_type]
+        if file_size is not None and fh.tell() + byte_len > file_size:
+            raise EOFError
+        fh.seek(byte_len, os.SEEK_CUR)
+        return None
+    raw = fh.read(count * _GGUF_SCALAR_SIZES[elem_type])
+    if len(raw) < count * _GGUF_SCALAR_SIZES[elem_type]:
+        raise EOFError
+    return list(struct.unpack(f"<{count}{fmt}", raw))
+
+
 def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
     """Read basic architecture, block count, KV heads, and context length from a GGUF header."""
     target = Path(path)
@@ -131,12 +153,16 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         or key.endswith(".attention.value_length")
                         or key.endswith(".context_length")
                     )
-                    val = _skip_gguf_value(
-                        fh,
-                        vtype,
-                        file_size=file_size,
-                        decode_str=is_arch_str,
-                    )
+                    if vtype == 9 and key.endswith(".attention.head_count_kv"):
+                        # Hybrid models list KV heads per layer; layers without attention have 0.
+                        val = _read_gguf_int_array(fh, file_size=file_size)
+                    else:
+                        val = _skip_gguf_value(
+                            fh,
+                            vtype,
+                            file_size=file_size,
+                            decode_str=is_arch_str,
+                        )
                     if val is not None and is_target:
                         raw_meta[key] = val
                         arch_now = str(raw_meta.get("general.architecture") or "").strip()
@@ -169,7 +195,12 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
             ("context_length", "contextLength"),
         ):
             val = raw_meta.get(f"{arch}.{suffix}")
-            if isinstance(val, int) and val > 0:
+            if isinstance(val, list) and field == "headCountKv":
+                attention = [v for v in val if v > 0]
+                if attention:
+                    out["headCountKv"] = max(attention)
+                    out["attentionLayers"] = len(attention)
+            elif isinstance(val, int) and val > 0:
                 out[field] = val
     return out
 
@@ -248,7 +279,7 @@ def inspect_hf_cache_entry(
 
     all_ggufs = sorted([p for p in snap_dir.rglob("*.gguf") if p.is_file()], key=lambda p: p.name.lower())
     proj_files = [p for p in all_ggufs if "mmproj" in p.name.lower()]
-    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower()]
+    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
     if not main_files:
         return None
 
@@ -303,7 +334,7 @@ def _scan_hf_cache_ids(root: Path) -> list[str]:
         if snap_dir is None:
             continue
         main_files = sorted(
-            [p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower()],
+            [p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower() and not is_draft_gguf(p)],
             key=lambda p: p.name.lower(),
         )
         seen_quants: list[str] = []
@@ -437,7 +468,7 @@ def remove_hf_cached_model(
         ) from unlink_errors[0]
 
     remaining_weights = [
-        p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower()
+        p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower() and not is_draft_gguf(p)
     ]
     if not remaining_weights:
         shutil.rmtree(repo_dir)
@@ -547,7 +578,7 @@ class GgufModelStore:
             if not all_ggufs:
                 raise ModelActionError(f"No .gguf files found in folder: {raw}")
             proj_candidates = [p for p in all_ggufs if "mmproj" in p.name.lower()]
-            main_candidates = [p for p in all_ggufs if "mmproj" not in p.name.lower()]
+            main_candidates = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
             if not main_candidates:
                 raise ModelActionError(f"Only mmproj file(s) found in folder: {raw}")
             stems = {_SPLIT_RE.sub("", p.name) for p in main_candidates}

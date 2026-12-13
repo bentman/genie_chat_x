@@ -455,6 +455,21 @@ def detect_python_and_venv(
     return detect(repo_root, os_info, required_packages=required_packages)
 
 
+_NVIDIA_FIT_HINTS = (  # by total GPU memory; each bound sits half a GiB above a real card size
+    (5.5, "1-4B models at Q4_K_M"),
+    (11.5, "4B models at Q8_0, or 7-9B at Q4_K_M"),
+    (15.5, "8B models at Q6_K/Q8_0, or 12-14B at Q4_K_M"),
+    (23.5, "14B models at Q6_K, or 20-24B at Q4_K_M"),
+    (31.5, "27-32B models at Q4_K_M/Q5_K_M"),
+    (47.5, "32B models at Q6_K/Q8_0"),
+)
+
+
+def _nvidia_fit_hint(total_vram_bytes: int | None) -> str:
+    gib = (total_vram_bytes or 0) / (1024**3)
+    return next((hint for below, hint in _NVIDIA_FIT_HINTS if gib < below), "70B models at Q4_K_M and up")
+
+
 def _build_recommendations(
     *,
     os_info: dict[str, Any],
@@ -487,31 +502,46 @@ def _build_recommendations(
     recommended_quant = "Q4_K_M"
     recommended_context = 4096
     summary = ""
+    notes: list[str] = []
 
     if native_arch == "arm64":
+        # Q4_0 is the Hexagon NPU starting point; GenieX GGUF chats default to 8192 (AI Hub models are fixed at 4096).
+        recommended_quant = "Q4_0"
+        recommended_context = 8192
+        if qualcomm.get("status") == "detected" or qualcomm.get("hardwareDetected"):
+            notes.append(
+                "GGUF models start chats at 8,192 tokens of context (change it per model under Models > Profile). "
+                "Qualcomm AI Hub models are fixed at 4,096."
+            )
         if qualcomm.get("status") == "detected":
             default_runtime = "geniex"
-            recommended_quant = "Q4_0"
-            recommended_context = 4096
             summary = "Qualcomm Snapdragon ARM64 detected with GenieX ready."
         else:
             default_runtime = "geniex" if qualcomm.get("hardwareDetected") else None
-            recommended_quant = "Q4_0"
             summary = str(qualcomm.get("reason") or "Qualcomm GenieX is not ready.")
             setup_steps.append(
                 "Install Qualcomm GenieX CLI so geniex.exe is on PATH or in %LOCALAPPDATA%\\GenieX CLI\\geniex.exe."
             )
     else:
         # Windows x64 host
-        if nvidia_gpu:
-            vram_bytes = nvidia_gpu.get("totalVramBytes") or 0
-            vram_gb = vram_bytes / (1024**3) if vram_bytes else 0.0
-            recommended_context = 16384 if vram_gb >= 15.5 else (8192 if vram_gb >= 7.5 else 4096)
-            recommended_quant = "Q5_K_M" if vram_gb >= 15.5 else ("Q4_K_M" if vram_gb >= 5.5 else "Q4_K_S")
-
+        chat_note = (
+            f"Chats start at {recommended_context:,} tokens of context and use less if the model would not fit "
+            "(change it per model under Models > Profile)."
+        )
         if cuda_rt["status"] == "detected":
             default_runtime = "llama-cuda"
             summary = f"Windows x64 with NVIDIA CUDA ready ({nvidia_gpu['name']})."
+            # 0: the model's own context, fitted to free GPU memory by llama serve.
+            recommended_context = 0
+            recommended_quant = "Q4_K_M or larger"
+            chat_note = (
+                "Chats use the model's own context, fitted to free GPU memory by llama serve, which also places "
+                "the GPU layers (set either per model under Models > Profile)."
+            )
+            notes.append(f"Fits this GPU well: {_nvidia_fit_hint(nvidia_gpu.get('totalVramBytes'))}.")
+            notes.append(
+                "Pick the largest quant the Models tab shows as a GPU fit; Q4_K_M is the smallest worth using."
+            )
         elif nvidia_gpu and cuda_rt["status"] in ("missing", "incompatible"):
             warnings.append(str(cuda_rt["reason"]))
             setup_steps.append(str(cuda_rt["reason"]))
@@ -536,12 +566,22 @@ def _build_recommendations(
             setup_steps.append(str(cpu_rt["reason"]))
             if other_gpu:
                 warnings.append(str(vulkan_rt["reason"]))
+        if default_runtime:
+            notes.append(chat_note)
+
+    if default_runtime == "geniex":
+        notes.append(
+            "Coding agents started with genie pick their own context from the model and free memory (16,384 tokens or more)."
+        )
+    elif default_runtime:
+        notes.append("Coding agents started with genie use the model's own context, fitted to free memory by llama serve.")
 
     return {
         "defaultRuntime": default_runtime,
         "recommendedQuant": recommended_quant,
         "recommendedContext": recommended_context,
         "summary": summary,
+        "notes": notes,
         "warnings": warnings,
         "setupSteps": setup_steps,
         "deferredCapabilities": {
@@ -690,8 +730,11 @@ def format_environment_report(report: dict[str, Any]) -> str:
         rt = runtimes[key]
         lines.append(f"  - {key:12s} [{rt['status']}] {rt['reason']}")
 
-    lines.append(f"Recommended:  runtime={rec['defaultRuntime'] or 'none'}, quant={rec['recommendedQuant']}, ctx={rec['recommendedContext']}")
+    ctx_text = rec["recommendedContext"] or "model's own (fitted by llama serve)"
+    lines.append(f"Recommended:  runtime={rec['defaultRuntime'] or 'none'}, quant={rec['recommendedQuant']}, ctx={ctx_text}")
     lines.append(f"Summary:      {rec['summary']}")
+    for note in rec.get("notes") or []:
+        lines.append(f"Note:         {note}")
 
     if rec["warnings"]:
         lines.append("Warnings:")

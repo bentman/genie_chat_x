@@ -25,6 +25,7 @@ from app.api.chat import (
     compute_max_tokens,
 )
 from app.api.files import FileExtractionError, extract_file_text
+from app.api.model_catalog import _classify_llama_gguf_compatibility
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -340,6 +341,8 @@ class ModelAdvisorTests(unittest.TestCase):
             {"rfilename": "Q4_0/model-00002-of-00002.gguf", "size": 1_000_000_000},
             {"rfilename": "model-Q8_0.gguf", "size": 9_500_000_000},
             {"rfilename": "mmproj-model-f16.gguf", "size": 500_000_000},
+            {"rfilename": "MTP/mtp-model-Q8_0.gguf", "size": 440_000_000},
+            {"rfilename": "mtp-model.gguf", "size": 440_000_000},
         ]
         res = analyze_hf_siblings(
             siblings,
@@ -358,6 +361,15 @@ class ModelAdvisorTests(unittest.TestCase):
 
         self.assertEqual(q8["compatibility"]["status"], "gpu_cpu_supported")
         self.assertEqual(q8["memoryFit"]["tier"], "exceeds")
+        # MTP draft heads are neither variants nor extra shards.
+        self.assertEqual(set(variants), {"Q4_0", "Q8_0"})
+        self.assertEqual(q8["splitCount"], 1)
+
+        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16")}
+        self.assertIn("Unsloth Dynamic", labels["UD-Q4_K_XL"]["label"])
+        self.assertIn("Low-bit", labels["Q3_K_M"]["label"])
+        self.assertIn("Low-bit", labels["UD-Q2_K_XL"]["label"])
+        self.assertEqual(labels["BF16"]["status"], "heavy_or_unoptimized")
 
         tight = estimate_memory_fit(6_200_000_000, 9_000_000_000, 16_000_000_000)
         self.assertEqual(tight["tier"], "tight")
@@ -488,8 +500,9 @@ class ChatAndBudgetTests(unittest.TestCase):
         self.assertIsInstance(content, list)
         self.assertEqual(len(content), 4)  # 1 text part + 3 capped image_url parts
         self.assertTrue(any("max 3 images" in d.lower() for d in res["disclosures"]))
+        # The reply may use the room left after the prompt and the three images (512 tokens each).
         mt = compute_max_tokens(context_tokens=4096, api_messages=res["apiMessages"], enable_think=False)
-        self.assertEqual(mt, 1536)
+        self.assertTrue(2000 < mt < 4096 - 3 * 512 - 128, mt)
 
 
 class ServerSecurityAndRoutingTests(unittest.TestCase):

@@ -217,6 +217,40 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-ctk") + 1], "q8_0")
             self.assertEqual(cmd[cmd.index("-ctv") + 1], "q8_0")
             self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], "1024")
+            self.assertEqual((cmd[cmd.index("-c") + 1], cmd[cmd.index("-ngl") + 1]), ("8192", "99"))
+
+            # Left unset, llama serve picks the context (model's own) and places GPU layers itself (--fit).
+            auto_cmd = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe",
+                entry={"entryPath": str(root / "m.gguf"), "mmprojPath": None},
+                host="127.0.0.1",
+                port=18182,
+                ctx_len=0,
+                gpu_layers=None,
+                threads=8,
+                model="openbmb/MiniCPM5-2B-GGUF:Q8_0",
+            )
+            self.assertNotIn("-c", auto_cmd)
+            self.assertNotIn("-ngl", auto_cmd)
+
+            # Chat on NVIDIA: llama serve fits the model's own context and places the layers.
+            gib = 1024**3
+            env = {
+                "memory": {"availBytes": 32 * gib, "totalBytes": 64 * gib},
+                "gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * gib, "freeVramBytes": 10.5 * gib}],
+                "cpu": {"physicalCores": 8},
+            }
+
+            def chat_launch(size_gib: float, meta: dict, profile: dict | None = None, **kw):  # noqa: ANN202
+                entry = {"name": "org/M-GGUF", "precision": "Q4_K_M", "sizeBytes": int(size_gib * gib), "ggufMeta": meta}
+                return adapter._compute_launch_params(entry, env, profile=profile, **kw)
+
+            small = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
+            self.assertEqual(chat_launch(2.5, small)[:2], (0, None))
+            # A saved size still wins, clamped to the model's maximum.
+            self.assertEqual(chat_launch(2.5, small, {"contextSize": 8192, "llama": {"gpuLayers": 20}})[:2], (8192, 20))
+            self.assertEqual(chat_launch(2.5, small, {"contextSize": 500_000})[0], 131072)
+            self.assertEqual(chat_launch(2.5, small, model_context=True)[:2], (0, None))
 
             # Think unsupported (LFM3-VL) disables think and discloses if requested
             req = adapter.build_chat_request(

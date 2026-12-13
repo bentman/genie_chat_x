@@ -37,7 +37,7 @@ IMAGE_MIME_TYPES: dict[str, str] = {
     ".gif": "image/gif",
 }
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
-DEFAULT_MAX_EXTRACT_CHARS = 24_000
+DEFAULT_MAX_EXTRACT_CHARS = 1_000_000  # chat trims to the loaded context and says so
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
