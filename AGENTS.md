@@ -1,9 +1,9 @@
 # AGENTS.md
 
-Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used by non-technical family for everyday search and research, with no cloud account or subscription.
+Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyday search and research, with no cloud account or subscription.
 
 ## Commands
-- Run app: `Launch GenieChatX.cmd` (creates `backend\.venv` and installs deps on first launch)
+- Run app: `GenieChatX.cmd` (creates `backend\.venv` and installs deps on first launch)
 - Tests (from `backend\`): `.venv\Scripts\python.exe -B -m unittest discover -s tests`
 - Frontend syntax check: `node --check frontend/app.js`
 - Do not use bare `python`; use the app's venv.
@@ -12,7 +12,8 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used by non-
 - `backend/app/`: stdlib `http.server` backend. `api/` (chat, models, search, files, geniex), `runtimes/` (GenieX and llama.cpp adapters, profiles), `server.py`, `environment.py`
 - `frontend/`: vanilla JS/HTML/CSS, no build step, runs via `msedge --app`
 - Config and conversations are stored per machine in the Windows user profile; nothing syncs.
-- Default end-user launcher is `Launch GenieChatX.cmd`
+- Default end-user launcher is `GenieChatX.cmd`
+- Auxiliary cli-agent wrapper `genie-launch.cmd` 
 
 ## Runtimes (by hardware)
 - ARM64 / Snapdragon X (NPU): default to `geniex serve`. GenieX serves GGUF and NPU models.
@@ -30,5 +31,5 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used by non-
 ## Working rules
 - Make the smallest change that does the job; do not refactor large files without proposal/approval.
 - Prefer update to existing tests for each behaviour change over creating new; run the tests before finishing.
-- Never run, download, or delete models or touch user conversations/settings while testing.
+- Never touch user conversations/settings while testing.
 - Do not commit, push, or edit `.gitignore` unless asked.

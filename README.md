@@ -61,16 +61,16 @@ Install llama.app; genie_chat_x will use CPU mode:
 irm https://llama.app/install.ps1 | iex
 ```
 
-AMD GPU and Intel GPU/NPU support is currently best-effort.
+> AMD GPU and Intel GPU/NPU is not yet supported - coming soon: "best-effort" support in development.
 
 ---
 
 ## 🚀 2. Launch
 
-Double-click **`Launch GenieChatX.cmd`** or run:
+Double-click **`GenieChatX.cmd`** or run:
 
 ```powershell
-& ".\Launch GenieChatX.cmd"
+& ".\GenieChatX.cmd"
 ```
 
 The first launch creates `backend\.venv`, installs dependencies, starts the local backend, and opens the app in Microsoft Edge App Mode. If Edge is unavailable, it opens in your default browser.
@@ -102,7 +102,7 @@ Open **Chat**, select a model, and enter a message.
 
 You can:
 
-* Drop or paste text and PDF documents
+* Drop or paste text and PDF documents - other docs do not yet have extractors and are prone to failure.
 * Drop or paste `.png`, `.jpg`, `.webp`, or `.gif` images
 * Enable **Think** for reasoning
 * Enable **Web Search** for current information
