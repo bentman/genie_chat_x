@@ -9,7 +9,6 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 _DISPLAY_CLASS_GUID = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
@@ -72,21 +71,17 @@ def _probe_nvidia_smi() -> tuple[list[dict[str, Any]], str | None]:
     _run_probe = environment._run_probe
     _CUDA_VERSION_RE = environment._CUDA_VERSION_RE
     driver_max_cuda: str | None = None
-    query_fields = "index,name,memory.total,memory.free,driver_version,compute_cap"
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        hdr_fut = pool.submit(_run_probe, ["nvidia-smi"], timeout=5.0)
-        gpu_fut = pool.submit(
-            _run_probe,
-            ["nvidia-smi", f"--query-gpu={query_fields}", "--format=csv,noheader,nounits"],
-            timeout=5.0,
-        )
-        code_hdr, out_hdr, _ = hdr_fut.result()
-        code, out, _ = gpu_fut.result()
+    code_hdr, out_hdr, _ = _run_probe(["nvidia-smi"], timeout=5.0)
     if code_hdr == 0 and out_hdr:
         match = _CUDA_VERSION_RE.search(out_hdr)
         if match:
             driver_max_cuda = match.group(1)
 
+    query_fields = "index,name,memory.total,memory.free,driver_version,compute_cap"
+    code, out, _ = _run_probe(
+        ["nvidia-smi", f"--query-gpu={query_fields}", "--format=csv,noheader,nounits"],
+        timeout=5.0,
+    )
     has_cc = True
     if code != 0 or not out.strip():
         has_cc = False
@@ -276,11 +271,8 @@ def _probe_display_adapters_wmi() -> list[dict[str, Any]]:
 
 def detect_gpus() -> list[dict[str, Any]]:
     """Detect all display/compute GPUs without stopping at integrated graphics."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        nv_fut = pool.submit(_probe_nvidia_smi)
-        reg_fut = pool.submit(_probe_display_adapters_registry)
-        nv_gpus, _ = nv_fut.result()
-        reg_gpus = reg_fut.result()
+    nv_gpus, _ = _probe_nvidia_smi()
+    reg_gpus = _probe_display_adapters_registry()
     if not reg_gpus:
         reg_gpus = _probe_display_adapters_wmi()
 
