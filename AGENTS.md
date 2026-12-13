@@ -32,4 +32,4 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 - Make the smallest change that does the job; do not refactor large files without proposal/approval.
 - Prefer update to existing tests for each behaviour change over creating new; run the tests before finishing.
 - Never touch user conversations/settings while testing.
-- Do not commit, push, or edit `.gitignore` unless asked.
+- `git`: Stay on `main` for work. Do not commit, push, or edit `.gitignore` unless asked.
