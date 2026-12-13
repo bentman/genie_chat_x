@@ -266,6 +266,46 @@ def _resolve_snapshot_dir(repo_dir: Path) -> Path | None:
             return sub
     return subdirs[0] if subdirs else None
 
+def _build_hf_entry(
+    repo: str,
+    precision: str,
+    matched: list[Path],
+    chosen_mmproj: Path | None,
+    mmproj_size: int,
+    repo_dir: Path,
+    snap_dir: Path,
+) -> dict[str, Any]:
+    total_bytes = sum(p.stat().st_size for p in matched) + mmproj_size
+    return {
+        "id": f"{repo}:{precision}",
+        "name": repo,
+        "precision": precision,
+        "type": "vlm" if chosen_mmproj else "llm",
+        "runtime": "llama.cpp",
+        "source": "hf_cache",
+        "managed": True,
+        "entryPath": str(matched[0]),
+        "files": [str(p) for p in matched],
+        "mmprojPath": str(chosen_mmproj) if chosen_mmproj else None,
+        "sizeBytes": total_bytes,
+        "ggufMeta": read_gguf_metadata(matched[0]),
+        "repoDir": str(repo_dir),
+        "snapshotDir": str(snap_dir),
+    }
+
+
+def _scan_repo_ggufs(repo_dir: Path) -> tuple[Path, list[Path], list[Path]] | None:
+    snap_dir = _resolve_snapshot_dir(repo_dir)
+    if snap_dir is None:
+        return None
+    all_ggufs = sorted([p for p in snap_dir.rglob("*.gguf") if p.is_file()], key=lambda p: p.name.lower())
+    proj_files = [p for p in all_ggufs if "mmproj" in p.name.lower()]
+    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
+    if not main_files:
+        return None
+    return snap_dir, proj_files, main_files
+
+
 def inspect_hf_cache_entry(
     model_id: str,
     *,
@@ -290,15 +330,10 @@ def inspect_hf_cache_entry(
     if not repo_dir.is_relative_to(root) or not repo_dir.is_dir():
         return None
 
-    snap_dir = _resolve_snapshot_dir(repo_dir)
-    if snap_dir is None:
+    scanned = _scan_repo_ggufs(repo_dir)
+    if scanned is None:
         return None
-
-    all_ggufs = sorted([p for p in snap_dir.rglob("*.gguf") if p.is_file()], key=lambda p: p.name.lower())
-    proj_files = [p for p in all_ggufs if "mmproj" in p.name.lower()]
-    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
-    if not main_files:
-        return None
+    snap_dir, proj_files, main_files = scanned
 
     if req_prec:
         matched = [p for p in main_files if _hf_quant_for_path(p, snap_dir).upper() == req_prec.upper()]
@@ -317,50 +352,9 @@ def inspect_hf_cache_entry(
         precision = first_tag
 
     chosen_mmproj = min(proj_files, key=lambda p: p.stat().st_size) if proj_files else None
-    total_bytes = sum(p.stat().st_size for p in matched) + (chosen_mmproj.stat().st_size if chosen_mmproj else 0)
-    meta = read_gguf_metadata(matched[0])
-    return {
-        "id": f"{repo}:{precision}",
-        "name": repo,
-        "precision": precision,
-        "type": "vlm" if chosen_mmproj else "llm",
-        "runtime": "llama.cpp",
-        "source": "hf_cache",
-        "managed": True,
-        "entryPath": str(matched[0]),
-        "files": [str(p) for p in matched],
-        "mmprojPath": str(chosen_mmproj) if chosen_mmproj else None,
-        "sizeBytes": total_bytes,
-        "ggufMeta": meta,
-        "repoDir": str(repo_dir),
-        "snapshotDir": str(snap_dir),
-    }
+    mmproj_size = chosen_mmproj.stat().st_size if chosen_mmproj else 0
+    return _build_hf_entry(repo, precision, matched, chosen_mmproj, mmproj_size, repo_dir, snap_dir)
 
-def _scan_hf_cache_ids(root: Path) -> list[str]:
-    if not root.is_dir():
-        return []
-    ids: list[str] = []
-    for repo_dir in sorted(root.glob("models--*"), key=lambda p: p.name.lower()):
-        if not repo_dir.is_dir():
-            continue
-        rest = repo_dir.name[len("models--"):]
-        if "--" not in rest:
-            continue
-        owner, repo_name = rest.split("--", 1)
-        snap_dir = _resolve_snapshot_dir(repo_dir)
-        if snap_dir is None:
-            continue
-        main_files = sorted(
-            [p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower() and not is_draft_gguf(p)],
-            key=lambda p: p.name.lower(),
-        )
-        seen_quants: list[str] = []
-        for p in main_files:
-            q = _hf_quant_for_path(p, snap_dir)
-            if q not in seen_quants:
-                seen_quants.append(q)
-                ids.append(f"{owner}/{repo_name}:{q}")
-    return ids
 
 def list_hf_cached_models(
     binary: str | None = None,
@@ -368,67 +362,60 @@ def list_hf_cached_models(
     cache_dir: Path | None = None,
     use_cache_env: bool = False,
 ) -> list[dict[str, Any]]:
-    """List HF-cached GGUF models via `llama serve --cache-list` (with direct HF cache scan fallback)."""
+    """List HF-cached GGUF models in a single pass over the Hugging Face cache directory."""
+    del binary, use_cache_env
     root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
-    cached_ids: list[str] = []
-
-    if binary and Path(binary).is_file():
-        env = None
-        if use_cache_env:
-            env = os.environ.copy()
-            env["LLAMA_CACHE"] = str(root)
-        try:
-            proc = subprocess.run(
-                [*llama_server_command_prefix(binary), "--cache-list"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                env=env,
-                creationflags=_CREATE_NO_WINDOW,
-                check=False,
-            )
-            if proc.returncode == 0:
-                cached_ids = parse_llama_cache_list(proc.stdout)
-        except (OSError, subprocess.SubprocessError):
-            cached_ids = []
-
-    if not cached_ids:
-        cached_ids = _scan_hf_cache_ids(root)
+    if not root.is_dir():
+        return []
 
     grouped: dict[str, dict[str, Any]] = {}
-    for mid in cached_ids:
-        entry = inspect_hf_cache_entry(mid, cache_dir=root)
-        if not entry:
+    for repo_dir in sorted(root.glob("models--*"), key=lambda p: p.name.lower()):
+        if not repo_dir.is_dir():
             continue
-        name = str(entry["name"])
-        prec = str(entry["precision"])
-        bucket = grouped.setdefault(
-            name,
-            {
-                "name": name,
-                "sizeBytes": 0,
-                "runtime": "llama.cpp",
-                "type": str(entry.get("type") or "llm"),
-                "precisions": [],
-                "variants": {},
-            },
-        )
-        if entry.get("type") == "vlm":
-            bucket["type"] = "vlm"
-        if prec not in bucket["precisions"]:
-            bucket["precisions"].append(prec)
-        bucket["sizeBytes"] += int(entry.get("sizeBytes") or 0)
-        bucket["variants"][prec] = {
-            "id": entry["id"],
-            "managed": True,
-            "source": "hf_cache",
-            "missingOnDisk": False,
-            "entryPath": str(entry["entryPath"]),
-            "sizeBytes": int(entry.get("sizeBytes") or 0),
-            "ggufMeta": entry.get("ggufMeta") or {},
-        }
+        rest = repo_dir.name[len("models--"):]
+        if "--" not in rest:
+            continue
+        owner, repo_name = rest.split("--", 1)
+        repo = f"{owner}/{repo_name}"
+        scanned = _scan_repo_ggufs(repo_dir)
+        if scanned is None:
+            continue
+        snap_dir, proj_files, main_files = scanned
+        chosen_mmproj = min(proj_files, key=lambda p: p.stat().st_size) if proj_files else None
+        mmproj_size = chosen_mmproj.stat().st_size if chosen_mmproj else 0
+
+        by_quant: dict[str, list[Path]] = {}
+        for p in main_files:
+            q = _hf_quant_for_path(p, snap_dir)
+            by_quant.setdefault(q, []).append(p)
+
+        for prec, matched in by_quant.items():
+            entry = _build_hf_entry(repo, prec, matched, chosen_mmproj, mmproj_size, repo_dir, snap_dir)
+            bucket = grouped.setdefault(
+                repo,
+                {
+                    "name": repo,
+                    "sizeBytes": 0,
+                    "runtime": "llama.cpp",
+                    "type": str(entry.get("type") or "llm"),
+                    "precisions": [],
+                    "variants": {},
+                },
+            )
+            if entry.get("type") == "vlm":
+                bucket["type"] = "vlm"
+            if prec not in bucket["precisions"]:
+                bucket["precisions"].append(prec)
+            bucket["sizeBytes"] += int(entry.get("sizeBytes") or 0)
+            bucket["variants"][prec] = {
+                "id": entry["id"],
+                "managed": True,
+                "source": "hf_cache",
+                "missingOnDisk": False,
+                "entryPath": str(entry["entryPath"]),
+                "sizeBytes": int(entry.get("sizeBytes") or 0),
+                "ggufMeta": entry.get("ggufMeta") or {},
+            }
     return list(grouped.values())
 
 def remove_hf_cached_model(

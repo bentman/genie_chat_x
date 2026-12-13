@@ -13,6 +13,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -481,23 +482,35 @@ def detect_environment(
         "geniexCache": get_disk_info(Path.home() / ".cache"),
         "ggufCache": get_disk_info(llama_hf_cache_dir()),
     }
-    gpus = detect_gpus()
-    cuda_toolkit = detect_cuda_toolkit() if os_info.get("nativeArch") == "x64" else {
-        "status": "incompatible",
-        "active": None,
-        "installations": [],
-        "reason": "CUDA Toolkit detection applies to x64 Windows hosts.",
-    }
-    qualcomm = detect_qualcomm_and_geniex(os_info, cpu_info, gpus)
-    python_info = detect_python_and_venv(root, os_info)
-    llama_info = detect_llama_runtimes(
-        root,
-        os_info,
-        gpus,
-        custom_path=custom_llama_path,
-        llama_base_url=llama_base_url,
-        cuda_toolkit=cuda_toolkit,
-    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        gpus_fut = pool.submit(detect_gpus)
+        cuda_fut = (
+            pool.submit(detect_cuda_toolkit)
+            if os_info.get("nativeArch") == "x64"
+            else None
+        )
+        py_fut = pool.submit(detect_python_and_venv, root, os_info)
+        gpus = gpus_fut.result()
+        cuda_toolkit = cuda_fut.result() if cuda_fut is not None else {
+            "status": "incompatible",
+            "active": None,
+            "installations": [],
+            "reason": "CUDA Toolkit detection applies to x64 Windows hosts.",
+        }
+        python_info = py_fut.result()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        qc_fut = pool.submit(detect_qualcomm_and_geniex, os_info, cpu_info, gpus)
+        llama_fut = pool.submit(
+            detect_llama_runtimes,
+            root,
+            os_info,
+            gpus,
+            custom_path=custom_llama_path,
+            llama_base_url=llama_base_url,
+            cuda_toolkit=cuda_toolkit,
+        )
+        qualcomm = qc_fut.result()
+        llama_info = llama_fut.result()
 
     runtimes = {
         "geniex": {

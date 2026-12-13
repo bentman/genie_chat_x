@@ -9,7 +9,7 @@ from pathlib import Path
 from app.api.launch import REPO_ROOT, shim_dir
 
 SHIM_NAMES = ("genie.cmd",)
-OLD_SHIM_NAMES = ("genie-launch.cmd",)  # written by earlier installs; removed on --install and --uninstall
+OLD_SHIM_NAMES = ("genie-launch.cmd",)  # removed on --install and --uninstall
 
 
 def edit_path(current: str, folder: str, *, add: bool) -> str:

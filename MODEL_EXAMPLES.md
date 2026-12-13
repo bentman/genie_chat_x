@@ -49,8 +49,6 @@ On NVIDIA, chat and `genie` coding agents both get this full context: llama serv
 | 24GB (RTX 3090/4090) | Gemma 4 12B Q8_0 (256K)   | Qwen3.5-9B Q8_0 (256K)      | Ministral 3 8B Q8_0 (97K)   |
 | Snapdragon X+      | LFM3-VL-2B Q4_0             | Qwen3.5-4B Q4_0             | Qwen3.5-2B Q4_0             |
 
-Snapdragon X+ rows are carried over; they have not been re-measured.
-
 ## Fit reference (full context on the GPU)
 
 Size is the GGUF plus the vision projector, in GiB. KV is the cache added per token of context. "spills" means part of the model moves to system RAM even at 4K context (much slower).
@@ -143,7 +141,6 @@ Reading the table:
 - `Qwen3.5`, `Ministral 3` and `Gemma 4` repos ship a vision projector; the app loads it with the model, so its size is counted even for text use.
 - `LFM3-VL-2B`: vision, OCR, video, and GUI analysis only; not for multi-turn chat, coding, or complex reasoning.
 - `LFM3-1.7B`: text-only; fast tool calling, structured output, and instruction following; not recommended by Liquid AI for agentic coding or complex multi-step reasoning.
-- `LFM3-1.7B` and `MiniCPM5-15B-A2.5B` quality rankings are provisional pending independent benchmarks and local testing.
 - `Granite 4.2 3B`: no agentic-RL stage; `8B` has SWE/terminal/search RL.
 - `MiniCPM5`: `--min-p 0.0`; `--repeat-penalty 1.05` if repetition persists. `MiniCPM5-2B` official GGUFs are Q4_K_M, Q8_0, F16 only (no Q4_0).
 - Stock quantizations are the default; Artemis is an optional alternative with no statistically established advantage. Both Artemis repos ship `mmproj` BF16/F16.

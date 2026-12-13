@@ -1,16 +1,6 @@
 # Codex CLI — Local llama.cpp Integration
 
-## Objective
-
-Extend `genie_chat_x` to launch the native OpenAI Codex CLI using a
-local model hosted by `llama serve` or `llama-server`, similar to
-Ollama's agent-launch functionality.
-
-Codex remains responsible for agent orchestration, filesystem access,
-shell execution, sandboxing, approvals, and tool execution.
-The genie gateway accepts Codex's Responses API requests and translates
-them to the model server's Chat Completions endpoint
-(`/v1/chat/completions`), where llama.cpp provides model inference.
+Codex handles agent orchestration, filesystem access, shell execution, sandboxing, approvals, and tool execution. The genie gateway accepts Codex Responses API requests (`backend/agent_launch/format_responses.py`) and translates them to the model server's `/v1/chat/completions` (`llama serve` on x64, `geniex serve` on ARM64).
 
 ## Reference Usage
 
@@ -20,14 +10,11 @@ The launcher starts the local model server:
 llama serve -m $ModelPath `
   --host 127.0.0.1 `
   --port <free-port> `
-  -c 32768 `
-  -ngl <gpu-layers> `
   -t <threads> `
   --alias <model id>
 ```
 
-Reasoning, Flash Attention, and KV-cache flags are added from the
-model's GenieChatX profile.
+On x64, `llama serve` fits context and GPU layers to free memory automatically unless `--context` is passed; reasoning, Flash Attention, and KV-cache flags are added from the model's GenieChatX profile.
 
 It launches Codex with per-session configuration overrides pointing at
 the gateway, and puts the gateway's session key in `GENIE_SESSION_KEY`:
@@ -56,46 +43,11 @@ to three quarters of the context. `features.plugins=false` is added
 only below 100,000 tokens of context. User MCP servers whose program
 no longer exists are turned off with `mcp_servers.<name>.enabled=false`.
 
-## Implementation Requirements
+## Notes
 
-- Integrate with existing model discovery, hardware estimation,
-  backend selection, and server management in `genie_chat_x`.
-- The gateway presents the model as `genie-local`; the model server's
-  alias is the installed model id.
-- Readiness is `/health` on the model server returning 200.
-- Codex uses the OpenAI Responses API with the gateway; the gateway uses
-  Chat Completions with the model server.
-- Use per-invocation Codex configuration overrides rather than
-  modifying the user's existing Codex configuration.
-- Match Codex context and compaction limits to server capacity.
-- Preserve Codex's normal sandbox and approval behavior.
-- Support additional user-supplied Codex CLI arguments.
-- Preserve existing cloud-based Codex usage.
-- Never silently fall back to cloud inference.
-- Propagate Codex's exit code and clean up only owned processes.
-
-## Compatibility Considerations
-
-Native Responses API support does not guarantee complete Codex
-compatibility. Codex may send custom tools, namespace tools,
-additional_tools items, and other protocol extensions.
-
-genie-launch uses a Responses API compatibility adapter: the genie
-gateway (`backend/agent_launch/format_responses.py`).
-
-Local inference does not necessarily eliminate all external
-connections from Codex, MCP servers, plugins, or web-search tools.
-
-## Acceptance Criteria
-
-- Interactive and noninteractive (`codex exec`) operation.
-- Streaming responses.
-- Multi-turn conversations and context compaction.
-- Successful file reading, editing, and shell tool execution.
-- Correct tool-call and tool-result round trips.
-- Verified local inference without cloud fallback.
-- Normal Codex configuration remains unchanged.
-- Proper process ownership and cleanup.
+- Codex sees the model as `genie-local`; the model server's alias is the installed model id.
+- Per-invocation `-c` overrides leave the user's normal Codex configuration unchanged.
+- Local inference does not necessarily eliminate all external connections from MCP servers, plugins, or web-search tools.
 
 ## Research References
 
@@ -116,9 +68,3 @@ connections from Codex, MCP servers, plugins, or web-search tools.
 
 - Existing compatibility adapter for reference, if needed:
   https://github.com/hoho/codex-llama.cpp-bridge
-
-## Validation Status
-
-Direct integration is officially documented by llama.app.
-End-to-end compatibility must still be validated against the installed
-Codex and llama.cpp versions and the selected local model.

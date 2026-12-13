@@ -10,8 +10,9 @@ request to the model server's `/v1/chat/completions` (`llama serve` on x64,
 
 ## Server requirements
 - GGUF model with tool calling. The launcher starts `llama serve` with
-  loopback `--host`, a free `--port`, `-c <context>`, and `--alias <model id>`;
-  it does not pass `--jinja`. Claude Code sees the model as `genie-local`.
+  loopback `--host`, a free `--port`, and `--alias <model id>` (adding `-c <context>`
+  only when `--context` is passed); it does not pass `--jinja`. Claude Code sees
+  the model as `genie-local`.
 - Streaming must deliver the full SSE event sequence; Claude Code aborts
   streams that go idle. The gateway sends `ping` events every 5 seconds while
   the model works.

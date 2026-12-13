@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -242,11 +243,14 @@ def inspect_llama_binary(
     version = None
     devices_text = ""
     if arch == "x64":
-        code_v, out_v, err_v = _run_probe([*prefix, "--version"], timeout=4.0, env=sub_env)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ver_fut = pool.submit(_run_probe, [*prefix, "--version"], timeout=4.0, env=sub_env)
+            dev_fut = pool.submit(_run_probe, [*prefix, "--list-devices"], timeout=5.0, env=sub_env)
+            code_v, out_v, err_v = ver_fut.result()
+            code_d, out_d, _ = dev_fut.result()
         if code_v == 0:
             lines = [ln.strip() for ln in (out_v or err_v).splitlines() if ln.strip()]
             version = lines[0] if lines else None
-        code_d, out_d, _ = _run_probe([*prefix, "--list-devices"], timeout=5.0, env=sub_env)
         if code_d == 0:
             devices_text = out_d.strip()
 
@@ -415,7 +419,7 @@ def detect_llama_runtimes(
                 "or set Custom llama.exe Path in Models."
             )
 
-    # Report Vulkan / non-NVIDIA GPU status explicitly as deferred (leaving room for future update)
+    # Vulkan GPU acceleration for non-NVIDIA GPUs
     vulkan_note = ""
     if other_gpu and not nvidia_gpu and native_arch == "x64":
         vulkan_note = (

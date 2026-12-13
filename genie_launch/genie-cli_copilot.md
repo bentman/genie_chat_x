@@ -9,7 +9,7 @@ Copilot CLI can use a local model through its BYOK providers configuration. In g
 The launcher starts a GGUF model on loopback, then writes a session-only provider file and points `COPILOT_PROVIDERS_CONFIG` at it. `~/.copilot/providers.json` is not edited.
 
 ```powershell
-llama serve -m "C:\models\coder.gguf" --host 127.0.0.1 --port <free-port> -c 32768 -ngl <gpu-layers> -t <threads> --alias <model id>
+llama serve -m "C:\models\coder.gguf" --host 127.0.0.1 --port <free-port> -t <threads> --alias <model id>
 ```
 
 Session provider file (`copilot.providers.json` in the session's temporary folder):

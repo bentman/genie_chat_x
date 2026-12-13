@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -110,47 +111,65 @@ class LlamaCppAdapter(RuntimeAdapter):
                 return str(binary["path"])
         return find_llama_binary(self.binary_path)
 
+    def _http_get_json(self, path: str, timeout: float) -> tuple[int, Any] | None:
+        parsed = urllib.parse.urlparse(self.base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        prefix = parsed.path.rstrip("/")
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", f"{prefix}{path}", headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            payload = json.loads(raw.decode("utf-8")) if raw else None
+            return resp.status, payload
+        except (http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError):
+            return None
+        finally:
+            conn.close()
+
     def _probe_health(self, timeout: float = 1.2) -> tuple[bool, bool, list[str]]:
         """Return (reachable, ready_200, model_ids)."""
-        reachable = False
-        ready = False
+        parsed = urllib.parse.urlparse(self.base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        prefix = parsed.path.rstrip("/")
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
-            req = urllib.request.Request(f"{self.base_url}/health", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                reachable = True
-                ready = resp.status == 200
-        except urllib.error.HTTPError as exc:
+            conn.request("GET", f"{prefix}/health", headers={"Accept": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
             reachable = True
-            ready = exc.code == 200
-        except (urllib.error.URLError, TimeoutError, OSError):
+            ready = resp.status == 200
+        except (http.client.HTTPException, OSError, TimeoutError, ValueError):
+            conn.close()
             return False, False, []
 
         models: list[str] = []
         try:
-            req_m = urllib.request.Request(f"{self.base_url}/v1/models", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req_m, timeout=timeout) as resp:
-                if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    models = [
-                        str(item["id"])
-                        for item in payload.get("data", [])
-                        if isinstance(item, dict) and item.get("id")
-                    ]
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            conn.request("GET", f"{prefix}/v1/models", headers={"Accept": "application/json"})
+            resp_m = conn.getresponse()
+            raw_m = resp_m.read()
+            if resp_m.status == 200 and raw_m:
+                payload = json.loads(raw_m.decode("utf-8"))
+                models = [
+                    str(item["id"])
+                    for item in payload.get("data", [])
+                    if isinstance(item, dict) and item.get("id")
+                ]
+        except (http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError):
             pass
+        finally:
+            conn.close()
         return reachable, ready, models
 
     def _probe_live_context(self, timeout: float = 0.6) -> int | None:
         """Query `llama serve` /props for the actual allocated KV-cache n_ctx."""
-        try:
-            req = urllib.request.Request(f"{self.base_url}/props", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    return None
-                payload = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        res = self._http_get_json("/props", timeout=timeout)
+        if res is None:
             return None
-        if not isinstance(payload, dict):
+        status, payload = res
+        if status != 200 or not isinstance(payload, dict):
             return None
         gen = payload.get("default_generation_settings")
         raw_ctx = gen.get("n_ctx") if isinstance(gen, dict) else payload.get("n_ctx")
@@ -525,7 +544,12 @@ class LlamaCppAdapter(RuntimeAdapter):
             return self.get_status(env_report)
 
         if not model:
-            installed = self.list_installed_models()
+            hf_models = list_hf_cached_models(
+                self._resolve_binary(),
+                cache_dir=self.hf_cache_dir,
+                use_cache_env=self._custom_hf_cache_dir is not None,
+            )
+            installed = hf_models or self.gguf_store.list_installed_models()
             if installed:
                 first = installed[0]
                 precs = first.get("precisions") or []
