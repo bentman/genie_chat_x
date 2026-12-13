@@ -8,7 +8,7 @@ As of 2026-12-13. Read with `AGENTS.md` (repo rules) and [genie-launch.md](genie
 2. **Copilot Enter key:** Enter does not submit; `Ctrl+Enter` does. Cause unknown. Next check: run plain `copilot`, type `/help`, press Enter.
 3. **Codex model metadata warning:** still shown.
 4. **Not exercised for real:** `--install`, `--uninstall`, Ctrl+C during a reply.
-5. **Launcher name:** `GenieChatX.cmd` line 24 still says `Launch GenieChatX.cmd`.
+5. **Launcher name:** `GenieChatX.cmd` line 24 still says `GenieChatX.cmd`.
 6. **Prompt reuse:** GenieX reports 0 cached tokens, so each turn appears to reprocess the full prompt.
 
 ## Next step on the NVIDIA PC

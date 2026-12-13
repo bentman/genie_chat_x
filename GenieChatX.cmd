@@ -21,7 +21,7 @@ if exist "backend\.venv" (
 call :find_host_python
 if not defined HOST_PY (
     echo Missing backend\.venv and no compatible host Python 3.10+ interpreter was found.
-    echo Please install native Windows Python 3.12 or 3.13, then re-run Launch GenieChatX.cmd.
+    echo Please install native Windows Python 3.12 or 3.13, then re-run GenieChatX.cmd.
     echo.
     pause
     exit /b 1

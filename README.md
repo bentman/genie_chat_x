@@ -1,4 +1,4 @@
-# ⚡ genie_chat_x
+# 🧞‍♂️ genie_chat_x
 
 Private, local AI chat for Windows 11 using LLM and VLM models.
 
@@ -116,7 +116,7 @@ For another provider, add a local SearXNG URL, or a Tavily endpoint (plus an API
 
 ---
 
-## 🧞 4. Using 'genie' in cli-agent
+## ⌨️ 4. Using 'genie' in cli-agent
 
 If you have Claude Code, Codex CLI, Copilot CLI, or Antigravity CLI (`agy`) installed, it can run on your local model.
 
