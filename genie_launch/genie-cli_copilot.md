@@ -2,33 +2,34 @@
 
 ## Concept
 
-Copilot CLI can use a local model through its BYOK `providers.json` file. llama.cpp's `llama serve` provides an OpenAI-compatible Chat Completions endpoint, so no translation proxy is needed. The CLI keeps its own workspace tools and session behavior; llama.cpp handles local inference.
+Copilot CLI can use a local model through its BYOK providers configuration. In genie-launch, Copilot connects to the genie gateway on loopback, which accepts OpenAI Chat Completions and forwards to the model server's `/v1/chat/completions` (`llama serve` on x64, `geniex serve` on ARM64). The CLI keeps its own workspace tools and session behavior; llama.cpp handles local inference.
 
 ## Configure and run
 
-Start a tool-capable GGUF model on loopback, then add a provider and model to `~/.copilot/providers.json` (merge these entries with existing settings):
+The launcher starts a GGUF model on loopback, then writes a session-only provider file and points `COPILOT_PROVIDERS_CONFIG` at it. `~/.copilot/providers.json` is not edited.
 
 ```powershell
-llama serve -m "C:\models\coder.gguf" --alias local --host 127.0.0.1 --port 9931 --ctx-size 16384 --jinja
+llama serve -m "C:\models\coder.gguf" --host 127.0.0.1 --port <free-port> -c 32768 -ngl <gpu-layers> -t <threads> --alias <model id>
 ```
 
-Add the provider and model to `%USERPROFILE%\.copilot\providers.json` (merge with existing settings):
+Session provider file (`copilot.providers.json` in the session's temporary folder):
 
 ```json
 {
   "providers": [
     {
-      "name": "llama-local",
+      "name": "genie",
       "type": "openai",
-      "baseUrl": "http://127.0.0.1:9931/v1"
+      "baseUrl": "http://127.0.0.1:<gateway-port>/v1",
+      "bearerToken": "<session key>"
     }
   ],
   "models": [
     {
-      "id": "local",
-      "provider": "llama-local",
-      "maxPromptTokens": 8192,
-      "maxOutputTokens": 2048,
+      "id": "genie-local",
+      "provider": "genie",
+      "maxPromptTokens": 24576,
+      "maxOutputTokens": 8192,
       "capabilities": {
         "supports": {
           "toolCalls": true
@@ -39,13 +40,17 @@ Add the provider and model to `%USERPROFILE%\.copilot\providers.json` (merge wit
 }
 ```
 
-Restart Copilot CLI, then select the configured model:
+Copilot CLI is started with:
 
 ```powershell
-copilot --model llama-local/local
+$env:COPILOT_PROVIDERS_CONFIG = "<session folder>\copilot.providers.json"
+$env:COPILOT_OFFLINE = "true"
+copilot --model genie/genie-local
 ```
 
-The limits are examples; set them within the model's actual context capacity. An unauthenticated loopback server needs no API key. The model's chat template must support tool calls; `--jinja` enables llama.cpp's tool-calling path, but not every model template supports it. If needed, use a compatible template.
+Inherited `COPILOT_PROVIDER_*` and `COPILOT_MODEL` variables are removed from the agent's environment.
+
+The limits are examples. `maxOutputTokens` is a quarter of the context (at most 32,000) and `maxPromptTokens` is the rest of the context. The gateway requires the session key, sent as `bearerToken`. The model's chat template must support tool calls; not every model template supports it. If needed, use a compatible template.
 
 `COPILOT_OFFLINE=true` prevents Copilot CLI from contacting GitHub servers. It does not disable network access by tools the coding agent runs.
 

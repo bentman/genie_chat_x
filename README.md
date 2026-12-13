@@ -102,7 +102,7 @@ Open **Chat**, select a model, and enter a message.
 
 You can:
 
-* Drop or paste text and PDF documents - other docs do not yet have extractors and are prone to failure.
+* Drop or paste PDF, Word (`.docx`), and plain-text or code files (`.txt`, `.md`, `.csv`, `.json`, `.py`, `.ps1`, and friends). Other formats are politely turned away.
 * Drop or paste `.png`, `.jpg`, `.webp`, or `.gif` images
 * Enable **Think** for reasoning
 * Enable **Web Search** for current information
@@ -110,15 +110,17 @@ You can:
 
 ### 3. Configure search (optional)
 
-Open **Search**. **Auto**, **DDGS**, and **Google** search work without configuration.
+Open **Search**. **DuckDuckGo**, **DDGS**, and **Google** work without configuration.
 
-For another provider, add a local SearXNG URL or a Tavily endpoint and API key.
+For another provider, add a local SearXNG URL, or a Tavily endpoint (plus an API key if yours wants one).
 
-### Use a model with a coding agent
+---
+
+## 🧞 4. Using 'genie' in cli-agent
 
 If you have Claude Code, Codex CLI, Copilot CLI, or Antigravity CLI (`agy`) installed, it can run on your local model.
 
-In the app, select **Coding agents**, copy a command, and paste it into PowerShell in your project folder. GenieChatX saves your chats and closes first, so the agent can use the memory.
+In the app, select **Coding agents**, copy a command, and paste it into PowerShell in your project folder. GenieChatX closes first, so the agent can use the memory. Your chats are already saved; if a reply is still being written, a message is unsent, or a model is downloading, it stays open and tells you why.
 
 Or use the terminal directly. Run this once, then open a new terminal:
 
@@ -134,16 +136,41 @@ genie codex --model unsloth/Qwen3.5-4B-GGUF:Q4_0
 genie copilot -- -p "explain this project"
 ```
 
-Everything after `--` goes to the agent. `genie --list` shows usable models, and `genie --uninstall` removes the command.
+Everything after `--` goes to the agent. `genie --list` shows installed models and agents, and `genie --uninstall` removes the command.
+
+Options (`genie --help` shows the same list):
+
+| Option | Effect |
+|---|---|
+| `-h`, `--help` | Show genie's help |
+| `--model MODEL` | Installed model to use; any unambiguous part of its name works |
+| `--context TOKENS` | Context size, 8,192 to 1,048,576 (default: the most the model supports that fits in memory) |
+| `--think` / `--no-think` | Turn the model's thinking on or off |
+| `--list` | List installed models and agents |
+| `--install` | Make `genie` work from any folder |
+| `--uninstall` | Undo `--install` |
+
+Examples:
+
+```powershell
+genie agy --model granite               # pick a model by part of its name
+genie claude --context 32768            # pick the context size yourself
+genie codex --no-think                  # skip the model's thinking
+genie claude -- --help                  # the agent's own help, not genie's
+genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project"   # all together now
+```
 
 * Settings apply to that session only; your usual agent setup is not changed.
 * Replies come only from the local model. The agent's own web tools and extensions may still go online. Copilot runs in its offline mode.
 * This applies only when you start the agent with `genie`. Typing `copilot` or `codex` on its own uses its usual cloud model.
-* `genie` gives the model hints, such as PowerShell equivalents for Linux commands, but never stops it or turns its tools off. Press Esc or Ctrl+C in the agent to stop a model that is stuck.
-* `genie` uses the most context the model supports that fits comfortably in free memory (GPU memory on NVIDIA). Use `--context 32768` to choose a size yourself; smaller uses less memory.
+* `genie` gives the model hints, such as PowerShell equivalents for Linux commands, but never stops it or turns its tools off. 
+  - Press Esc or Ctrl+C in the agent to stop a model that is stuck.
+* `genie` uses the most context the model supports that fits comfortably in free memory (GPU memory on NVIDIA). 
+  - Use `--context 32768` to choose a size yourself; smaller uses less memory.
 * Agents need about 32,000 tokens of context or more, so Qualcomm AI Hub models (4,096) cannot be used.
-* Small models can be slow or make mistakes. Review changes before keeping them.
-* For Codex, ChatGPT account connectors are off, and so are plugins when the context is under 100,000 tokens. Add `-- -c features.apps=true -c features.plugins=true` to turn them on.
+* Small models can be slow or make mistakes (big ones too, just more confidently). Review changes before keeping them.
+* For Codex, web search and ChatGPT account connectors are off, and so are plugins when the context is under 100,000 tokens. 
+  - Add `-- -c features.apps=true -c features.plugins=true` to turn them on.
 
 ---
 

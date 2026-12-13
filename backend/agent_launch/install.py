@@ -8,7 +8,8 @@ from pathlib import Path
 
 from app.api.launch import REPO_ROOT, shim_dir
 
-SHIM_NAMES = ("genie.cmd", "genie-launch.cmd")
+SHIM_NAMES = ("genie.cmd",)
+OLD_SHIM_NAMES = ("genie-launch.cmd",)  # written by earlier installs; removed on --install and --uninstall
 
 
 def edit_path(current: str, folder: str, *, add: bool) -> str:
@@ -46,12 +47,14 @@ def install() -> None:
     for name in SHIM_NAMES:
         # cmd.exe reads batch files in the console (OEM) code page.
         (folder / name).write_text(f'@"{target}" %*\n', encoding="oem")
+    for name in OLD_SHIM_NAMES:
+        (folder / name).unlink(missing_ok=True)
     _update_user_path(add=True)
 
 
 def uninstall() -> None:
     _update_user_path(add=False)
-    for name in SHIM_NAMES:
+    for name in SHIM_NAMES + OLD_SHIM_NAMES:
         (shim_dir() / name).unlink(missing_ok=True)
     try:
         shim_dir().rmdir()

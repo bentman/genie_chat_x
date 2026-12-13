@@ -13,7 +13,7 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 - `frontend/`: vanilla JS/HTML/CSS, no build step, runs via `msedge --app`
 - Config and conversations are stored per machine in the Windows user profile; nothing syncs.
 - Default end-user launcher is `GenieChatX.cmd`
-- Auxiliary cli-agent wrapper `genie-launch.cmd` 
+- Auxiliary cli-agent wrapper `genie.cmd`
 
 ## Runtimes (by hardware)
 - ARM64 / Snapdragon X (NPU): default to `geniex serve`. GenieX serves GGUF and NPU models.

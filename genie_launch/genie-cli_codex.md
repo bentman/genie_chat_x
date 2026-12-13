@@ -8,46 +8,63 @@ Ollama's agent-launch functionality.
 
 Codex remains responsible for agent orchestration, filesystem access,
 shell execution, sandboxing, approvals, and tool execution.
-llama.cpp provides model inference through its native Responses API.
+The genie gateway accepts Codex's Responses API requests and translates
+them to the model server's Chat Completions endpoint
+(`/v1/chat/completions`), where llama.cpp provides model inference.
 
 ## Reference Usage
 
-Start the local model server:
+The launcher starts the local model server:
 
 ```powershell
 llama serve -m $ModelPath `
-  --alias local `
   --host 127.0.0.1 `
-  --port 9931 `
-  --ctx-size 32768 `
-  --parallel 1 `
-  --jinja
+  --port <free-port> `
+  -c 32768 `
+  -ngl <gpu-layers> `
+  -t <threads> `
+  --alias <model id>
 ```
 
-Launch Codex using per-session configuration overrides:
+Reasoning, Flash Attention, and KV-cache flags are added from the
+model's GenieChatX profile.
+
+It launches Codex with per-session configuration overrides pointing at
+the gateway, and puts the gateway's session key in `GENIE_SESSION_KEY`:
 
 ```powershell
-codex --model local `
-  -c 'model_provider="llamacpp"' `
-  -c 'model_providers.llamacpp.name="llama.cpp"' `
-  -c 'model_providers.llamacpp.base_url="http://127.0.0.1:9931/v1"' `
-  -c 'model_providers.llamacpp.wire_api="responses"' `
-  -c 'model_providers.llamacpp.requires_openai_auth=false' `
-  -c 'model_providers.llamacpp.supports_websockets=false' `
+codex `
+  -c 'model="genie-local"' `
+  -c 'model_provider="genie"' `
+  -c 'model_providers.genie.name="genie-launch"' `
+  -c 'model_providers.genie.base_url="http://127.0.0.1:<gateway-port>/v1"' `
+  -c 'model_providers.genie.wire_api="responses"' `
+  -c 'model_providers.genie.env_key="GENIE_SESSION_KEY"' `
+  -c 'model_providers.genie.requires_openai_auth=false' `
+  -c 'model_providers.genie.supports_websockets=false' `
+  -c 'model_providers.genie.stream_idle_timeout_ms=3600000' `
   -c 'model_context_window=32768' `
-  -c 'model_auto_compact_token_limit=24576'
+  -c 'model_auto_compact_token_limit=24576' `
+  -c 'web_search="disabled"' `
+  -c 'features.apps=false' `
+  -c 'features.plugins=false'
 ```
 
-The context and compaction limits above are examples. Derive actual
-values from the selected model and available hardware.
+The context and compaction limits above are examples. Actual values
+come from the selected model and available hardware; compaction is set
+to three quarters of the context. `features.plugins=false` is added
+only below 100,000 tokens of context. User MCP servers whose program
+no longer exists are turned off with `mcp_servers.<name>.enabled=false`.
 
 ## Implementation Requirements
 
 - Integrate with existing model discovery, hardware estimation,
   backend selection, and server management in `genie_chat_x`.
-- Resolve the actual advertised model ID through `/v1/models`.
-- Verify readiness through `/health` and `POST /v1/responses`.
-- Use the OpenAI Responses API, not Chat Completions.
+- The gateway presents the model as `genie-local`; the model server's
+  alias is the installed model id.
+- Readiness is `/health` on the model server returning 200.
+- Codex uses the OpenAI Responses API with the gateway; the gateway uses
+  Chat Completions with the model server.
 - Use per-invocation Codex configuration overrides rather than
   modifying the user's existing Codex configuration.
 - Match Codex context and compaction limits to server capacity.
@@ -63,9 +80,8 @@ Native Responses API support does not guarantee complete Codex
 compatibility. Codex may send custom tools, namespace tools,
 additional_tools items, and other protocol extensions.
 
-Prefer direct integration. If the installed versions prove
-incompatible, evaluate supported feature overrides or a minimal
-Responses API compatibility adapter.
+genie-launch uses a Responses API compatibility adapter: the genie
+gateway (`backend/agent_launch/format_responses.py`).
 
 Local inference does not necessarily eliminate all external
 connections from Codex, MCP servers, plugins, or web-search tools.
