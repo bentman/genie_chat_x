@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 set PYTHONUTF8=1
 
-if exist "backend\.venv\Scripts\python.exe" goto :run_app
+if exist "backend\.venv\Scripts\python.exe" goto :install_deps
 
 if exist "backend\.venv" (
     echo Existing backend\.venv appears incomplete or incompatible ^(missing Scripts\python.exe^).
@@ -52,13 +52,24 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set "FRESH_VENV=1"
+
+:install_deps
+rem Install when requirements.txt differs from what was last installed (new venv, update, or a failed install).
+fc /b "backend\requirements.txt" "backend\.venv\requirements.installed" >nul 2>&1
+if not errorlevel 1 goto :run_app
 echo Installing dependencies from backend\requirements.txt...
 "backend\.venv\Scripts\python.exe" -m pip install -r "backend\requirements.txt"
 if errorlevel 1 (
     echo Failed to install dependencies into backend\.venv.
-    pause
-    exit /b 1
+    if defined FRESH_VENV (
+        pause
+        exit /b 1
+    )
+    echo Starting with the dependencies already installed; this will be retried next time.
+    goto :run_app
 )
+copy /y "backend\requirements.txt" "backend\.venv\requirements.installed" >nul
 
 :run_app
 "backend\.venv\Scripts\python.exe" "backend\run.py"

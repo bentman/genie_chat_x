@@ -78,7 +78,7 @@ The first launch creates `backend\.venv`, installs dependencies, starts the loca
 To check Python, hardware, and runtime status without changing anything:
 
 ```powershell
-python .\backend\run.py --check
+.\backend\.venv\Scripts\python.exe .\backend\run.py --check
 ```
 
 ---
@@ -89,7 +89,7 @@ python .\backend\run.py --check
 
 Open **Models**:
 
-* **Snapdragon X:** Browse Qualcomm AI Hub or Hugging Face, or import a local folder or `.zip`.
+* **Snapdragon X:** Search Hugging Face for GGUF models (Q4_0 runs best on the NPU), or import a local folder or `.zip`. Qualcomm AI Hub models are also listed, but they are fixed at 4,096 tokens and may not work reliably.
 * **Windows x64:** Search Hugging Face for GGUF models or add a local `.gguf` file without copying it.
 
 Select **Profile** beside an installed model to adjust context length, GPU memory settings, sampling, thinking behavior, or the system prompt. Built-in family presets are enabled by default.
@@ -105,7 +105,7 @@ You can:
 * Drop or paste PDF, Word (`.docx`), and plain-text or code files (`.txt`, `.md`, `.csv`, `.json`, `.py`, `.ps1`, and friends). Other formats are politely turned away.
 * Drop or paste `.png`, `.jpg`, `.webp`, or `.gif` images
 * Enable **Think** for reasoning
-* Enable **Web Search** for current information
+* Enable **Web Search** for current information. Your question's keywords (with passwords and ID numbers removed) are sent to the search service, and the model reads the short result summaries, not the full pages.
 * Edit and resend messages, copy replies, or export the chat as Markdown
 
 ### 3. Configure search (optional)
@@ -167,7 +167,7 @@ genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project
   - Press Esc or Ctrl+C in the agent to stop a model that is stuck.
 * `genie` uses the most context the model supports that fits comfortably in free memory (GPU memory on NVIDIA). 
   - Use `--context 32768` to choose a size yourself; smaller uses less memory.
-* Agents need about 32,000 tokens of context or more, so Qualcomm AI Hub models (4,096) cannot be used.
+* Agents work best with 32,768 tokens of context or more. `genie` warns below that and refuses models with less than 16,384, so Qualcomm AI Hub models (4,096) cannot be used.
 * Small models can be slow or make mistakes (big ones too, just more confidently). Review changes before keeping them.
 * For Codex, web search and ChatGPT account connectors are off, and so are plugins when the context is under 100,000 tokens. 
   - Add `-- -c features.apps=true -c features.plugins=true` to turn them on.
@@ -178,8 +178,9 @@ genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project
 
 * **App won't start?** Run the diagnostic check in PowerShell:
   ```powershell
-  python .\backend\run.py --check
+  .\backend\.venv\Scripts\python.exe .\backend\run.py --check
   ```
+  If `backend\.venv` doesn't exist yet, `GenieChatX.cmd` runs this check for you when setup fails.
 * **App starts, but hardware or a runtime looks wrong?** Open **Models → Hardware & Setup** inside the app (or run the same `--check` command above).
 
 ---

@@ -291,7 +291,12 @@ export function createChatUi(context) {
       ) {
         assistantNode._searchAnywayRow.classList.remove('hidden');
       }
-      await persistActiveMessages(promptText, requestConvId, requestMessages);
+      try {
+        await persistActiveMessages(promptText, requestConvId, requestMessages);
+      } catch (saveErr) {
+        // Keep the reply on screen; only the save failed.
+        showNotice(`The reply is shown but could not be saved: ${saveErr.message}`);
+      }
     } catch (err) {
       delete assistantMsg._streaming;
       if (err.name === 'AbortError') {

@@ -10,7 +10,6 @@ import json
 import os
 import re
 import shutil
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -94,6 +93,10 @@ def _claude(session: Session) -> Launch:
 def _broken_codex_servers() -> list[str]:
     """Names of the user's Codex MCP servers whose program is gone, e.g. after a Codex app update."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        import tomllib  # Python 3.11+; on 3.10 the check is skipped
+    except ImportError:
+        return []
     try:
         servers = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("mcp_servers") or {}
     except (OSError, ValueError):

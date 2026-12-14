@@ -174,7 +174,16 @@ class _AllFallbacksRejectedError(RuntimeError):
 
     def __init__(self, last_exc: urllib.error.HTTPError) -> None:
         self.last_exc = last_exc
+        self.body = _read_error_body(last_exc)
         super().__init__(str(last_exc))
+
+
+def _read_error_body(exc: urllib.error.HTTPError) -> str:
+    """Read a rejected response's body and close its connection."""
+    try:
+        return exc.read().decode("utf-8", errors="replace").strip()
+    finally:
+        exc.close()
 
 
 def _open_with_fallbacks(
@@ -193,17 +202,20 @@ def _open_with_fallbacks(
                     upstream = _open_chat_upstream(base_url, cand_payload)
                     if cand_note and cand_note not in eff_disclosures:
                         eff_disclosures.append(cand_note)
+                    last_exc.close()
                     return upstream
                 except urllib.error.HTTPError as exc2:
+                    last_exc.close()
                     last_exc = exc2
                     if exc2.code in (400, 422):
                         continue
-                    err_body = exc2.read().decode("utf-8", errors="replace").strip()
+                    err_body = _read_error_body(exc2)
                     raise ChatProxyError(err_body or f"Runtime returned HTTP {exc2.code}") from exc2
                 except (urllib.error.URLError, TimeoutError, OSError) as exc2:
+                    last_exc.close()
                     raise ChatProxyError(f"Could not reach runtime server: {exc2}") from exc2
             raise _AllFallbacksRejectedError(last_exc) from last_exc
-        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        err_body = _read_error_body(exc)
         if exc.code == 503:
             raise ChatProxyError(err_body or "Model is still loading on the runtime server; retry shortly.") from exc
         raise ChatProxyError(err_body or f"Runtime returned HTTP {exc.code}") from exc
@@ -450,7 +462,7 @@ def proxy_chat_stream(
     try:
         upstream = _open_with_fallbacks(base_url, primary_payload, candidates, eff_disclosures)
     except _AllFallbacksRejectedError as exc:
-        err_body = exc.last_exc.read().decode("utf-8", errors="replace").strip()
+        err_body = exc.body
         raise ChatProxyError(err_body or f"Runtime returned HTTP {exc.last_exc.code}") from exc
 
     handler.send_response(200)

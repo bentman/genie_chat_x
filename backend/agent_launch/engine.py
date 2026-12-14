@@ -119,6 +119,7 @@ class Run:
         self._events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._cancelled = threading.Event()
         self._socket: socket.socket | None = None
+        self._connection: http.client.HTTPConnection | None = None
         threading.Thread(target=self._work, daemon=True).start()
 
     def next(self, timeout: float) -> tuple[str, Any]:
@@ -160,6 +161,8 @@ class Run:
                 self._read(self._open())
             finally:
                 turn.release()
+                if self._connection is not None:
+                    self._connection.close()
             self._events.put(("end", self.reply))
         except (ModelError, Cancelled) as exc:
             self._events.put(("error", exc))
@@ -181,6 +184,7 @@ class Run:
         for payload in payloads:
             self._check_cancelled()
             connection = http.client.HTTPConnection(base.hostname or "127.0.0.1", base.port, timeout=UPSTREAM_TIMEOUT_SECONDS)
+            self._connection = connection
             connection.connect()
             self._socket = connection.sock
             headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
@@ -190,6 +194,7 @@ class Run:
             if response.status == 200:
                 return response
             raw = response.read(8192).decode("utf-8", errors="replace")
+            response.close()
             connection.close()
             try:
                 parsed = json.loads(raw)

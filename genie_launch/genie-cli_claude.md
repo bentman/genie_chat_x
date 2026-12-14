@@ -56,8 +56,8 @@ environment.
   Unrecognized model IDs are otherwise assumed to have a 1M window, so
   auto-compaction never triggers before the server rejects the request.
 - `CLAUDE_CODE_MAX_OUTPUT_TOKENS`: a quarter of the context, at most 32,000.
-- `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`: set only below 100,000 tokens of
-  context, to the context / 16 (at least 2,048).
+- `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`: the context / 16 (at least 2,048),
+  set while that is below Claude Code's own 25,000 (contexts under 400,000).
 - `CLAUDE_CODE_ATTRIBUTION_HEADER=0`: removes the `x-anthropic-billing-header`
   block from the start of the system prompt, keeping the prefix stable for
   llama.cpp's prefix KV cache.
