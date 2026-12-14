@@ -638,10 +638,13 @@ class RecipeAndCommandTests(unittest.TestCase):
     def test_agent_defaults_are_scaled_down_only_for_a_small_context(self) -> None:
         for context, scaled in ((32768, True), (200_000, False)):
             session = Session("http://127.0.0.1:5", "k", context, "m", self.folder)
-            AGENTS["claude"].recipe(session)
-            claude = (self.folder / "claude.settings.json").read_text(encoding="utf-8")
-            self.assertEqual("FILE_READ_MAX" in claude, scaled)
             self.assertEqual("features.plugins=false" in AGENTS["codex"].recipe(session).args, scaled)
+
+    def test_claude_file_reads_are_a_share_of_the_context_until_its_own_default(self) -> None:
+        for context, expected in ((32768, "2048"), (131072, "8192"), (400_000, None)):
+            AGENTS["claude"].recipe(Session("http://127.0.0.1:5", "k", context, "m", self.folder))
+            env = json.loads((self.folder / "claude.settings.json").read_text(encoding="utf-8"))["env"]
+            self.assertEqual(env.get("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"), expected)
 
     def test_codex_skips_only_servers_whose_program_is_gone(self) -> None:
         config = {"gone": str(self.folder / "gone.exe"), "works": sys.executable, "on_path": "node"}

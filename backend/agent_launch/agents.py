@@ -20,6 +20,7 @@ from agent_launch.common import MODEL_ALIAS
 # Agents are built for about 200,000 tokens. Below this, some defaults overfill the context by
 # themselves, so they are scaled down; from here up, each agent keeps its own.
 ROOMY_CONTEXT = 100_000
+CLAUDE_FILE_READ_DEFAULT = 25_000  # Claude Code's own per-file read limit, in tokens
 
 
 @dataclass
@@ -78,9 +79,11 @@ def _claude(session: Session) -> Launch:
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "API_TIMEOUT_MS": "3600000",
     }
-    if session.context < ROOMY_CONTEXT:
-        # Claude's default is 25,000 per file: one or two would fill the context. It can read the rest in parts.
-        env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] = str(max(2048, session.context // 16))
+    # Claude's default is 25,000 per file, and it reads several files at once: a first turn that fills the
+    # context cannot be compacted. A share of the context per file keeps room; it can read the rest in parts.
+    file_read = max(2048, session.context // 16)
+    if file_read < CLAUDE_FILE_READ_DEFAULT:
+        env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] = str(file_read)
     settings = session.write_json("claude.settings.json", {"env": env})
     return Launch(
         args=["--settings", settings, "--model", MODEL_ALIAS],
