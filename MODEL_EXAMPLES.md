@@ -4,7 +4,7 @@
 2. Find that row in the table for what you want to do.
 3. Download that model and size from the **Models** tab.
 
-The size (Q4_K_M, Q6_K, Q8_0) is how detailed the model is ("UD-" means an improved version of the same size). A higher number means better answers but a bigger download.
+The size (Q4_K_M, Q6_K, Q8_0) is how detailed the model is ("UD-" is an Unsloth Dynamic version that gives important layers extra precision). A higher number means better answers but a bigger download.
 
 ## Everyday chat, web search and research
 
@@ -52,7 +52,7 @@ With 32 GB of computer memory (RAM), a model bigger than your graphics card can 
 | 8–12 GB | Gemma 4 26B-A4B · UD-Q4_K_M |
 | 16–24 GB | Qwen3.6 35B-A3B · UD-Q4_K_M |
 
-After downloading it, open **Models > Profile** for that model and set **Context** to 32768. Without this, the model can only remember a short conversation.
+After downloading it, open **Models > Profile** for that model and set **Context** to 32768 for chat (or pass `--context 32768` when starting `genie`). Without this, the model can only remember a short conversation.
 
 ## Tips
 
