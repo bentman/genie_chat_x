@@ -263,7 +263,11 @@ export function renderMessageSteps(stepsWrap, msg, openLastThinking = false) {
       if (step.status === 'error') details.open = true;
       const summary = document.createElement('summary');
       const qText = step.query || '';
-      if (step.status === 'running') {
+      if (step.name === 'open_url') {
+        if (step.status === 'running') summary.textContent = `Reading page: ${qText}…`;
+        else if (step.status === 'error') summary.textContent = `Could not read page: ${qText}`;
+        else summary.textContent = `Read page: ${qText}`;
+      } else if (step.status === 'running') {
         summary.textContent = `Searching web: "${qText}"…`;
       } else if (step.status === 'error') {
         summary.textContent = `Web search failed: "${qText}"`;

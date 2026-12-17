@@ -171,6 +171,7 @@ export function createChatUi(context) {
             assistantMsg.steps.push({
               type: 'search',
               id: payload.id || `search_${assistantMsg.steps.length}`,
+              name: payload.name || 'web_search',
               query: payload.query || '',
               status: 'running',
               results: [],
@@ -179,7 +180,8 @@ export function createChatUi(context) {
             });
             renderMessageSteps(assistantNode._stepsWrap, assistantMsg, false);
             if (!assistantMsg.content) {
-              renderFormattedText(assistantNode._body, 'Searching web…', copyTextWithFeedback);
+              const waitText = payload.name === 'open_url' ? 'Reading page…' : 'Searching web…';
+              renderFormattedText(assistantNode._body, waitText, copyTextWithFeedback);
             }
             if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
             syncJumpBottomBtn();
@@ -198,6 +200,7 @@ export function createChatUi(context) {
               searchStep = {
                 type: 'search',
                 id: targetId || `search_${assistantMsg.steps.length}`,
+                name: payload.name || 'web_search',
                 query: payload.query || '',
                 status: 'done',
                 results: [],

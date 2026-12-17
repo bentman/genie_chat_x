@@ -30,6 +30,13 @@ from app.api.chat import (
     compute_prompt_char_budget,
 )
 from app.api.model_catalog import largest_fitting_context, model_shape_from_config
+from app.api.web_page import (
+    PageFetchError,
+    _GuardedRedirectHandler,
+    _guarded_create_connection,
+    check_url_allowed,
+    extract_page_text,
+)
 from app.api.models import ModelActionError, estimate_llama_fit
 from app.runtimes import (
     GenieXAdapter,
@@ -824,6 +831,11 @@ class TestAgenticWebSearch(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._captured = []
         cls._responder = lambda idx, payload: (200, [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}])
+        cls._page_patch = patch(
+            "app.api.chat.fetch_page_text",
+            side_effect=PageFetchError("Pages are not fetched in tests."),
+        )
+        cls._page_patch.start()
 
         class _SharedUpstream(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
@@ -881,6 +893,7 @@ class TestAgenticWebSearch(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        cls._page_patch.stop()
         cls._server.shutdown()
         cls._server.server_close()
         cls._llama_srv.shutdown()
@@ -1135,6 +1148,62 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(tight_next, len(tight_tagged) + 1)
         self.assertEqual(len(tight_seen), len(tight_tagged))
         self.assertEqual(len(tight_text.splitlines()) - 1, len(tight_tagged))
+
+
+class OpenUrlGuardAndTextTests(unittest.TestCase):
+    def test_refuses_local_private_and_non_web_urls(self) -> None:
+        for url in (
+            "http://localhost:8080/",
+            "http://app.localhost/",
+            "http://127.0.0.1/",
+            "http://10.1.2.3/",
+            "http://192.168.1.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/",
+            "not a url",
+        ):
+            with self.subTest(url=url), self.assertRaises(PageFetchError):
+                check_url_allowed(url)
+
+    def test_hostname_is_checked_by_resolved_address(self) -> None:
+        private = [(2, 1, 6, "", ("10.0.0.5", 80))]
+        public = [(2, 1, 6, "", ("93.184.216.34", 80))]
+        with patch("app.api.web_page.socket.getaddrinfo", return_value=private):
+            with self.assertRaises(PageFetchError):
+                check_url_allowed("http://intranet.example/")
+        with patch("app.api.web_page.socket.getaddrinfo", return_value=public):
+            self.assertEqual(check_url_allowed("https://example.com/a"), "https://example.com/a")
+        self.assertEqual(check_url_allowed("http://8.8.8.8/"), "http://8.8.8.8/")
+
+    def test_redirect_and_connection_to_local_address_are_refused(self) -> None:
+        req = urllib.request.Request("https://8.8.8.8/")
+        with self.assertRaises(PageFetchError):
+            _GuardedRedirectHandler().redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        try:
+            with self.assertRaises(PageFetchError):
+                _guarded_create_connection(("127.0.0.1", srv.server_port), 5)
+        finally:
+            srv.server_close()
+
+    def test_extracts_readable_text_without_page_chrome(self) -> None:
+        html = (
+            "<html><head><title>Fact &amp; Page</title><style>p{color:red}</style>"
+            "<script>var hidden = 1;</script></head><body>"
+            "<header>Site header</header><nav><a href='/'>Home</a></nav>"
+            "<main><h1>Heading</h1><p>The answer is <b>42</b>.</p><p>Second   line</p></main>"
+            "<footer>Copyright</footer></body></html>"
+        )
+        title, text = extract_page_text(html, "text/html")
+        self.assertEqual(title, "Fact & Page")
+        self.assertEqual(text, "Heading\n\nThe answer is 42.\n\nSecond line")
+        for dropped in ("hidden", "color", "Site header", "Home", "Copyright"):
+            self.assertNotIn(dropped, text)
+        self.assertEqual(extract_page_text("  plain\n\n\n\ntext  ", "text/plain"), ("", "plain\n\ntext"))
 
 
 if __name__ == "__main__":

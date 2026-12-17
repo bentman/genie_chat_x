@@ -23,7 +23,8 @@ _SEARCH_SUFFIX = (
 )
 
 _AGENTIC_SEARCH_SUFFIX = (
-    "You have access to a `web_search` tool for external or current information. "
+    "You have access to a `web_search` tool for external or current information, "
+    "and an `open_url` tool to read a result's page when its snippet is not enough. "
     "When using returned results, cite sources like [1], [2]."
 )
 
