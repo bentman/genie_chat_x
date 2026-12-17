@@ -543,7 +543,18 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       return;
     }
     let used = 0;
-    for (const m of activeMessages) {
+    // Start from the model's own count for the last reply (system prompt, search results and thinking
+    // included), then estimate only what came after it.
+    let from = 0;
+    for (let i = activeMessages.length - 1; i >= 0; i--) {
+      const s = activeMessages[i].role === 'assistant' ? activeMessages[i].stats : null;
+      if (s && typeof s.promptTokens === 'number' && s.promptTokens > 0) {
+        used = s.promptTokens + (typeof s.completionTokens === 'number' ? s.completionTokens : 0);
+        from = i + 1;
+        break;
+      }
+    }
+    for (const m of activeMessages.slice(from)) {
       used += 8 + Math.ceil(String(m.content || '').length / 3.5);
       for (const a of (m.attachmentPayloads || [])) {
         used += a && a.kind === 'image' ? 512 : Math.ceil(String(a?.text || '').length / 3.5);

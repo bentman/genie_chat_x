@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from app.api.chat import DEFAULT_PROMPT_CHAR_BUDGET
-from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager, find_geniex_binary
+from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager, find_geniex_binary, get_memory_info
+from app.api.model_catalog import chat_context_for_memory, estimate_llama_fit
 from app.api.models import ModelActionError
 from app.api.models import list_installed_models as geniex_list_installed_models
 from app.api.models import remove_model_variant as geniex_remove_model_variant
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities
+from app.runtimes.llamacpp_store import read_gguf_metadata
 
 GENIEX_SUPPORTED_SAMPLERS = (
     "temperature",
@@ -26,6 +30,14 @@ _GENIEX_SAMPLER_WIRE_MAP = {
     "repeat_penalty": "repetition_penalty",
 }
 _OPENAI_CORE_SAMPLERS = ("temperature", "top_p", "presence_penalty")
+UNREPORTED_GGUF_CONTEXT = 8192  # used when a GGUF does not say how much context it holds
+
+
+def geniex_gguf_file(name: str, precision: str) -> Path | None:
+    """The GGUF weights GenieX keeps for one installed model and precision."""
+    data_dir = Path(os.environ.get("GENIEX_DATADIR") or Path.home() / ".cache" / "geniex")
+    files = [f for f in sorted((data_dir / "models" / name).glob("*.gguf")) if not f.name.lower().startswith("mmproj")]
+    return next((f for f in files if precision.lower() in f.name.lower()), None)
 
 
 def _parse_swagger_yaml_samplers(yaml_text: str) -> tuple[str, ...]:
@@ -86,6 +98,7 @@ class GenieXAdapter(RuntimeAdapter):
         self.context_override = context_override
         self.keepalive_seconds = keepalive_seconds
         self._supported_samplers_cache: tuple[str, ...] | None = None
+        self._fitted_ctx: dict[str, int] = {}
 
     @property
     def base_url(self) -> str:
@@ -173,7 +186,7 @@ class GenieXAdapter(RuntimeAdapter):
                 "loadedDevice": loaded_device,
                 "loadState": load_state,
                 "keepAliveSeconds": keepalive,
-                "contextLength": self.context_override or 8192,
+                "contextLength": self.context_override or self._fitted_ctx.get(str(loaded_model or "")) or UNREPORTED_GGUF_CONTEXT,
                 "capabilities": self.capabilities().to_dict(),
             }
         )
@@ -264,7 +277,42 @@ class GenieXAdapter(RuntimeAdapter):
                 disclosures.append(
                     f"QAIRT model '{model}' uses a fixed 4096 context on GenieX; profile contextSize ({profile['contextSize']}) applies only to GGUF models."
                 )
+        has_prof_ctx = isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0
+        if not has_prof_ctx and not self.context_override and self._is_gguf_model(model):
+            # Sized once per model, before it loads, so later requests keep the same context.
+            self._fitted_ctx.setdefault(model, self._fit_context(model))
         return {"ready": True, "model": model, "switched": False, "disclosures": disclosures}
+
+    def _fit_context(self, model: str) -> int:
+        """The most of the model's own context that fits free memory (the NPU and GPU share system RAM)."""
+        entry = self._find_cached_model(model) or {}
+        precision = model.rsplit(":", 1)[1] if ":" in model else ""
+        path = geniex_gguf_file(str(entry.get("name") or model), precision)
+        meta = read_gguf_metadata(path) if path else {}
+        model_max = meta.get("contextLength") if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
+        if not path or not model_max:
+            return UNREPORTED_GGUF_CONTEXT
+        size = path.stat().st_size
+        memory = get_memory_info()
+
+        def fit_at(context: int) -> dict[str, Any]:
+            return estimate_llama_fit(
+                size,
+                runtime_id="llama-cpu",
+                avail_phys_bytes=memory["availBytes"],
+                total_phys_bytes=memory["totalBytes"],
+                context_length=context,
+                model_name=str(entry.get("name") or model),
+                quant=precision,
+                layer_count=meta.get("blockCount"),
+                architecture=str(meta.get("architecture") or ""),
+                head_count_kv=meta.get("headCountKv"),
+                head_dim_k=meta.get("headDimK"),
+                head_dim_v=meta.get("headDimV"),
+                attention_layers=meta.get("attentionLayers"),
+            )
+
+        return chat_context_for_memory(int(model_max), fit_at)
 
     def list_installed_models(self) -> list[dict[str, Any]]:
         if not find_geniex_binary():
@@ -376,5 +424,7 @@ class GenieXAdapter(RuntimeAdapter):
         if model and self._is_gguf_model(model):
             if isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0:
                 return int(profile["contextSize"])
-            return int(self.context_override or 8192)
+            if self.context_override:
+                return int(self.context_override)
+            return self._fitted_ctx.get(model) or self._fit_context(model)
         return 4096

@@ -239,6 +239,12 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 8192, "llama": {"gpuLayers": 20}})[:2], (8192, 20))
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 500_000})[0], 131072)
             self.assertEqual(chat_launch(2.5, small, model_context=True)[:2], (0, None))
+            # Chat on CPU: llama serve does not shrink the context, so the app picks the most of the model's own that fits RAM.
+            adapter.mode, adapter.runtime_id = "cpu", "llama-cpu"
+            self.assertEqual(chat_launch(2.5, small)[0], 131072)
+            env["memory"] = {"availBytes": 6 * gib, "totalBytes": 8 * gib}
+            self.assertEqual(chat_launch(2.5, small)[0], 32768)
+            adapter.mode, adapter.runtime_id = "cuda", "llama-cuda"
 
             # Think unsupported (LFM3-VL) disables think and discloses if requested
             req = adapter.build_chat_request(
@@ -306,6 +312,22 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
         self.assertEqual(_parse_swagger_yaml_samplers(full_yaml), GENIEX_SUPPORTED_SAMPLERS)
         restricted_samplers = _parse_swagger_yaml_samplers(restricted_yaml)
         self.assertEqual(restricted_samplers, ("temperature", "top_p", "top_k"))
+
+        # GenieX GGUF chat uses the most of the model's own context that fits free memory, once per model.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"GENIEX_DATADIR": tmp}):
+            folder = Path(tmp) / "models" / "org" / "M-GGUF"
+            folder.mkdir(parents=True)
+            (folder / "M-Q4_0.gguf").write_bytes(b"0" * 1024)
+            gx_fit = GenieXAdapter()
+            meta = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
+            with (
+                patch.object(gx_fit, "_find_cached_model", return_value={"name": "org/M-GGUF", "runtime": "llama_cpp"}),
+                patch("app.runtimes.geniex_adapter.read_gguf_metadata", return_value=meta),
+                patch("app.runtimes.geniex_adapter.get_memory_info", return_value={"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3}),
+            ):
+                gx_fit.prepare_model("org/M-GGUF:Q4_0")
+                self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0"), 131072)
+                self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
 
         gx = GenieXAdapter()
         gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS

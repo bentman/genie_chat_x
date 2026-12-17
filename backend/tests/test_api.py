@@ -389,6 +389,13 @@ class ModelAdvisorTests(unittest.TestCase):
         cuda_q4 = next(v for v in cuda["variants"] if v["precision"] == "Q4_0")
         self.assertEqual(cuda_q4["memoryFit"]["tier"], "comfortable")
         self.assertIn("8K context", cuda_q4["memoryFit"]["label"])
+        # llama serve sizes the context without the vision projector, so its size does not change the rating.
+        def cuda_fit(files: list[dict]) -> dict:
+            res = analyze_hf_siblings(files, avail_bytes=9_000_000_000, total_bytes=16_000_000_000,
+                                      runtime_id="llama-cuda", env_report={"gpus": [gpu]})
+            return next(v for v in res["variants"] if v["precision"] == "Q4_0")["memoryFit"]
+        big_projector = [dict(s, size=3_000_000_000) if "mmproj" in s["rfilename"] else s for s in siblings]
+        self.assertEqual(cuda_fit(big_projector)["label"], cuda_fit(siblings)["label"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):

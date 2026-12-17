@@ -21,6 +21,7 @@ from app.api.models import (
     ModelActionError,
     estimate_llama_fit,
 )
+from app.api.model_catalog import chat_context_for_memory
 from app.environment import (
     build_cuda_subprocess_env,
     find_llama_binary,
@@ -447,7 +448,6 @@ class LlamaCppAdapter(RuntimeAdapter):
         mem = (env_report or {}).get("memory") or get_memory_info()
         gpus = (env_report or {}).get("gpus") or []
         nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
-        rec = (env_report or {}).get("recommendation") or {}
 
         prof_ctx = profile.get("contextSize") if isinstance(profile, dict) else None
         has_prof_ctx = isinstance(prof_ctx, int) and prof_ctx > 0
@@ -488,10 +488,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             # llama serve fits the model's own context to free GPU memory (its --fit default).
             ctx_len = 0
         else:
-            default_ctx = int(rec.get("recommendedContext") or 4096)
-            if max_model_ctx:
-                default_ctx = min(default_ctx, max_model_ctx)
-            ctx_len = int(fit_at(default_ctx).get("recommendedContext") or default_ctx)
+            # On CPU llama serve does not shrink the context to fit, so pick the most of the model's own that fits RAM.
+            ctx_len = chat_context_for_memory(self._flags_context(entry, 0), fit_at)
 
         prof_ngl = llama_cfg.get("gpuLayers")
         gpu_layers: int | None

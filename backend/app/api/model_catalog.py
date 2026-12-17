@@ -470,6 +470,16 @@ def choose_fitting_context(
     return options[-1], "exceeds"
 
 
+CHAT_SMALLEST_CONTEXT = 4096
+
+
+def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> int:
+    """The most context, up to the model's own, that fits free memory (where llama serve's GPU fit does not apply)."""
+    if model_max <= CHAT_SMALLEST_CONTEXT:
+        return model_max
+    return choose_fitting_context(context_steps(model_max, CHAT_SMALLEST_CONTEXT), fit_at)[0]
+
+
 def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smallest: int = 4096) -> int | None:
     """Largest context (in 256-token steps) that fits comfortably on the GPU; None if not even the smallest does."""
     def ok(context: int) -> bool:
@@ -554,9 +564,10 @@ def estimate_llama_fit(
         embd_params = int(shape.get("embeddingParams") or 0)
         if embd_params and param_count and param_count > embd_params:
             weight_bytes -= int(estimated_model_bytes * embd_params / param_count)
-        # Logits buffer for a 512-token batch plus working space, growing slightly with context.
+        # Logits buffer for a 512-token batch plus working space, growing about 1 KiB per token of context
+        # (llama fit-params, Qwen3-VL-8B on CUDA: 445 MiB at 4K, 473 MiB at 32K, 505 MiB at 64K).
         vocab = int(shape.get("vocabSize") or 131_072)
-        runtime_overhead = 512 * vocab * 4 + 64 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
+        runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
     estimated_need = weight_bytes + kv_bytes + runtime_overhead
@@ -739,17 +750,20 @@ def analyze_hf_siblings(
         total_download_bytes = model_bytes + projector_bytes
         if is_llama:
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
-            # Rate against the whole GPU: a loaded model is unloaded before another starts, and what other
-            # apps use comes and goes. llama serve's own 1 GiB margin is still kept.
+            # Rate against the whole GPU less the ~1 GiB Windows and CUDA hold (CUDA reports 11,255 of 12,287 MiB
+            # free on an RTX 3060 with a desktop open), not what a loaded model or other apps use right now.
+            # The vision projector is left out: llama serve's fit sizes the context without it, then loads it
+            # into the 1 GiB it keeps free.
             gpu_total = (nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
-            def fit_at(context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes) -> dict[str, object]:
+            weights = model_bytes if runtime_id == "llama-cuda" else total_download_bytes
+            def fit_at(context: int, size: int = weights, q: str = quant, mb: int = model_bytes) -> dict[str, object]:
                 return estimate_llama_fit(
                     size,
                     runtime_id=runtime_id,
                     avail_phys_bytes=avail_bytes,
                     total_phys_bytes=total_bytes,
                     total_vram_bytes=gpu_total,
-                    free_vram_bytes=gpu_total,
+                    free_vram_bytes=None,
                     context_length=context,
                     model_name=repo_name,
                     quant=q,
@@ -842,9 +856,9 @@ def inspect_hf_repo(
         total_vram = nv.get("totalVramBytes")
         gpu_text = f"this GPU's {total_vram / 1024**3:.0f} GiB" if total_vram else "this GPU"
         advisor_note = (
-            f"Estimates use {gpu_text} (less the 1 GiB llama serve keeps free) and include the model, "
-            "its context memory and working space, at the most context that keeps it fully on the GPU, "
-            "up to the model's own maximum. Other apps using GPU memory leave less; llama serve sets the "
+            f"Estimates use {gpu_text}, less about 1 GiB for Windows and 1 GiB llama serve keeps free, and include "
+            "the model, its context memory and working space, at the most context that keeps it fully on the GPU, "
+            "up to the model's own maximum. A vision projector loads into llama serve's free 1 GiB. Other apps using GPU memory leave less; llama serve sets the "
             "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
         )
     elif runtime_id == "llama-cpu":
