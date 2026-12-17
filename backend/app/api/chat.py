@@ -81,6 +81,7 @@ NO_SOURCES_NOTE = (
     "Say plainly that the search found nothing; if you add what you know, say it was not checked."
 )
 NO_SOURCES_REPLY = "Couldn't find enough sources to answer."
+UNREADABLE_TOOL_CALL_REPLY = "The model's search request couldn't be read."
 
 
 class ChatProxyError(RuntimeError):
@@ -742,10 +743,11 @@ def proxy_agentic_chat_stream(
     """Execute Think -> Web Search -> Think -> Answer via OpenAI tool calls (with 400/422 & force fallback)."""
     eff_disclosures = list(disclosures)
 
-    def _replace_tool_call_only_reply(round_res: dict[str, object]) -> None:
+    def _replace_tool_call_only_reply(round_res: dict[str, object], *, tools_offered: bool = False) -> None:
         if round_res.get("toolCallTextRemoved") and not str(round_res.get("content") or "").strip():
-            round_res["content"] = NO_SOURCES_REPLY
-            _send_sse_event(handler.wfile, "delta", {"content": NO_SOURCES_REPLY})
+            reply = UNREADABLE_TOOL_CALL_REPLY if tools_offered else NO_SOURCES_REPLY
+            round_res["content"] = reply
+            _send_sse_event(handler.wfile, "delta", {"content": reply})
 
     def _auto_open_top_pages(snippet_text: str, tagged_hits: list[dict[str, object]]) -> str:
         """Add the text of the top results for models that do not call tools themselves."""
@@ -987,7 +989,7 @@ def proxy_agentic_chat_stream(
 
             raw_calls = round_res["toolCalls"] if allow_tools else []
             if not raw_calls:
-                _replace_tool_call_only_reply(round_res)
+                _replace_tool_call_only_reply(round_res, tools_offered=allow_tools)
                 if merged_stats:
                     _send_sse_event(handler.wfile, "stats", merged_stats)
                 _send_sse_event(handler.wfile, "done", {"ok": True, "usedWebSearch": used_web_search})

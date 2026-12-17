@@ -1118,6 +1118,16 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertIn("Search timeout", e_payloads[1]["messages"][-1]["content"])
         self.assertEqual(e_events[-1][0], "done")
 
+        raw_call_text = '<tool_call>\n<function=web_search>\n<parameter=query>x</parameter>\n</function>\n</tool_call>'
+        u_events, u_payloads = self._run_scenario(
+            lambda idx, payload: (200, [{"choices": [{"delta": {"content": raw_call_text}, "finish_reason": "stop"}]}]),
+            {"model": "external-qwen3.5-9b", "prompt": "unreadable call", "webSearch": True},
+            MagicMock(),
+        )
+        self.assertEqual(len(u_payloads), 1)
+        shown = "".join(p.get("content", "") for n, p in u_events if n == "delta")
+        self.assertEqual(shown, "The model's search request couldn't be read.")
+
     def test_format_tool_search_results_scales_to_10_and_syncs_tagged_results(self) -> None:
         self.assertIn("web_search", _AGENTIC_SEARCH_SUFFIX)
         self.assertIn("[1], [2]", _AGENTIC_SEARCH_SUFFIX)

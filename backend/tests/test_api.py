@@ -260,6 +260,15 @@ class SearchTests(unittest.TestCase):
                 with self.assertRaises(NoSearchResultsError):
                     run_search(question, config_store=store, provider_override="google_free")
 
+            with (
+                patch("app.api.search.search_searxng", return_value=[]) as mock_searx,
+                patch("app.api.search.search_ddgs_backend") as mock_ddgs,
+            ):
+                with self.assertRaises(NoSearchResultsError):
+                    run_search(question, config_store=store, provider_override="searxng")
+            self.assertEqual(mock_searx.call_count, 2)
+            mock_ddgs.assert_not_called()
+
             with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
                 with self.assertRaisesRegex(SearchError, "duckduckgo failed: No results found"):
                     search_ddgs_backend("qualcomm", backend="duckduckgo")

@@ -632,7 +632,7 @@ def run_search(
         except Exception as exc:
             warnings.append(f"wikipedia: {exc}")
 
-    if not primary and not wiki and provider != "duckduckgo":
+    if not primary and not wiki and provider not in ("duckduckgo", "searxng"):
         try:
             primary = _search_with("duckduckgo", effective_query)
         except SearchError as exc:
