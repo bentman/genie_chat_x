@@ -25,7 +25,7 @@ from app.api.chat import (
     compute_max_tokens,
 )
 from app.api.files import FileExtractionError, extract_file_text
-from app.api.model_catalog import _classify_llama_gguf_compatibility
+from app.api.model_catalog import _classify_llama_gguf_compatibility, _detect_quant_tag
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -365,14 +365,30 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(set(variants), {"Q4_0", "Q8_0"})
         self.assertEqual(q8["splitCount"], 1)
 
-        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16")}
+        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16", "NVFP4")}
         self.assertIn("Unsloth Dynamic", labels["UD-Q4_K_XL"]["label"])
         self.assertIn("Low-bit", labels["Q3_K_M"]["label"])
         self.assertIn("Low-bit", labels["UD-Q2_K_XL"]["label"])
         self.assertEqual(labels["BF16"]["status"], "heavy_or_unoptimized")
+        self.assertEqual(_detect_quant_tag("LFM3-VL-2B-NVFP4.gguf"), "NVFP4")
+        self.assertIn("FP4", labels["NVFP4"]["label"])
 
         tight = estimate_memory_fit(6_200_000_000, 9_000_000_000, 16_000_000_000)
         self.assertEqual(tight["tier"], "tight")
+
+        # On NVIDIA the Models tab rates against the whole GPU, not what a loaded model leaves free right now.
+        gpu = {"vendor": "nvidia", "totalVramBytes": 8 * 1024**3, "freeVramBytes": 1 * 1024**3}
+        cuda = analyze_hf_siblings(
+            siblings,
+            avail_bytes=9_000_000_000,
+            total_bytes=16_000_000_000,
+            runtime_id="llama-cuda",
+            env_report={"gpus": [gpu]},
+            model_context_length=8192,
+        )
+        cuda_q4 = next(v for v in cuda["variants"] if v["precision"] == "Q4_0")
+        self.assertEqual(cuda_q4["memoryFit"]["tier"], "comfortable")
+        self.assertIn("8K context", cuda_q4["memoryFit"]["label"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):

@@ -14,7 +14,6 @@ from typing import Callable
 
 from app.api.geniex import find_geniex_binary, get_memory_info
 from app.api.model_support import ModelActionError, _ANSI_RE, _resolve_hf_token
-from app.environment_hardware import probe_nvidia_free_vram as _probe_live_nvidia_free_vram
 
 _HF_API_BASE = "https://huggingface.co/api"
 
@@ -23,7 +22,7 @@ _USER_AGENT = "GenieChatX/1.0"
 _SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 _QUANT_RE = re.compile(
-    r"(?:^|[-_.])((?:UD-)?(?:IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_(?:K(?:_(?:S|M|L|XL))?|[01])|BF16|F16|F32))(?:[-_.]|$)",
+    r"(?:^|[-_.])((?:UD-)?(?:IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_(?:K(?:_(?:S|M|L|XL))?|[01])|NVFP4|MXFP4|BF16|F16|F32))(?:[-_.]|$)",
     re.IGNORECASE,
 )
 
@@ -275,9 +274,21 @@ def _classify_llama_gguf_compatibility(quant: str, runtime_id: str) -> dict[str,
             "label": f"Importance-quantized GGUF ({target_label})",
             "rank": 2,
         }
+    if q in {"NVFP4", "MXFP4"}:
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"4-bit FP4 quant ({q}): fastest on RTX 50-series GPUs; older cards run it without that speed-up",
+            "rank": 2,
+        }
+    if q in {"F16", "BF16", "F32"}:
+        return {
+            "status": "heavy_or_unoptimized",
+            "label": f"Unquantized / very large precision for {target_label}",
+            "rank": 4,
+        }
     return {
         "status": "heavy_or_unoptimized",
-        "label": f"Unquantized / very large precision for {target_label}",
+        "label": "Unrecognized file type: check the model page before downloading",
         "rank": 4,
     }
 
@@ -576,6 +587,8 @@ def estimate_llama_fit(
     # NVIDIA CUDA VRAM + partial CPU/RAM offload calculation
     # Free GPU memory now; with only the total, about 1 GiB is in use by Windows and apps.
     gib = 1024 * 1024 * 1024
+    ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
+    need_text = f"~{estimated_need / gib:.1f} GiB"
     usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else max(0, (total_vram_bytes or 0) - gib)
     vram_budget = max(0, usable_vram - gib)  # llama serve keeps 1 GiB free when it fits a model
 
@@ -596,7 +609,7 @@ def estimate_llama_fit(
         return {
             "tier": "comfortable",
             "offloadMode": "full_gpu",
-            "label": f"Full GPU fit (~{estimated_need / (1024**3):.1f} GiB incl. {context_length} ctx KV cache)",
+            "label": f"Fits on GPU with {ctx_text} context ({need_text})",
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
             "recommendedContext": context_length,
@@ -610,8 +623,8 @@ def estimate_llama_fit(
             "tier": "tight",
             "offloadMode": "full_gpu",
             "label": (
-                f"Nearly fits (~{estimated_need / (1024**3):.1f} GiB at {context_length} ctx): llama serve keeps 1 GiB free, "
-                "so a few layers may run from system RAM unless other GPU apps are closed"
+                f"Nearly fits with {ctx_text} context ({need_text}): a few layers may run from system RAM "
+                "unless other GPU apps are closed"
             ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
@@ -634,8 +647,7 @@ def estimate_llama_fit(
             "tier": "tight",
             "offloadMode": "partial_offload",
             "label": (
-                f"Partial GPU offload (~{pct}% layers on GPU at {context_length} ctx, rest in system RAM): "
-                "noticeably slower generation over PCIe"
+                f"Partly on GPU (~{pct}% of layers at {ctx_text} context), rest in system RAM: noticeably slower"
             ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
@@ -649,8 +661,9 @@ def estimate_llama_fit(
         "tier": "exceeds",
         "offloadMode": "exceeds",
         "label": (
-            f"Exceeds VRAM + safe RAM (~{estimated_need / (1024**3):.1f} GiB incl. KV cache vs "
-            f"{usable_vram / (1024**3):.1f} GiB free VRAM)"
+            f"Too big for this PC ({need_text} needed; {usable_vram / gib:.0f} GiB GPU plus safe system RAM)"
+            if spill_bytes > ram_headroom
+            else f"Runs almost entirely from system RAM ({need_text} needed): very slow"
         ),
         "estimatedNeedBytes": estimated_need,
         "estimatedKvBytes": kv_bytes,
@@ -670,7 +683,6 @@ def analyze_hf_siblings(
     repo_name: str = "",
     architecture: str = "",
     param_billions: float | None = None,
-    live_free_vram_bytes: int | None = None,
     model_shape: dict[str, int] | None = None,
     model_context_length: int | None = None,
 ) -> dict[str, object]:
@@ -727,19 +739,17 @@ def analyze_hf_siblings(
         total_download_bytes = model_bytes + projector_bytes
         if is_llama:
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
-            eff_free_vram = (
-                live_free_vram_bytes
-                if live_free_vram_bytes is not None and live_free_vram_bytes > 0
-                else (nv_gpu or {}).get("freeVramBytes")
-            )
+            # Rate against the whole GPU: a loaded model is unloaded before another starts, and what other
+            # apps use comes and goes. llama serve's own 1 GiB margin is still kept.
+            gpu_total = (nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
             def fit_at(context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes) -> dict[str, object]:
                 return estimate_llama_fit(
                     size,
                     runtime_id=runtime_id,
                     avail_phys_bytes=avail_bytes,
                     total_phys_bytes=total_bytes,
-                    total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-                    free_vram_bytes=eff_free_vram if nv_gpu else None,
+                    total_vram_bytes=gpu_total,
+                    free_vram_bytes=gpu_total,
                     context_length=context,
                     model_name=repo_name,
                     quant=q,
@@ -807,7 +817,6 @@ def inspect_hf_repo(
     gguf_arch = str(gguf_info.get("architecture") or "")
     gguf_total = gguf_info.get("total")
     param_b = (float(gguf_total) / 1_000_000_000) if isinstance(gguf_total, (int, float)) and gguf_total > 0 else None
-    live_free_vram = _probe_live_nvidia_free_vram() if runtime_id == "llama-cuda" else None
     # The base model's published config gives the exact KV cache size (one more request to Hugging Face).
     model_shape = fetch_model_shape(clean_repo, data.get("cardData")) if runtime_id == "llama-cuda" else None
     gguf_ctx = gguf_info.get("context_length")
@@ -821,7 +830,6 @@ def inspect_hf_repo(
         repo_name=clean_repo,
         architecture=gguf_arch,
         param_billions=param_b,
-        live_free_vram_bytes=live_free_vram,
         model_shape=model_shape,
         model_context_length=int(gguf_ctx) if isinstance(gguf_ctx, int) and gguf_ctx > 0 else None,
     )
@@ -829,11 +837,15 @@ def inspect_hf_repo(
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")
 
     if runtime_id == "llama-cuda":
+        gpus = (env_report or {}).get("gpus") or []
+        nv = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), {})
+        total_vram = nv.get("totalVramBytes")
+        gpu_text = f"this GPU's {total_vram / 1024**3:.0f} GiB" if total_vram else "this GPU"
         advisor_note = (
-            "Estimates include weights + FP16 KV cache + CUDA runtime buffer (not file size alone), at the largest "
-            "context that keeps the model fully on this GPU, up to the model's own maximum. "
-            "llama serve sets the final size when it loads. "
-            "Q4_K_M is usually the best balance; partial GPU offload spills excess layers to system RAM and runs slower."
+            f"Estimates use {gpu_text} (less the 1 GiB llama serve keeps free) and include the model, "
+            "its context memory and working space, at the most context that keeps it fully on the GPU, "
+            "up to the model's own maximum. Other apps using GPU memory leave less; llama serve sets the "
+            "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
         )
     elif runtime_id == "llama-cpu":
         advisor_note = (
