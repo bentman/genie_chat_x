@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 
 from app.api.geniex import GENIEX_BASE_URL
-from app.api.search import SearchError
+from app.api.search import NoSearchResultsError, SearchError
 from app.api.web_page import PageFetchError, fetch_page_text, normalize_url, urls_in_text
 from app.api.chat_context import (
     _AGENTIC_SEARCH_SUFFIX,
@@ -71,6 +71,16 @@ CHAT_TOOLS: list[dict[str, object]] = [WEB_SEARCH_TOOL, OPEN_URL_TOOL]
 PAGE_MAX_CHARS = 8000
 MAX_PAGES_PER_TURN = 3
 AUTO_OPEN_PAGES = 2
+MAX_EMPTY_SEARCHES = 2
+FINAL_ANSWER_NOTE = (
+    "Tool use is over for this answer. Answer now from the sources already provided, citing them as [N], "
+    "or say plainly what could not be found."
+)
+NO_SOURCES_NOTE = (
+    "Tool use is over for this answer and no sources were found. Do not cite any [N]. "
+    "Say plainly that the search found nothing; if you add what you know, say it was not checked."
+)
+NO_SOURCES_REPLY = "Couldn't find enough sources to answer."
 
 
 class ChatProxyError(RuntimeError):
@@ -139,6 +149,93 @@ class ThinkTagStreamParser:
         if not rem:
             return "", ""
         return (rem, "") if self.in_think else ("", rem)
+
+
+def _trailing_prefix_len(text: str, tag: str) -> int:
+    for length in range(min(len(text), len(tag) - 1), 0, -1):
+        if tag.startswith(text[-length:]):
+            return length
+    return 0
+
+
+def _looks_like_tool_call_json(text: str) -> bool:
+    body = text.strip()
+    if body.startswith("```"):
+        body = body.strip("`").strip()
+        if body.lower().startswith("json"):
+            body = body[4:].strip()
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    items = parsed if isinstance(parsed, list) else [parsed]
+    return bool(items) and all(
+        isinstance(i, dict) and "name" in i and ("arguments" in i or "parameters" in i) for i in items
+    )
+
+
+class ToolCallTextFilter:
+    """Remove tool-call text (<tool_call> blocks or a reply that is only tool-call JSON) from streamed content."""
+
+    _OPEN = "<tool_call>"
+    _CLOSE = "</tool_call>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_call = False
+        self._started = False
+        self._hold_json = False
+        self.removed = False
+
+    def feed(self, text: str) -> str:
+        self._buf += text
+        out: list[str] = []
+        while self._buf:
+            if self._in_call:
+                idx = self._buf.find(self._CLOSE)
+                if idx == -1:
+                    keep = _trailing_prefix_len(self._buf, self._CLOSE)
+                    self._buf = self._buf[len(self._buf) - keep:] if keep else ""
+                    break
+                self._buf = self._buf[idx + len(self._CLOSE):]
+                self._in_call = False
+                continue
+            if not self._started:
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    break
+                self._started = True
+                self._hold_json = stripped[0] in "{[" or stripped.startswith("```")
+            if self._hold_json:
+                if len(self._buf) <= 4000:
+                    break
+                self._hold_json = False
+            idx = self._buf.find(self._OPEN)
+            if idx != -1:
+                out.append(self._buf[:idx])
+                self._buf = self._buf[idx + len(self._OPEN):]
+                self._in_call = True
+                self.removed = True
+                continue
+            keep = _trailing_prefix_len(self._buf, self._OPEN)
+            out.append(self._buf[: len(self._buf) - keep])
+            self._buf = self._buf[len(self._buf) - keep:]
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        rem = self._buf
+        self._buf = ""
+        if self._in_call:
+            self._in_call = False
+            return ""
+        if self._hold_json:
+            self._hold_json = False
+            if _looks_like_tool_call_json(rem):
+                self.removed = True
+                return ""
+            return self.feed(rem) + self.flush()
+        return rem
 
 
 def _send_sse_event(wfile, event_name: str, payload: object) -> None:
@@ -258,9 +355,14 @@ def _stream_upstream_round(
     *,
     step_index: int = 0,
     emit_stats: bool = True,
+    strip_tool_calls: bool = False,
 ) -> dict[str, object]:
     """Stream one upstream /v1/chat/completions response, collecting content and tool calls."""
     think_parser = ThinkTagStreamParser()
+    call_filter = ToolCallTextFilter() if strip_tool_calls else None
+
+    def _visible(text: str) -> str:
+        return call_filter.feed(text) if call_filter and text else text
     saw_reasoning_field = False
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -285,6 +387,7 @@ def _stream_upstream_round(
                     if rem_r:
                         reasoning_parts.append(rem_r)
                         tail_out["reasoning"] = rem_r
+                    rem_c = _visible(rem_c)
                     if rem_c and not tool_acc:
                         content_parts.append(rem_c)
                         tail_out["content"] = rem_c
@@ -344,10 +447,13 @@ def _stream_upstream_round(
                 out["reasoning"] = delta["reasoning_content"]
             if isinstance(delta.get("content"), str) and delta["content"] and not tool_acc:
                 if saw_reasoning_field:
-                    content_parts.append(delta["content"])
-                    out["content"] = delta["content"]
+                    c_direct = _visible(delta["content"])
+                    if c_direct:
+                        content_parts.append(c_direct)
+                        out["content"] = c_direct
                 else:
                     r_chunk, c_chunk = think_parser.feed(delta["content"])
+                    c_chunk = _visible(c_chunk)
                     if r_chunk:
                         reasoning_parts.append(r_chunk)
                         out["reasoning"] = r_chunk
@@ -360,6 +466,12 @@ def _stream_upstream_round(
                 _emit_delta(out)
     finally:
         upstream.close()  # type: ignore[attr-defined]
+
+    if call_filter:
+        tail = call_filter.flush()
+        if tail and not tool_acc:
+            content_parts.append(tail)
+            _emit_delta({"content": tail})
 
     ordered_tools: list[dict[str, object]] = []
     for idx in sorted(tool_acc):
@@ -382,6 +494,7 @@ def _stream_upstream_round(
         "toolCalls": ordered_tools,
         "stats": last_stats,
         "streamError": None,
+        "toolCallTextRemoved": bool(call_filter and call_filter.removed),
     }
 
 
@@ -629,6 +742,11 @@ def proxy_agentic_chat_stream(
     """Execute Think -> Web Search -> Think -> Answer via OpenAI tool calls (with 400/422 & force fallback)."""
     eff_disclosures = list(disclosures)
 
+    def _replace_tool_call_only_reply(round_res: dict[str, object]) -> None:
+        if round_res.get("toolCallTextRemoved") and not str(round_res.get("content") or "").strip():
+            round_res["content"] = NO_SOURCES_REPLY
+            _send_sse_event(handler.wfile, "delta", {"content": NO_SOURCES_REPLY})
+
     def _auto_open_top_pages(snippet_text: str, tagged_hits: list[dict[str, object]]) -> str:
         """Add the text of the top results for models that do not call tools themselves."""
         top = [h for h in tagged_hits if isinstance(h.get("citationIndex"), int)][:AUTO_OPEN_PAGES]
@@ -704,6 +822,7 @@ def proxy_agentic_chat_stream(
                 "name": "web_search",
                 "query": str(search_res.get("query") or clean_q),
                 "provider": search_res.get("provider"),
+                "fallbackFrom": search_res.get("fallbackFrom"),
                 "results": tagged_hits,
                 "warnings": search_res.get("warnings") or [],
                 "error": None,
@@ -747,9 +866,10 @@ def proxy_agentic_chat_stream(
             _send_sse_event(handler.wfile, "error", {"error": str(exc)})
             return
 
-        res_fb = _stream_upstream_round(handler, upstream_fb, step_index=1, emit_stats=True)
+        res_fb = _stream_upstream_round(handler, upstream_fb, step_index=1, emit_stats=True, strip_tool_calls=True)
         if res_fb["streamError"]:
             return
+        _replace_tool_call_only_reply(res_fb)
         _send_sse_event(handler.wfile, "done", {"ok": True, "usedWebSearch": True})
 
     if force_direct_search:
@@ -806,15 +926,27 @@ def proxy_agentic_chat_stream(
         merged_stats: dict[str, object] | None = None
         used_web_search = False
         pages_opened = 0
+        empty_searches = 0
         allowed_urls: dict[str, dict[str, object]] = {}
         _allow_urls(allowed_urls, [{"url": u} for u in _user_message_urls(api_messages)])
         total_rounds = max(0, max_tool_rounds) + 1
 
         for round_idx in range(total_rounds):
-            allow_tools = round_idx < max_tool_rounds
+            round_tools: list[dict[str, object]] | None = None
+            if round_idx < max_tool_rounds:
+                if empty_searches < MAX_EMPTY_SEARCHES:
+                    round_tools = CHAT_TOOLS
+                elif allowed_urls and pages_opened < MAX_PAGES_PER_TURN:
+                    round_tools = [OPEN_URL_TOOL]
+            allow_tools = round_tools is not None
             if round_idx == 0:
                 upstream_round = upstream_r0
             else:
+                if not allow_tools and current_messages and current_messages[-1].get("role") == "tool":
+                    last_tool = dict(current_messages[-1])
+                    final_note = FINAL_ANSWER_NOTE if next_idx > 1 else NO_SOURCES_NOTE
+                    last_tool["content"] = f"{last_tool.get('content') or ''}\n\n{final_note}"
+                    current_messages = [*current_messages[:-1], last_tool]
                 r_max_tokens = compute_max_tokens(
                     context_tokens=context_tokens,
                     api_messages=current_messages,
@@ -824,7 +956,7 @@ def proxy_agentic_chat_stream(
                 r_req = build_request_fn(  # type: ignore[operator]
                     api_messages=current_messages,
                     max_tokens=r_max_tokens,
-                    tools=CHAT_TOOLS if allow_tools else None,
+                    tools=round_tools,
                 )
                 r_disclosures: list[str] = []
                 try:
@@ -846,13 +978,16 @@ def proxy_agentic_chat_stream(
                 if added_disc:
                     _send_sse_event(handler.wfile, "budget", {"disclosures": eff_disclosures})
 
-            round_res = _stream_upstream_round(handler, upstream_round, step_index=round_idx, emit_stats=False)
+            round_res = _stream_upstream_round(
+                handler, upstream_round, step_index=round_idx, emit_stats=False, strip_tool_calls=True
+            )
             if round_res["streamError"]:
                 return
             merged_stats = _merge_round_stats(merged_stats, round_res["stats"])  # type: ignore[arg-type]
 
             raw_calls = round_res["toolCalls"] if allow_tools else []
             if not raw_calls:
+                _replace_tool_call_only_reply(round_res)
                 if merged_stats:
                     _send_sse_event(handler.wfile, "stats", merged_stats)
                 _send_sse_event(handler.wfile, "done", {"ok": True, "usedWebSearch": used_web_search})
@@ -893,6 +1028,10 @@ def proxy_agentic_chat_stream(
                     continue
 
                 used_web_search = True
+                if empty_searches >= MAX_EMPTY_SEARCHES:
+                    off_msg = "Web search is off for the rest of this answer because searches found nothing."
+                    tool_messages.append({"role": "tool", "tool_call_id": call_id, "name": "web_search", "content": off_msg})
+                    continue
                 query = _parse_search_tool_query(raw_args)
                 if not query:
                     err_msg = "Web search arguments did not include a usable query."
@@ -936,6 +1075,7 @@ def proxy_agentic_chat_stream(
                             "name": "web_search",
                             "query": str(search_res.get("query") or query),
                             "provider": search_res.get("provider"),
+                            "fallbackFrom": search_res.get("fallbackFrom"),
                             "results": tagged_hits,
                             "warnings": search_res.get("warnings") or [],
                             "error": None,
@@ -961,12 +1101,22 @@ def proxy_agentic_chat_stream(
                             "error": str(exc),
                         },
                     )
+                    if isinstance(exc, NoSearchResultsError):
+                        empty_searches += 1
+                        fail_msg = (
+                            "That search found nothing. Retry web_search with a shorter query of 2-4 keywords."
+                            if empty_searches < MAX_EMPTY_SEARCHES and round_idx + 1 < max_tool_rounds
+                            else "That search found nothing. Answer from the sources you already have, "
+                            "or say plainly what could not be found."
+                        )
+                    else:
+                        fail_msg = f"Web search failed ({exc}). Answer using your existing knowledge without fabricating sources."
                     tool_messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call_id,
                             "name": "web_search",
-                            "content": f"Web search failed ({exc}). Answer using your existing knowledge without fabricating sources.",
+                            "content": fail_msg,
                         }
                     )
 

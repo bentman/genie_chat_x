@@ -381,6 +381,9 @@ select { max-width: 220px; }
   white-space: nowrap;
 }
 .source-pill:hover { border-color: var(--accent); text-decoration: underline; }
+.msg-body a.cite-ref { text-decoration: none; }
+.msg-body a.cite-ref:hover { text-decoration: underline; }
+.cite-missing { color: var(--muted); cursor: help; }
 
 .msg-disclosure {
   margin-top: 6px;

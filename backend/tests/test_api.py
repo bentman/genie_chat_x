@@ -37,6 +37,7 @@ from app.api.models import (
     remove_model_variant,
 )
 from app.api.search import (
+    NoSearchResultsError,
     SearchConfigStore,
     SearchError,
     distill_search_query,
@@ -237,6 +238,27 @@ class SearchTests(unittest.TestCase):
                 with self.assertRaises(SearchError):
                     run_search("qualcomm", config_store=store, provider_override="auto")
             self.assertEqual(mock_ddgs.call_count, 1)
+
+            question = "what is the newest geniex chat release for snapdragon laptops this year"
+            with (
+                patch(
+                    "app.api.search.search_ddgs_backend",
+                    side_effect=[SearchError("google failed: No results found."), [], ddgs_hits],
+                ) as mock_ddgs,
+                patch("app.api.search.search_wikipedia", return_value=[]),
+            ):
+                fb = run_search(question, config_store=store, provider_override="google_free")
+            self.assertEqual([c.kwargs.get("backend") for c in mock_ddgs.call_args_list], ["google", "google", "duckduckgo"])
+            self.assertLessEqual(len(mock_ddgs.call_args_list[1].args[0].split()), 5)
+            self.assertEqual((fb["provider"], fb["fallbackFrom"]), ("duckduckgo", "google_free"))
+            self.assertTrue(any("DuckDuckGo instead" in w for w in fb["warnings"]))
+
+            with (
+                patch("app.api.search.search_ddgs_backend", side_effect=SearchError("No results found.")),
+                patch("app.api.search.search_wikipedia", return_value=[]),
+            ):
+                with self.assertRaises(NoSearchResultsError):
+                    run_search(question, config_store=store, provider_override="google_free")
 
             with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
                 with self.assertRaisesRegex(SearchError, "duckduckgo failed: No results found"):

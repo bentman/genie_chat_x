@@ -190,6 +190,19 @@ class SearchError(RuntimeError):
     """Raised when a search query or provider configuration fails."""
 
 
+class NoSearchResultsError(SearchError):
+    """Raised when every search attempt for a query came back empty."""
+
+
+PROVIDER_LABELS = {
+    "duckduckgo": "DuckDuckGo",
+    "ddgs": "DDGS",
+    "google_free": "Google (Free)",
+    "searxng": "SearXNG",
+    "tavily": "Tavily",
+}
+
+
 def _default_config_path() -> Path:
     local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(local_app) / "GenieChatX" / "search_config.json"
@@ -583,24 +596,34 @@ def run_search(
     warnings: list[str] = []
     if _FILTERED_MARKER in safe_query:
         warnings.append("Common sensitive-looking values were removed before the search.")
-    primary: list[dict[str, str]] = []
     used_provider = provider
 
-    if provider == "duckduckgo":
-        primary = search_ddgs_backend(effective_query, backend="duckduckgo", limit=limit)
-    elif provider == "google_free":
-        primary = search_ddgs_backend(effective_query, backend="google", limit=limit)
-    elif provider == "ddgs":
-        primary = search_ddgs_backend(effective_query, backend="auto", limit=limit)
-    elif provider == "searxng":
-        primary = search_searxng(effective_query, base_url=str(cfg["searxngUrl"]), limit=limit)
-    elif provider == "tavily":
-        primary = search_tavily(
-            effective_query,
-            endpoint_url=str(cfg["tavilyUrl"]),
-            api_key=str(cfg.get("tavilyApiKey") or ""),
-            limit=limit,
-        )
+    def _search_with(name: str, text: str) -> list[dict[str, str]]:
+        try:
+            if name == "duckduckgo":
+                return search_ddgs_backend(text, backend="duckduckgo", limit=limit)
+            if name == "google_free":
+                return search_ddgs_backend(text, backend="google", limit=limit)
+            if name == "ddgs":
+                return search_ddgs_backend(text, backend="auto", limit=limit)
+            if name == "searxng":
+                return search_searxng(text, base_url=str(cfg["searxngUrl"]), limit=limit)
+            return search_tavily(
+                text,
+                endpoint_url=str(cfg["tavilyUrl"]),
+                api_key=str(cfg.get("tavilyApiKey") or ""),
+                limit=limit,
+            )
+        except SearchError as exc:
+            if "no results" in str(exc).lower():
+                return []
+            raise
+
+    primary = _search_with(provider, effective_query)
+    keyword_query = " ".join(distill_search_query(safe_query).split()[:5])[:300]
+    if not primary and keyword_query and keyword_query != effective_query:
+        effective_query = keyword_query
+        primary = _search_with(provider, effective_query)
 
     wiki: list[dict[str, str]] = []
     if include_wiki and provider in ("duckduckgo", "google_free", "ddgs"):
@@ -608,6 +631,17 @@ def run_search(
             wiki = search_wikipedia(effective_query, limit=2)
         except Exception as exc:
             warnings.append(f"wikipedia: {exc}")
+
+    if not primary and not wiki and provider != "duckduckgo":
+        try:
+            primary = _search_with("duckduckgo", effective_query)
+        except SearchError as exc:
+            warnings.append(f"duckduckgo: {exc}")
+        if primary:
+            used_provider = "duckduckgo"
+            warnings.append(
+                f"{PROVIDER_LABELS.get(provider, provider)} found nothing, so this search was sent to DuckDuckGo instead."
+            )
 
     seen: set[str] = set()
     merged: list[dict[str, str]] = []
@@ -619,11 +653,12 @@ def run_search(
 
     if not merged:
         detail = f" ({'; '.join(warnings)})" if warnings else ""
-        raise SearchError(f"No search results found via {provider}{detail}.")
+        raise NoSearchResultsError(f"No search results found via {provider}{detail}.")
 
     return {
         "query": effective_query,
         "provider": used_provider,
+        "fallbackFrom": provider if used_provider != provider else None,
         "results": merged,
         "contextText": format_search_context(effective_query, merged),
         "warnings": warnings,

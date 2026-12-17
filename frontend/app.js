@@ -438,7 +438,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
 
     const body = document.createElement('div');
     body.className = 'msg-body';
-    renderFormattedText(body, msg.content || '', copyTextWithFeedback);
+    renderFormattedText(body, msg.content || '', copyTextWithFeedback, msg);
     article.appendChild(body);
     article._body = body;
 

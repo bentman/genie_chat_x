@@ -211,6 +211,7 @@ export function createChatUi(context) {
             }
             searchStep.query = payload.query || searchStep.query;
             searchStep.provider = payload.provider || searchStep.provider;
+            searchStep.fallbackFrom = payload.fallbackFrom || null;
             searchStep.results = Array.isArray(payload.results) ? payload.results : [];
             searchStep.warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
             searchStep.error = payload.error || null;
@@ -256,7 +257,7 @@ export function createChatUi(context) {
             }
             if (payload.content) {
               assistantMsg.content += payload.content;
-              renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback);
+              renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback, assistantMsg);
               if (assistantNode._copyBtn) assistantNode._copyBtn.classList.remove('hidden');
             }
             if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -273,7 +274,7 @@ export function createChatUi(context) {
           assistantMsg.content += '\n\n_(Response ended before completion.)_';
         }
         assistantMsg.error = true;
-        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback);
+        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback, assistantMsg);
       }
 
       delete assistantMsg._streaming;
@@ -284,7 +285,7 @@ export function createChatUi(context) {
         assistantMsg.content = hasThinking
           ? '(Finished reasoning without a final reply — expand Thinking above or turn Think off.)'
           : '(No response returned by model)';
-        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback);
+        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback, assistantMsg);
       }
       if (
         assistantNode._searchAnywayRow
@@ -305,13 +306,13 @@ export function createChatUi(context) {
       if (err.name === 'AbortError') {
         if (!assistantMsg.content) {
           assistantMsg.content = '[Stopped]';
-          renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback);
+          renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback, assistantMsg);
         }
         await persistActiveMessages(promptText, requestConvId, requestMessages).catch(() => {});
       } else {
         assistantMsg.error = true;
         assistantMsg.content = `Error: ${err.message}`;
-        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback);
+        renderFormattedText(assistantNode._body, assistantMsg.content, copyTextWithFeedback, assistantMsg);
         showNotice(`Chat error: ${err.message}`);
       }
     } finally {

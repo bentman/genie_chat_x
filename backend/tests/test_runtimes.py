@@ -24,6 +24,7 @@ from app.api.chat import (
     _AGENTIC_SEARCH_SUFFIX,
     WEB_SEARCH_TOOL,
     ThinkTagStreamParser,
+    ToolCallTextFilter,
     _compute_tool_search_char_budget,
     _format_tool_search_results,
     compute_max_tokens,
@@ -263,6 +264,19 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             param_billions=8.95,
         )
         self.assertEqual(gtx_large["offloadMode"], "partial_offload")
+
+    def test_tool_call_text_filter_hides_raw_tool_calls(self) -> None:
+        def run(chunks: list[str]) -> tuple[str, bool]:
+            text_filter = ToolCallTextFilter()
+            shown = "".join(text_filter.feed(c) for c in chunks) + text_filter.flush()
+            return shown, text_filter.removed
+
+        tagged = ["Answer [1].", " <tool", "_call>\n<function=web_search>q</function>\n</tool", "_call> Done."]
+        self.assertEqual(run(tagged), ("Answer [1].  Done.", True))
+        self.assertEqual(run(['{"name": "web_search", ', '"arguments": {"query": "x"}}']), ("", True))
+        self.assertEqual(run(["<tool_call>\n{\"name\": \"open_url\""]), ("", True))
+        self.assertEqual(run(["[1] says 42", "."]), ("[1] says 42.", False))
+        self.assertEqual(run(['{"a": 1} is JSON, <b>ok</b>']), ('{"a": 1} is JSON, <b>ok</b>', False))
 
     def test_think_tag_stream_parser_handles_split_chunks(self) -> None:
         parser = ThinkTagStreamParser()

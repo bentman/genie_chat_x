@@ -1,5 +1,42 @@
-function appendInlineFormatted(parent, text) {
-  const re = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+function _citationMap(msg) {
+  if (!msg || msg.role !== 'assistant') return null;
+  const searched = msg.webSearchOffered
+    || (Array.isArray(msg.steps) && msg.steps.some((s) => s && s.type === 'search'));
+  if (!searched) return null;
+  const map = new Map();
+  (Array.isArray(msg.sources) ? msg.sources : []).forEach((src, i) => {
+    if (src && typeof src.url === 'string' && /^https?:\/\//.test(src.url)) {
+      map.set(Number(src.citationIndex || (i + 1)), src);
+    }
+  });
+  return map;
+}
+
+function appendCitation(parent, tok, citeMap) {
+  const num = Number(tok.slice(1, -1));
+  const src = citeMap ? citeMap.get(num) : null;
+  if (!citeMap) {
+    parent.appendChild(document.createTextNode(tok));
+  } else if (src) {
+    const a = document.createElement('a');
+    a.className = 'cite-ref';
+    a.href = src.url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.title = src.title || src.url;
+    a.textContent = tok;
+    parent.appendChild(a);
+  } else {
+    const span = document.createElement('span');
+    span.className = 'cite-missing';
+    span.title = 'No source with this number';
+    span.textContent = `[${num}?]`;
+    parent.appendChild(span);
+  }
+}
+
+function appendInlineFormatted(parent, text, citeMap = null) {
+  const re = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|(?<!\w)\[\d{1,3}\]|https?:\/\/[^\s<>()]+|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
   let last = 0;
   let match;
   while ((match = re.exec(text)) !== null) {
@@ -7,7 +44,9 @@ function appendInlineFormatted(parent, text) {
       parent.appendChild(document.createTextNode(text.slice(last, match.index)));
     }
     const tok = match[0];
-    if (tok.startsWith('[') && tok.includes('](')) {
+    if (/^\[\d{1,3}\]$/.test(tok)) {
+      appendCitation(parent, tok, citeMap);
+    } else if (tok.startsWith('[') && tok.includes('](')) {
       const splitIdx = tok.indexOf('](');
       const label = tok.slice(1, splitIdx);
       const url = tok.slice(splitIdx + 2, -1);
@@ -58,8 +97,9 @@ function _isTableSeparator(line) {
   return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(t);
 }
 
-export function renderFormattedText(container, text, copyTextWithFeedback) {
+export function renderFormattedText(container, text, copyTextWithFeedback, citeFrom = null) {
   container.innerHTML = '';
+  const citeMap = _citationMap(citeFrom);
   const value = String(text || '');
   if (!value) return;
 
@@ -131,7 +171,7 @@ export function renderFormattedText(container, text, copyTextWithFeedback) {
       const headTr = document.createElement('tr');
       for (const h of _parseTableRow(rawLine)) {
         const th = document.createElement('th');
-        appendInlineFormatted(th, h);
+        appendInlineFormatted(th, h, citeMap);
         headTr.appendChild(th);
       }
       thead.appendChild(headTr);
@@ -142,7 +182,7 @@ export function renderFormattedText(container, text, copyTextWithFeedback) {
         const tr = document.createElement('tr');
         for (const cell of _parseTableRow(lines[i])) {
           const td = document.createElement('td');
-          appendInlineFormatted(td, cell);
+          appendInlineFormatted(td, cell, citeMap);
           tr.appendChild(td);
         }
         tbody.appendChild(tr);
@@ -160,7 +200,7 @@ export function renderFormattedText(container, text, copyTextWithFeedback) {
       const level = heading[1].length;
       const hEl = document.createElement(`h${level}`);
       hEl.className = `md-h${level}`;
-      appendInlineFormatted(hEl, heading[2]);
+      appendInlineFormatted(hEl, heading[2], citeMap);
       container.appendChild(hEl);
       continue;
     }
@@ -175,7 +215,7 @@ export function renderFormattedText(container, text, copyTextWithFeedback) {
         container.appendChild(listEl);
       }
       const li = document.createElement('li');
-      appendInlineFormatted(li, (ulMatch || olMatch)[1]);
+      appendInlineFormatted(li, (ulMatch || olMatch)[1], citeMap);
       listEl.appendChild(li);
       continue;
     }
@@ -187,7 +227,7 @@ export function renderFormattedText(container, text, copyTextWithFeedback) {
       continue;
     }
     const lineDiv = document.createElement('div');
-    appendInlineFormatted(lineDiv, rawLine);
+    appendInlineFormatted(lineDiv, rawLine, citeMap);
     container.appendChild(lineDiv);
   }
 
@@ -263,6 +303,7 @@ export function renderMessageSteps(stepsWrap, msg, openLastThinking = false) {
       if (step.status === 'error') details.open = true;
       const summary = document.createElement('summary');
       const qText = step.query || '';
+      const viaFallback = step.fallbackFrom ? ' — sent to DuckDuckGo because the chosen search found nothing' : '';
       if (step.name === 'open_url') {
         if (step.status === 'running') summary.textContent = `Reading page: ${qText}…`;
         else if (step.status === 'error') summary.textContent = `Could not read page: ${qText}`;
@@ -273,7 +314,7 @@ export function renderMessageSteps(stepsWrap, msg, openLastThinking = false) {
         summary.textContent = `Web search failed: "${qText}"`;
       } else {
         const hitCount = Array.isArray(step.results) ? step.results.length : 0;
-        summary.textContent = `Searched web: "${qText}" (${hitCount} result${hitCount === 1 ? '' : 's'})`;
+        summary.textContent = `Searched web: "${qText}" (${hitCount} result${hitCount === 1 ? '' : 's'})${viaFallback}`;
       }
       const sBody = document.createElement('div');
       sBody.className = 'step-search-body';
