@@ -329,6 +329,13 @@ class GenieXAdapter(RuntimeAdapter):
         for item in models:
             item.setdefault("source", "geniex")
             item.setdefault("managed", True)
+            variants: dict[str, Any] = {}
+            for prec in item.get("precisions") or []:
+                path = geniex_gguf_file(str(item["name"]), str(prec))
+                if path is not None:
+                    variants[prec] = {"id": f"{item['name']}:{prec}", "sizeBytes": path.stat().st_size}
+            if variants:
+                item["variants"] = variants
         return models
 
     def remove_model(self, target: str, *, allow_whole_model: bool = False) -> dict[str, Any]:

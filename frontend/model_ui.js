@@ -217,26 +217,31 @@ export function createModelUi(context) {
       return;
     }
     const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Model</th><th>Runtime</th><th>Type</th><th>Precisions</th><th>Size</th><th>Actions</th></tr></thead>';
+    table.innerHTML = '<thead><tr><th>Model</th><th>Runtime</th><th>Type</th><th>Precision</th><th>Size</th><th>Actions</th></tr></thead>';
     const tbody = document.createElement('tbody');
     const isLlama = getCurrentStatus() && getCurrentStatus().activeRuntime !== 'geniex';
 
     for (const m of models) {
-      const tr = document.createElement('tr');
-      const tdName = document.createElement('td');
-      tdName.textContent = m.name;
-      const tdRt = document.createElement('td');
-      tdRt.textContent = m.runtime === 'qairt' ? 'QAIRT (NPU)' : m.runtime;
-      const tdType = document.createElement('td');
-      tdType.textContent = m.type;
-      const tdPrecs = document.createElement('td');
-      tdPrecs.textContent = (m.precisions || []).join(', ');
-      const tdSize = document.createElement('td');
-      tdSize.textContent = formatSize(m.sizeBytes);
-      const tdAct = document.createElement('td');
+      const precs = m.precisions || [];
+      for (const p of (precs.length ? precs : [null])) {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.textContent = m.name;
+        const tdRt = document.createElement('td');
+        tdRt.textContent = m.runtime === 'qairt' ? 'QAIRT (NPU)' : m.runtime;
+        const tdType = document.createElement('td');
+        tdType.textContent = m.type;
+        const tdPrecs = document.createElement('td');
+        tdPrecs.textContent = p || '';
+        const variantMeta = (p && m.variants && m.variants[p]) || {};
+        const tdSize = document.createElement('td');
+        const sizeBytes = variantMeta.sizeBytes || (precs.length <= 1 ? m.sizeBytes : 0);
+        tdSize.textContent = sizeBytes ? formatSize(sizeBytes) : '';
+        const tdAct = document.createElement('td');
+        tr.append(tdName, tdRt, tdType, tdPrecs, tdSize, tdAct);
+        tbody.appendChild(tr);
+        if (!p) continue;
 
-      for (const p of (m.precisions || [])) {
-        const variantMeta = (m.variants && m.variants[p]) || {};
         const isExternal = Boolean(variantMeta.external || m.externalModelId);
         const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
         const summary = Object.assign({}, variantMeta.profileSummary || m.profileSummary || {});
@@ -320,9 +325,6 @@ export function createModelUi(context) {
           tdAct.appendChild(delBtn);
         }
       }
-
-      tr.append(tdName, tdRt, tdType, tdPrecs, tdSize, tdAct);
-      tbody.appendChild(tr);
     }
     table.appendChild(tbody);
     installedList.appendChild(table);

@@ -334,6 +334,14 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                     gx_fit._fit_context("org/M-GGUF:Q4_0")
                 self.assertEqual(fit.call_args.args[0], 1024 + 2048)
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
+            # Each installed quant reports its own file size (the Models panel shows one row per quant).
+            listed = [{"name": "org/M-GGUF", "precisions": ["Q4_0"], "sizeBytes": 3072}]
+            with (
+                patch("app.runtimes.geniex_adapter.find_geniex_binary", return_value="geniex.exe"),
+                patch("app.runtimes.geniex_adapter.geniex_list_installed_models", return_value=listed),
+            ):
+                variants = gx_fit.list_installed_models()[0]["variants"]
+            self.assertEqual(variants["Q4_0"], {"id": "org/M-GGUF:Q4_0", "sizeBytes": 1024})
 
         gx = GenieXAdapter()
         gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
