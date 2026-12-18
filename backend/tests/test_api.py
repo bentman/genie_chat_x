@@ -25,7 +25,7 @@ from app.api.chat import (
     compute_max_tokens,
 )
 from app.api.files import FileExtractionError, extract_file_text
-from app.api.model_catalog import _classify_llama_gguf_compatibility, _detect_quant_tag
+from app.api.model_catalog import _classify_gguf_compatibility, _classify_llama_gguf_compatibility, _detect_quant_tag
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -373,6 +373,7 @@ class ModelAdvisorTests(unittest.TestCase):
             {"rfilename": "model-Q8_0.gguf", "size": 9_500_000_000},
             {"rfilename": "mmproj-model-f16.gguf", "size": 500_000_000},
             {"rfilename": "MTP/mtp-model-Q8_0.gguf", "size": 440_000_000},
+            {"rfilename": "model-imatrix.gguf", "size": 6_000_000},
             {"rfilename": "mtp-model.gguf", "size": 440_000_000},
         ]
         res = analyze_hf_siblings(
@@ -389,14 +390,18 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(q4["totalBytes"], 2_700_000_000)
         self.assertEqual(q4["compatibility"]["status"], "npu_recommended")
         self.assertEqual(q4["memoryFit"]["tier"], "comfortable")
+        self.assertIn("context", q4["memoryFit"]["label"])  # GenieX rows show the context chat will use
 
         self.assertEqual(q8["compatibility"]["status"], "gpu_cpu_supported")
         self.assertEqual(q8["memoryFit"]["tier"], "exceeds")
         # MTP draft heads are neither variants nor extra shards.
-        self.assertEqual(set(variants), {"Q4_0", "Q8_0"})
+        self.assertEqual(set(variants), {"Q4_0", "Q8_0"})  # no draft heads or imatrix data
         self.assertEqual(q8["splitCount"], 1)
 
-        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16", "NVFP4")}
+        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16", "NVFP4", "Q4_K_L")}
+        self.assertIn("Well-supported", labels["Q4_K_L"]["label"])
+        self.assertIn("Low-bit", _classify_gguf_compatibility("Q3_K_L")["label"])
+        self.assertIn("Compatible via llama.cpp", _classify_gguf_compatibility("Q6_K_L")["label"])
         self.assertIn("Unsloth Dynamic", labels["UD-Q4_K_XL"]["label"])
         self.assertIn("Low-bit", labels["Q3_K_M"]["label"])
         self.assertIn("Low-bit", labels["UD-Q2_K_XL"]["label"])

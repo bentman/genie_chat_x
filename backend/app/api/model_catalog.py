@@ -222,11 +222,17 @@ def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
             "label": "Recommended starting point for Hexagon NPU (Q4_0)",
             "rank": 0,
         }
-    if q in {"Q4_1", "Q4_K_S", "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0"}:
+    if re.fullmatch(r"(UD-)?Q[4-8]_(K(_S|_M|_L|_XL)?|[01])", q):
         return {
             "status": "gpu_cpu_supported",
             "label": "Compatible via llama.cpp (Adreno GPU / CPU; non-Q4_0)",
             "rank": 1 if "Q4" in q else 2,
+        }
+    if re.fullmatch(r"(UD-)?Q[23]_K(_S|_M|_L|_XL)?", q):
+        return {
+            "status": "gpu_cpu_supported",
+            "label": "Low-bit GGUF (GPU / CPU): smaller, with some quality loss",
+            "rank": 3,
         }
     if q.startswith("IQ") or q.startswith("UD-IQ"):
         return {
@@ -234,9 +240,15 @@ def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
             "label": "Importance-quantized GGUF (GPU / CPU)",
             "rank": 3,
         }
+    if q in {"F16", "BF16", "F32"}:
+        return {
+            "status": "heavy_or_unoptimized",
+            "label": "Uncompressed / heavy precision (typically large for laptop NPU)",
+            "rank": 4,
+        }
     return {
         "status": "heavy_or_unoptimized",
-        "label": "Uncompressed / heavy precision (typically large for laptop NPU)",
+        "label": "Unrecognized file type: check the model page before downloading",
         "rank": 4,
     }
 
@@ -255,6 +267,13 @@ def _classify_llama_gguf_compatibility(quant: str, runtime_id: str) -> dict[str,
             "status": "gpu_cpu_supported",
             "label": f"Well-supported GGUF quant for {target_label}",
             "rank": rank,
+        }
+    if re.fullmatch(r"Q[4-8]_K_[SML]|Q[4-8]_K|Q[4-8]_[01]", q):
+        # Bartowski's _L files keep the embedding and output weights at Q8_0; otherwise the same as the base quant.
+        return {
+            "status": "gpu_cpu_supported",
+            "label": f"Well-supported GGUF quant for {target_label}",
+            "rank": 2,
         }
     if re.fullmatch(r"UD-Q[4-8]_K_XL", q):
         return {
@@ -684,6 +703,45 @@ def estimate_llama_fit(
         "availVramBytes": usable_vram,
     }
 
+def _geniex_gguf_fit(
+    model_bytes: int,
+    avail_bytes: int,
+    total_bytes: int,
+    model_context_length: int | None,
+    repo_name: str,
+    quant: str,
+    architecture: str,
+    param_billions: float | None,
+    model_shape: dict[str, int] | None,
+) -> dict[str, object]:
+    """The context GenieX chat will pick for a GGUF: the most of the model's own that fits free memory."""
+    def fit_at(context: int) -> dict[str, object]:
+        # The NPU, GPU and CPU share system memory, so llama.cpp's CPU sizing applies.
+        return estimate_llama_fit(
+            model_bytes,
+            runtime_id="llama-cpu",
+            avail_phys_bytes=avail_bytes,
+            total_phys_bytes=total_bytes,
+            context_length=context,
+            model_name=repo_name,
+            quant=quant,
+            architecture=architecture,
+            param_billions=param_billions,
+            model_shape=model_shape,
+        )
+
+    context = chat_context_for_memory(model_context_length or 8192, fit_at)
+    fit = dict(fit_at(context))
+    gib = 1024 * 1024 * 1024
+    ctx_text = f"{context // 1024}K" if context % 1024 == 0 else f"~{round(context / 1024)}K"
+    need_text = f"~{int(fit['estimatedNeedBytes'] or 0) / gib:.1f} GiB"
+    fit["label"] = {
+        "comfortable": f"Fits in free memory with {ctx_text} context ({need_text})",
+        "tight": f"Tight in free memory with {ctx_text} context ({need_text}): close other apps",
+    }.get(str(fit["tier"]), f"Likely too big for free memory ({need_text} needed at {ctx_text} context)")
+    return fit
+
+
 def analyze_hf_siblings(
     siblings: list[dict[str, object]],
     *,
@@ -714,7 +772,8 @@ def analyze_hf_siblings(
         if "mmproj" in Path(rfilename).name.lower():
             projectors.append({"file": rfilename, "sizeBytes": size, "oid": oid})
             continue
-        if is_draft_gguf(rfilename):
+        if is_draft_gguf(rfilename) or "imatrix" in Path(rfilename).name.lower():
+            # Draft heads and importance-matrix calibration data ship beside the weights but are not models.
             continue
 
         quant = _detect_quant_tag(rfilename)
@@ -783,7 +842,10 @@ def analyze_hf_siblings(
                 mem_fit = fit_at(4096)
         else:
             compat = _classify_gguf_compatibility(quant)
-            mem_fit = estimate_memory_fit(total_download_bytes, avail_bytes, total_bytes)
+            mem_fit = _geniex_gguf_fit(
+                model_bytes, avail_bytes, total_bytes, model_context_length, repo_name, quant, architecture,
+                param_billions, model_shape,
+            )
 
         variants.append(
             {
@@ -868,7 +930,9 @@ def inspect_hf_repo(
         )
     else:
         advisor_note = (
-            "Compatibility and conservative RAM fit are shown separately below. "
+            "Memory estimates use the memory free now (the NPU, GPU and CPU share it) and include the model, "
+            "its context memory and working space, at the most context that fits, up to the model's own maximum; "
+            "chat uses the same size. Closing other apps leaves more. "
             "Q4_0 is recommended as the starting point for Hexagon NPU."
         )
 
