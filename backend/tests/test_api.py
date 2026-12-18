@@ -180,19 +180,9 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(legacy_store.get_public()["defaultProvider"], "ddgs")
             self.assertFalse(legacy_store.get_raw()["includeWikipedia"])
 
-    def test_provider_selection_sanitization_and_tavily(self) -> None:
+    def test_search_query_sanitization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SearchConfigStore(Path(tmp) / "search.json")
-            self.assertEqual(store.get_raw()["defaultProvider"], "duckduckgo")
-            self.assertFalse(store.get_raw()["includeWikipedia"])
-            wiki_hits = [
-                {
-                    "title": "Qualcomm Snapdragon — Wikipedia",
-                    "url": "https://en.wikipedia.org/wiki/Qualcomm_Snapdragon",
-                    "snippet": "Mobile and PC SoCs.",
-                    "source": "wikipedia",
-                }
-            ]
             ddgs_hits = [
                 {
                     "title": "GenieX Chat Android",
@@ -215,6 +205,28 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mock_ddgs.call_args.kwargs.get("backend"), "duckduckgo")
             self.assertNotIn("alice@example.com", mock_ddgs.call_args.args[0])
             mock_wiki.assert_not_called()
+
+    def test_search_provider_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SearchConfigStore(Path(tmp) / "search.json")
+            self.assertEqual(store.get_raw()["defaultProvider"], "duckduckgo")
+            self.assertFalse(store.get_raw()["includeWikipedia"])
+            wiki_hits = [
+                {
+                    "title": "Qualcomm Snapdragon — Wikipedia",
+                    "url": "https://en.wikipedia.org/wiki/Qualcomm_Snapdragon",
+                    "snippet": "Mobile and PC SoCs.",
+                    "source": "wikipedia",
+                }
+            ]
+            ddgs_hits = [
+                {
+                    "title": "GenieX Chat Android",
+                    "url": "https://aihub.qualcomm.com/apps/geniex_chat_android",
+                    "snippet": "Official GenieX chat app.",
+                    "source": "google",
+                }
+            ]
 
             with (
                 patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
@@ -314,6 +326,9 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mock_sx.call_args.args[0], raw_q)
             self.assertEqual(sx_raw["query"], raw_q)
 
+    def test_tavily_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SearchConfigStore(Path(tmp) / "search.json")
             # Keyless cloud Tavily requests omit credentials but still reach the selected endpoint.
             with patch.dict("os.environ", {"TAVILY_API_KEY": ""}):
                 with patch("app.api.search.urllib.request.urlopen") as mock_urlopen:
