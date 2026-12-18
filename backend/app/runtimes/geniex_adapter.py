@@ -33,6 +33,13 @@ _OPENAI_CORE_SAMPLERS = ("temperature", "top_p", "presence_penalty")
 UNREPORTED_GGUF_CONTEXT = 8192  # used when a GGUF does not say how much context it holds
 
 
+def geniex_projector_bytes(name: str) -> int:
+    """Size of the vision projector GenieX loads with a model; 0 for text-only models."""
+    data_dir = Path(os.environ.get("GENIEX_DATADIR") or Path.home() / ".cache" / "geniex")
+    sizes = [f.stat().st_size for f in (data_dir / "models" / name).glob("*.gguf") if f.name.lower().startswith("mmproj")]
+    return max(sizes, default=0)
+
+
 def geniex_gguf_file(name: str, precision: str) -> Path | None:
     """The GGUF weights GenieX keeps for one installed model and precision."""
     data_dir = Path(os.environ.get("GENIEX_DATADIR") or Path.home() / ".cache" / "geniex")
@@ -292,7 +299,8 @@ class GenieXAdapter(RuntimeAdapter):
         model_max = meta.get("contextLength") if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
         if not path or not model_max:
             return UNREPORTED_GGUF_CONTEXT
-        size = path.stat().st_size
+        # GenieX loads a vision model's projector with the weights.
+        size = path.stat().st_size + geniex_projector_bytes(str(entry.get("name") or model))
         memory = get_memory_info()
 
         def fit_at(context: int) -> dict[str, Any]:

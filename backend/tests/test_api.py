@@ -392,7 +392,15 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(q4["memoryFit"]["tier"], "comfortable")
         self.assertIn("context", q4["memoryFit"]["label"])  # GenieX rows show the context chat will use
 
-        self.assertEqual(q8["compatibility"]["status"], "gpu_cpu_supported")
+        # GenieX runs Q8_0 on the Hexagon NPU too, ranked after Q4_0.
+        self.assertEqual(q8["compatibility"]["status"], "npu_native")
+        self.assertGreater(q8["compatibility"]["rank"], q4["compatibility"]["rank"])
+        # GenieX loads the vision projector with the weights, so it counts toward the memory needed.
+        text_only = analyze_hf_siblings(
+            [x for x in siblings if "mmproj" not in x["rfilename"]], avail_bytes=9_000_000_000, total_bytes=16_000_000_000
+        )
+        q4_text = next(v for v in text_only["variants"] if v["precision"] == "Q4_0")
+        self.assertGreaterEqual(q4["memoryFit"]["estimatedNeedBytes"] - q4_text["memoryFit"]["estimatedNeedBytes"], 500_000_000)
         self.assertEqual(q8["memoryFit"]["tier"], "exceeds")
         # MTP draft heads are neither variants nor extra shards.
         self.assertEqual(set(variants), {"Q4_0", "Q8_0"})  # no draft heads or imatrix data

@@ -26,6 +26,7 @@ from app.runtimes import (
     load_builtin_presets,
     match_builtin_preset,
 )
+from app.api.model_catalog import estimate_llama_fit
 from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS, _parse_swagger_yaml_samplers
 from app.server import create_http_server, create_services
 
@@ -327,6 +328,11 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             ):
                 gx_fit.prepare_model("org/M-GGUF:Q4_0")
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0"), 131072)
+                # A vision model's projector is loaded with it and counts toward the memory used.
+                (folder / "mmproj-M-f16.gguf").write_bytes(b"0" * 2048)
+                with patch("app.runtimes.geniex_adapter.estimate_llama_fit", wraps=estimate_llama_fit) as fit:
+                    gx_fit._fit_context("org/M-GGUF:Q4_0")
+                self.assertEqual(fit.call_args.args[0], 1024 + 2048)
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
 
         gx = GenieXAdapter()

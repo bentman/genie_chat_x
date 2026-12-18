@@ -222,11 +222,18 @@ def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
             "label": "Recommended starting point for Hexagon NPU (Q4_0)",
             "rank": 0,
         }
+    if q == "Q8_0":
+        # GenieX: "Use Q4_0 / Q8_0 for a clean NPU run".
+        return {
+            "status": "npu_native",
+            "label": "Runs on Hexagon NPU (Q8_0): larger than Q4_0, closer to full quality",
+            "rank": 1,
+        }
     if re.fullmatch(r"(UD-)?Q[4-8]_(K(_S|_M|_L|_XL)?|[01])", q):
         return {
             "status": "gpu_cpu_supported",
-            "label": "Compatible via llama.cpp (Adreno GPU / CPU; non-Q4_0)",
-            "rank": 1 if "Q4" in q else 2,
+            "label": "Compatible via llama.cpp (Adreno GPU / CPU)",
+            "rank": 2,
         }
     if re.fullmatch(r"(UD-)?Q[23]_K(_S|_M|_L|_XL)?", q):
         return {
@@ -704,7 +711,7 @@ def estimate_llama_fit(
     }
 
 def _geniex_gguf_fit(
-    model_bytes: int,
+    load_bytes: int,
     avail_bytes: int,
     total_bytes: int,
     model_context_length: int | None,
@@ -718,7 +725,7 @@ def _geniex_gguf_fit(
     def fit_at(context: int) -> dict[str, object]:
         # The NPU, GPU and CPU share system memory, so llama.cpp's CPU sizing applies.
         return estimate_llama_fit(
-            model_bytes,
+            load_bytes,
             runtime_id="llama-cpu",
             avail_phys_bytes=avail_bytes,
             total_phys_bytes=total_bytes,
@@ -842,8 +849,9 @@ def analyze_hf_siblings(
                 mem_fit = fit_at(4096)
         else:
             compat = _classify_gguf_compatibility(quant)
+            # GenieX loads a vision model's projector with the weights.
             mem_fit = _geniex_gguf_fit(
-                model_bytes, avail_bytes, total_bytes, model_context_length, repo_name, quant, architecture,
+                total_download_bytes, avail_bytes, total_bytes, model_context_length, repo_name, quant, architecture,
                 param_billions, model_shape,
             )
 
