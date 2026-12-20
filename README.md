@@ -10,7 +10,19 @@ Private, local AI chat for Windows 11 using LLM and VLM models.
 
 ---
 
-## 📐 1. Setup (Install)
+## 📐 1. Setup
+
+### Install (Quick-Start)
+
+Run in PowerShell to install or update. No Git required.
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/bentman/genie_chat_x/main/install.ps1)))
+```
+
+Append `-GenieHome 'D:\ProgramData\GenieChatX'` to choose a folder, `-WhatIf` to preview, or `-Uninstall` to remove the app and keep your data. The install folder defaults to `$env:GENIE_HOME` or `%LOCALAPPDATA%\Programs\GenieChatX`.
+
+### Manual install
 
 Download or clone this repository, then open it in PowerShell.
 
