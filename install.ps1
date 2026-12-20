@@ -111,6 +111,9 @@ function Assert-OwnedPaths([string[]]$Files) {
 function Read-Marker {
     if (Test-Path -LiteralPath $MarkerPath -PathType Leaf) {
         try { $m = Get-Content -LiteralPath $MarkerPath -Raw | ConvertFrom-Json } catch { throw "$MarkerPath is unreadable. Remove it or choose another folder." }
+        if (-not $m.PSObject.Properties['repo'] -or $m.repo -isnot [string] -or $m.repo -ne $Repo) {
+            throw "$MarkerPath is not an install record for $Repo. Nothing was changed."
+        }
         Assert-OwnedPaths @($m.files)
         return $m
     }
@@ -118,10 +121,18 @@ function Read-Marker {
 
 # Replaces the install record in one step, so it is never half written.
 function Write-Marker([string]$Sha, [string]$State, [string[]]$Files) {
-    $tmp = "$MarkerPath.tmp"
-    [pscustomobject]@{ repo = $Repo; sha = $Sha; state = $State; installed = (Get-Date).ToString('o'); files = @($Files) } |
-        ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $tmp -Encoding UTF8
-    if (Test-Path -LiteralPath $MarkerPath) { [IO.File]::Replace($tmp, $MarkerPath, $null) } else { [IO.File]::Move($tmp, $MarkerPath) }
+    $tmp = "$MarkerPath.$([guid]::NewGuid()).tmp"
+    $json = [pscustomobject]@{ repo = $Repo; sha = $Sha; state = $State; installed = (Get-Date).ToString('o'); files = @($Files) } | ConvertTo-Json -Depth 3
+    $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try {
+            # Keep the UTF-8 BOM for Windows PowerShell 5.1.
+            $bytes = [Text.Encoding]::UTF8.GetBytes([char]0xFEFF + $json)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        if (Test-Path -LiteralPath $MarkerPath) { [IO.File]::Replace($tmp, $MarkerPath, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $MarkerPath) }
+    } finally { [IO.File]::Delete($tmp) }
 }
 
 # Removes owned files only, then folders this left empty; never anything else. Callers validate and confirm first.
