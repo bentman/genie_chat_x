@@ -9,7 +9,7 @@
 
     The install folder records the installed commit and the files it owns in
     .genie-install.json. Updates replace only those files; uninstall removes only
-    those files. Other files, the .venv folder and your conversations and settings
+    those files. Other files, backend\.venv and your conversations and settings
     (stored separately in %LOCALAPPDATA%\GenieChatX) are always kept.
 
     The script then checks for native Python 3.10+ and this PC's model runtime:
@@ -20,15 +20,19 @@
     Install or update. This is the default when no switch is given.
 
 .PARAMETER Uninstall
-    Remove the files this script installed. Keeps .venv, other files and user data.
+    Remove the files this script installed. Keeps backend\.venv, other files and user data.
 
 .PARAMETER GenieHome
     Install folder. Alias: GENIE_HOME. Default: the GENIE_HOME environment variable
     if set, otherwise %LOCALAPPDATA%\Programs\GenieChatX.
 
 .EXAMPLE
-    .\install.ps1
+    irm https://raw.githubusercontent.com/bentman/genie_chat_x/main/install.ps1 | iex
     Installs Genie Chat X, or updates it when main has a newer commit.
+
+.EXAMPLE
+    .\install.ps1
+    Installs or updates from a local copy of this script.
 
 .EXAMPLE
     .\install.ps1 -WhatIf
@@ -54,6 +58,9 @@ param(
     [string]$GenieHome
 )
 
+$outerCmdlet = $PSCmdlet
+$paramSet = $PSCmdlet.ParameterSetName
+& {
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # progress display makes downloads very slow on 5.1
@@ -165,7 +172,7 @@ function Install-App {
     if (-not $old -and (Test-Path -LiteralPath $GenieHome) -and (Get-ChildItem -LiteralPath $GenieHome -Force | Where-Object Name -ne '.venv' | Select-Object -First 1)) {
         throw "$GenieHome already has files not installed by this script. Choose an empty or new folder."
     }
-    if (-not $PSCmdlet.ShouldProcess($GenieHome, "Install Genie Chat X commit $($sha.Substring(0, 7))")) { return }
+    if (-not $outerCmdlet.ShouldProcess($GenieHome, "Install Genie Chat X commit $($sha.Substring(0, 7))")) { return }
 
     $stage = Join-Path ([IO.Path]::GetTempPath()) "GenieChatX-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $stage | Out-Null
@@ -218,16 +225,19 @@ function Find-Python([string]$Arch) {
         Join-Path $LocalApp "Programs\Python\Python$v\python.exe"
         Join-Path $LocalApp "Programs\Python\Python$v-arm64\python.exe"
         if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Python$v\python.exe" }
-    }) + @(Get-Command python.exe -All -ErrorAction SilentlyContinue | Where-Object Source -notmatch '\\WindowsApps\\' | ForEach-Object Source)
+    }) + @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object Source -notmatch '\\WindowsApps\\' | ForEach-Object Source)
     foreach ($exe in $c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique) {
-        $v = "$(& $exe -c 'import sys,platform;print(sys.version_info[0],sys.version_info[1],platform.machine().upper())' 2>$null)".Trim() -split '\s+'
+        $v = (& { $ErrorActionPreference = 'Continue'; & $exe -c 'import sys,platform;print(sys.version_info[0],sys.version_info[1],platform.machine().upper())' 2>$null } | Out-String).Trim() -split '\s+'
         if ($LASTEXITCODE -eq 0 -and $v.Count -eq 3 -and $v[0] -eq '3' -and [int]$v[1] -ge 10 -and $v[2] -eq $want) { return $exe }
     }
 }
 
 function Find-Geniex {
-    foreach ($p in @((Get-Command geniex.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source), (Join-Path $LocalApp 'GenieX CLI\geniex.exe'))) {
-        if ($p -and (Test-Path -LiteralPath $p)) { & $p --help *> $null; if ($LASTEXITCODE -eq 0) { return $p } }
+    foreach ($p in @((Get-Command geniex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source), (Join-Path $LocalApp 'GenieX CLI\geniex.exe'))) {
+        if ($p -and (Test-Path -LiteralPath $p)) {
+            $exitCode = & { $ErrorActionPreference = 'Continue'; & $p --help *> $null; $LASTEXITCODE }
+            if ($exitCode -eq 0) { return $p }
+        }
     }
 }
 
@@ -255,8 +265,8 @@ function Find-Llama {
 # Offers one missing prerequisite. -WhatIf skips it; ShouldContinue asks even with -Confirm:$false.
 function Request-Prereq([string]$Name, [string]$Why, [string]$Command, [scriptblock]$Action) {
     Write-Host "$Name is missing."
-    if (-not $PSCmdlet.ShouldProcess($Name, "Install with: $Command")) { return $false }
-    if (-not $PSCmdlet.ShouldContinue("$Why`nCommand: $Command", "Install $Name now?")) { Write-Host "Skipped $Name. Install it later and run this script again."; return $false }
+    if (-not $outerCmdlet.ShouldProcess($Name, "Install with: $Command")) { return $false }
+    if (-not $outerCmdlet.ShouldContinue("$Why`nCommand: $Command", "Install $Name now?")) { Write-Host "Skipped $Name. Install it later and run this script again."; return $false }
     & $Action
     $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'
     return $true
@@ -297,17 +307,18 @@ function Test-Prereqs {
     }
 }
 
-if ($PSCmdlet.ParameterSetName -eq 'Uninstall') {
+if ($paramSet -eq 'Uninstall') {
     $m = Read-Marker
     if (-not $m) { Write-Host "No Genie Chat X install recorded in $GenieHome; nothing removed."; return }
     # One decision for the whole removal; the record is deleted only after every owned file is gone.
-    if (-not $PSCmdlet.ShouldProcess($GenieHome, "Uninstall Genie Chat X ($(@($m.files).Count) files)")) { return }
+    if (-not $outerCmdlet.ShouldProcess($GenieHome, "Uninstall Genie Chat X ($(@($m.files).Count) files)")) { return }
     Remove-OwnedFiles @($m.files)
     Remove-Item -LiteralPath $MarkerPath -Force
     if (-not (Get-ChildItem -LiteralPath $GenieHome -Force | Select-Object -First 1)) { Remove-Item -LiteralPath $GenieHome -Force }
-    Write-Host "Done. Kept .venv, other files, and your conversations and settings in $DataDir."
+    Write-Host "Done. Kept backend\.venv, other files, and your conversations and settings in $DataDir."
 } else {
     Install-App
     Test-Prereqs
     Write-Host "Start Genie Chat X with: $(Join-Path $GenieHome 'GenieChatX.cmd')"
+}
 }
