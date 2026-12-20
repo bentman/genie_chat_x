@@ -245,8 +245,9 @@ function Find-Llama {
         $fs = [IO.File]::OpenRead($p)
         try { $br = New-Object IO.BinaryReader($fs); $fs.Position = 0x3C; $fs.Position = $br.ReadInt32() + 4; $machine = $br.ReadUInt16() } catch { $machine = 0 } finally { $fs.Dispose() }
         if ($machine -ne 0x8664) { Write-Warning "Ignoring $p (not an x64 program)."; continue }
-        & $p serve --version *> $null
-        if ($LASTEXITCODE -eq 0) { return $p }
+        # Windows PowerShell 5.1 treats llama's version on stderr as an error.
+        $exitCode = & { $ErrorActionPreference = 'Continue'; & $p serve --version *> $null; $LASTEXITCODE }
+        if ($exitCode -eq 0) { return $p }
         Write-Warning "Ignoring $p ('llama serve --version' failed)."
     }
 }
