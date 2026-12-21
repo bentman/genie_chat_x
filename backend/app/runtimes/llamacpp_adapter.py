@@ -85,6 +85,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._supports_flash_attn: bool | None = None
         self._supports_kv_type_k: bool | None = None
         self._supports_kv_type_v: bool | None = None
+        self._supports_no_kv_offload: bool | None = None
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -267,6 +268,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             self._supports_kv_type_k = "--cache-type-k" in help_text
         if self._supports_kv_type_v is None:
             self._supports_kv_type_v = "--cache-type-v" in help_text
+        if self._supports_no_kv_offload is None:
+            self._supports_no_kv_offload = "--no-kv-offload" in help_text
 
     def _supports_reasoning_format(self, binary: str) -> bool:
         self._probe_cli_flags(binary)
@@ -367,7 +370,15 @@ class LlamaCppAdapter(RuntimeAdapter):
                     f"Installed llama.exe does not support --cache-type-v; kvCacheTypeV='{kv_v_to_apply}' was not applied."
                 )
 
-        sig_part = (reasoning_fmt_eff, reasoning_budget_eff, flash_eff, kv_k_eff, kv_v_eff)
+        no_kvo_eff = False
+        if llama_cfg.get("noKvOffload") is True:
+            if self._supports_no_kv_offload:
+                extra.append("-nkvo")
+                no_kvo_eff = True
+            else:
+                disclosures.append("Installed llama.exe does not support --no-kv-offload; KV cache remains on GPU.")
+
+        sig_part = (reasoning_fmt_eff, reasoning_budget_eff, flash_eff, kv_k_eff, kv_v_eff, no_kvo_eff)
         return extra, sig_part, disclosures
 
     def _llama_process_env(self, binary: str, env_report: dict[str, Any] | None) -> tuple[dict[str, str] | None, str | None]:

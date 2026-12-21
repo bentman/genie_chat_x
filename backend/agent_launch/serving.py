@@ -145,7 +145,14 @@ class ModelServer:
             return context, [f"Only {context:,} tokens of context fit in free memory. Longer tasks may run out of room."]
         return context, []
 
-    def start(self, choice: Choice, *, context: int | None = None, thinking: bool | None = None) -> tuple[LocalModel, list[str]]:
+    def start(
+        self,
+        choice: Choice,
+        *,
+        context: int | None = None,
+        thinking: bool | None = None,
+        target_context: int = COMFORTABLE_CONTEXT,
+    ) -> tuple[LocalModel, list[str]]:
         """Start serving; returns the ready model and any notes for the user."""
         profile = self.profiles.resolve(choice.id)["effective"]
         if self.is_geniex:
@@ -157,13 +164,43 @@ class ModelServer:
             # llama serve uses the model's own context and fits it to free memory, unless --context is given.
             notes = []
             profile = {k: v for k, v in profile.items() if k != "contextSize"}
+            requested = context
             if context:
                 context, notes = self.pick_context(choice, profile, context)
                 profile["contextSize"] = context
+                prepared = self._start_llama(choice.id, profile, model_context=False)
+                context = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=profile)  # type: ignore[attr-defined]
             else:
-                self._refuse_short_model(choice)
-            prepared = self._start_llama(choice.id, profile, model_context=not context)
-            context = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=profile)  # type: ignore[attr-defined]
+                _, _, limit = self._refuse_short_model(choice)
+                want = min(limit, target_context) if limit else target_context
+                prepared = self._start_llama(choice.id, profile, model_context=True)
+                context = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=profile)  # type: ignore[attr-defined]
+                llama_cfg = dict(profile.get("llama") or {})
+                has_kv_cfg = bool(llama_cfg.get("kvCacheTypeK") or llama_cfg.get("kvCacheTypeV"))
+                # Ladder on CUDA: 1) full GPU FP16 KV -> 2) full GPU Q8_0 KV -> 3) GPU weights + RAM KV (-nkvo).
+                if context < want and self.adapter.runtime_id == "llama-cuda" and not has_kv_cfg:
+                    self.stop()
+                    q8_profile = {**profile, "llama": {**llama_cfg, "kvCacheTypeK": "q8_0", "kvCacheTypeV": "q8_0"}}
+                    prepared = self._start_llama(choice.id, q8_profile, model_context=True)
+                    q8_ctx = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=q8_profile)  # type: ignore[attr-defined]
+                    if q8_ctx > context:
+                        profile, context = q8_profile, q8_ctx
+                        if context >= want:
+                            notes.append(f"Enabled Q8_0 KV cache to fit {context:,} tokens on the GPU.")
+                if context < want and self.adapter.runtime_id == "llama-cuda" and not llama_cfg.get("noKvOffload"):
+                    self.stop()
+                    nkvo_profile = {**profile, "contextSize": want, "llama": {**(profile.get("llama") or {}), "noKvOffload": True}}
+                    prepared = self._start_llama(choice.id, nkvo_profile, model_context=False)
+                    nkvo_ctx = self.adapter.effective_context_tokens(self.registry.environment, model=choice.id, profile=nkvo_profile)  # type: ignore[attr-defined]
+                    if nkvo_ctx > context:
+                        profile, context = nkvo_profile, nkvo_ctx
+                        notes.append(f"Using system RAM for conversation memory ({context:,} tokens) so the model stays on the GPU.")
+            if not requested and context < SMALLEST_CONTEXT:
+                raise LaunchError(
+                    f"Only {context:,} tokens of context fit in free memory; coding agents need at least "
+                    f"{SMALLEST_CONTEXT:,}. Pass --context {SMALLEST_CONTEXT} (or higher) to use more memory, "
+                    "or choose a smaller model."
+                )
             if context < COMFORTABLE_CONTEXT:
                 notes.append(f"Only {context:,} tokens of context fit in free memory. Longer tasks may run out of room.")
         notes += prepared.get("disclosures") or []

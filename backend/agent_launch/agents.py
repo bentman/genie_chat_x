@@ -39,8 +39,9 @@ class Session:
 
     @property
     def reply_limit(self) -> int:
-        # Part of the context must be kept free for the reply; 32,000 is Claude Code's own default.
-        return min(32_000, self.context // 4)
+        # Below 64K, cap at 4,096 so the agent keeps room for files and compaction.
+        cap = 4_096 if self.context < 65_536 else 32_000
+        return min(cap, self.context // 4)
 
 
 @dataclass
@@ -58,6 +59,7 @@ class Agent:
     label: str
     install_url: str
     recipe: Callable[[Session], Launch]
+    target_context: int = 32_768
 
     def find(self) -> str | None:
         return shutil.which(self.id)
@@ -170,12 +172,21 @@ def _copilot(session: Session) -> Launch:
 
 
 def _agy(session: Session) -> Launch:
+    if session.context < 24_576:
+        raise ValueError(
+            f"Antigravity CLI needs at least 24,576 tokens of context for its built-in instructions and tools "
+            f"(only {session.context:,} available). Pass --context 32768 (or 24576) or choose a smaller model."
+        )
+    # agy 1.6.1 rejects some intermediate sizes (e.g. 40,960 / 49,152) with maxMessageTokens=0;
+    # clamp sizes between 32K and 64K to 32,768 so agy always gets a valid budget.
+    agy_max = 32_768 if 32_768 <= session.context < 65_536 else session.context
+    max_output = min(session.reply_limit, 4_096 if agy_max < 65_536 else 32_000)
     # Registering the model shows its real name and lets agy compact before its context is full.
     model = {
         "modelName": f"gemini-api://{session.url.removeprefix('http://')}/models/{MODEL_ALIAS}",
         "label": f"{session.model_name} (local)",
-        "maxTokens": session.context,
-        "maxOutputTokens": session.reply_limit,
+        "maxTokens": agy_max,
+        "maxOutputTokens": max_output,
     }
     settings = {"modelProvider": "gemini", "customModelsConfig": {"customModels": {MODEL_ALIAS: model}}}
     return Launch(
@@ -190,7 +201,7 @@ AGENTS: dict[str, Agent] = {
         Agent("claude", "Claude Code", "https://code.claude.com/docs", _claude),
         Agent("codex", "Codex CLI", "https://developers.openai.com/codex/cli/", _codex),
         Agent("copilot", "Copilot CLI", "https://github.com/features/copilot/cli/", _copilot),
-        Agent("agy", "Antigravity CLI", "https://antigravity.google/docs/cli/install", _agy),
+        Agent("agy", "Antigravity CLI", "https://antigravity.google/docs/cli/install", _agy, target_context=32_768),
     )
 }
 

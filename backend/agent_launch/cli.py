@@ -168,7 +168,7 @@ def launch(agent: Agent, args: argparse.Namespace, passed: list[str]) -> int:
         if port is not None:
             close_app(port, confirm=confirm, say=say)
         say(f"Starting {choice.id}...")
-        model, notes = server.start(choice, context=args.context, thinking=args.think)
+        model, notes = server.start(choice, context=args.context, thinking=args.think, target_context=agent.target_context)
         for note in notes:
             say(note)
         gateway = Gateway(model, log_path=os.environ.get("GENIE_LAUNCH_LOG") or None)

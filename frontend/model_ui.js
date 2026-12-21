@@ -393,7 +393,7 @@ export function createModelUi(context) {
         : (data.runtimeAdvisorNote || 'Compatibility and conservative memory fit are shown separately below.');
 
       const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Quant</th><th>Files / Size</th><th>Compatibility</th><th>Memory Estimate</th><th>Action</th></tr></thead>';
+      table.innerHTML = '<thead><tr><th>Quant</th><th>Files / Size</th><th>Compatibility</th><th>Memory Estimate</th><th>Coding Fit</th><th>Action</th></tr></thead>';
       const tbody = document.createElement('tbody');
 
       for (const v of data.variants || []) {
@@ -419,6 +419,12 @@ export function createModelUi(context) {
         mb.textContent = v.memoryFit?.label || '';
         tdM.appendChild(mb);
 
+        const tdCF = document.createElement('td');
+        const cfb = document.createElement('span');
+        cfb.className = badgeClass(v.codingFit?.tier);
+        cfb.textContent = v.codingFit?.label || '';
+        tdCF.appendChild(cfb);
+
         const tdA = document.createElement('td');
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -434,7 +440,7 @@ export function createModelUi(context) {
         });
         tdA.appendChild(btn);
 
-        tr.append(tdQ, tdS, tdC, tdM, tdA);
+        tr.append(tdQ, tdS, tdC, tdM, tdCF, tdA);
         tbody.appendChild(tr);
       }
       table.appendChild(tbody);

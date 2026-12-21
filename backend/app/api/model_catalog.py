@@ -710,6 +710,42 @@ def estimate_llama_fit(
         "availVramBytes": usable_vram,
     }
 
+def _coding_fit(
+    mem_fit: dict[str, object],
+    model_context_length: int | None,
+    *,
+    is_llama: bool,
+    fit_at: Callable[[int], dict[str, object]],
+) -> dict[str, str]:
+    """Rate how well this variant fits coding agents (which need 16K+ minimum and 32K+ comfortably)."""
+    tier = str(mem_fit.get("tier") or "unknown")
+    if tier == "unknown":
+        return {"tier": "unknown", "label": "Unknown"}
+    if isinstance(model_context_length, int) and 0 < model_context_length < 16_384:
+        return {"tier": "exceeds", "label": "Too short (<16K max)"}
+    ctx = int(mem_fit.get("recommendedContext") or 0)
+    offload = str(mem_fit.get("offloadMode") or "")
+    ctx_k = f"{ctx // 1024}K" if ctx % 1024 == 0 else f"~{round(ctx / 1024)}K"
+    if not is_llama:
+        # GenieX (ARM64) shares system RAM; 32K+ fits comfortably when the variant fits comfortably at 32K.
+        fit_32k = fit_at(32_768)
+        if fit_32k.get("tier") == "comfortable":
+            return {"tier": "comfortable", "label": "Good (32K+)"}
+        if fit_at(16_384).get("tier") != "exceeds":
+            return {"tier": "tight", "label": "Tight (16K; 32K+ ideal)"}
+        return {"tier": "exceeds", "label": "Too tight (<16K)"}
+    if offload == "full_gpu" and ctx >= 32_768:
+        return {"tier": "comfortable", "label": f"Good ({ctx_k} on GPU)"}
+    if offload == "full_gpu" and ctx >= 16_384:
+        return {"tier": "tight", "label": f"Tight ({ctx_k} on GPU; 32K+ ideal)"}
+    fit_32k = fit_at(32_768)
+    if offload == "cpu_only" and fit_32k.get("tier") == "comfortable":
+        return {"tier": "tight", "label": "CPU only at 32K+ (slow)"}
+    if fit_32k.get("tier") != "exceeds":
+        return {"tier": "tight", "label": "Needs RAM spill for 32K+ (slower)"}
+    return {"tier": "exceeds", "label": "Too large for 32K+"}
+
+
 def _geniex_gguf_fit(
     load_bytes: int,
     avail_bytes: int,
@@ -847,12 +883,22 @@ def analyze_hf_siblings(
                 mem_fit = fit_at(largest_fitting_context(largest, fit_at) or 4096)
             else:
                 mem_fit = fit_at(4096)
+            coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
         else:
             compat = _classify_gguf_compatibility(quant)
             # GenieX loads a vision model's projector with the weights.
             mem_fit = _geniex_gguf_fit(
                 total_download_bytes, avail_bytes, total_bytes, model_context_length, repo_name, quant, architecture,
                 param_billions, model_shape,
+            )
+            coding_fit = _coding_fit(
+                mem_fit,
+                model_context_length,
+                is_llama=False,
+                fit_at=lambda ctx: _geniex_gguf_fit(
+                    total_download_bytes, avail_bytes, total_bytes, ctx, repo_name, quant, architecture,
+                    param_billions, model_shape,
+                ),
             )
 
         variants.append(
@@ -867,6 +913,7 @@ def analyze_hf_siblings(
                 "totalBytes": total_download_bytes,
                 "compatibility": compat,
                 "memoryFit": mem_fit,
+                "codingFit": coding_fit,
             }
         )
 

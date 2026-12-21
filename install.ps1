@@ -75,6 +75,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # progress display makes downloads very slow on 5.1
 $cmdlet = $PSCmdlet
+function Confirm-Step([string]$Target, [string]$Action) { if ($cmdlet) { $cmdlet.ShouldProcess($Target, $Action) } else { $true } }
+function Confirm-YesNo([string]$Message, [string]$Caption) {
+    if ($cmdlet) { return $cmdlet.ShouldContinue($Message, $Caption) }
+    $Host.UI.PromptForChoice($Caption, $Message, [System.Management.Automation.Host.ChoiceDescription[]]@('&Yes', '&No'), 0) -eq 0
+}
 
 $Repo     = 'bentman/genie_chat_x'
 $Branch   = 'main'
@@ -183,7 +188,7 @@ function Install-App {
     if (-not $old -and (Test-Path -LiteralPath $GenieHome) -and (Get-ChildItem -LiteralPath $GenieHome -Force | Where-Object Name -ne '.venv' | Select-Object -First 1)) {
         throw "$GenieHome already has files not installed by this script. Choose an empty or new folder."
     }
-    if (-not $cmdlet.ShouldProcess($GenieHome, "Install Genie Chat X commit $($sha.Substring(0, 7))")) { return }
+    if (-not (Confirm-Step $GenieHome "Install Genie Chat X commit $($sha.Substring(0, 7))")) { return }
 
     $stage = Join-Path ([IO.Path]::GetTempPath()) "GenieChatX-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $stage | Out-Null
@@ -276,8 +281,8 @@ function Find-Llama {
 # Offers one missing prerequisite. -WhatIf skips it; ShouldContinue asks even with -Confirm:$false.
 function Request-Prereq([string]$Name, [string]$Why, [string]$Command, [scriptblock]$Action) {
     Write-Host "$Name is missing."
-    if (-not $cmdlet.ShouldProcess($Name, "Install with: $Command")) { return $false }
-    if (-not $cmdlet.ShouldContinue("$Why`nCommand: $Command", "Install $Name now?")) { Write-Host "Skipped $Name. Install it later and run this script again."; return $false }
+    if (-not (Confirm-Step $Name "Install with: $Command")) { return $false }
+    if (-not (Confirm-YesNo "$Why`nCommand: $Command" "Install $Name now?")) { Write-Host "Skipped $Name. Install it later and run this script again."; return $false }
     & $Action
     $env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'
     return $true
@@ -318,11 +323,11 @@ function Test-Prereqs {
     }
 }
 
-if ($cmdlet.ParameterSetName -eq 'Uninstall') {
+if ($Uninstall -or ($cmdlet -and $cmdlet.ParameterSetName -eq 'Uninstall')) {
     $m = Read-Marker
     if (-not $m) { Write-Host "No Genie Chat X install recorded in $GenieHome; nothing removed."; return }
     # One decision for the whole removal; the record is deleted only after every owned file is gone.
-    if (-not $cmdlet.ShouldProcess($GenieHome, "Uninstall Genie Chat X ($(@($m.files).Count) files)")) { return }
+    if (-not (Confirm-Step $GenieHome "Uninstall Genie Chat X ($(@($m.files).Count) files)")) { return }
     Remove-OwnedFiles @($m.files)
     Remove-Item -LiteralPath $MarkerPath -Force
     if (-not (Get-ChildItem -LiteralPath $GenieHome -Force | Select-Object -First 1)) { Remove-Item -LiteralPath $GenieHome -Force }

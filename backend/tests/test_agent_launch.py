@@ -646,6 +646,16 @@ class RecipeAndCommandTests(unittest.TestCase):
             env = json.loads((self.folder / "claude.settings.json").read_text(encoding="utf-8"))["env"]
             self.assertEqual(env.get("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"), expected)
 
+    def test_agy_requires_minimum_context_and_preserves_input_room(self) -> None:
+        with self.assertRaises(ValueError):
+            AGENTS["agy"].recipe(Session("http://127.0.0.1:5", "k", 16_384, "m", self.folder))
+        AGENTS["agy"].recipe(Session("http://127.0.0.1:5", "k", 40_960, "m", self.folder))
+        model_40k = json.loads((self.folder / "agy.settings.json").read_text(encoding="utf-8"))["customModelsConfig"]["customModels"]["genie-local"]
+        self.assertEqual((model_40k["maxTokens"], model_40k["maxOutputTokens"]), (32_768, 4096))
+        self.assertEqual(Session("http://127.0.0.1:5", "k", 32_768, "m", self.folder).reply_limit, 4096)
+        self.assertEqual(Session("http://127.0.0.1:5", "k", 65_536, "m", self.folder).reply_limit, 16384)
+        self.assertEqual(AGENTS["agy"].target_context, 32_768)
+
     def test_codex_skips_only_servers_whose_program_is_gone(self) -> None:
         config = {"gone": str(self.folder / "gone.exe"), "works": sys.executable, "on_path": "node"}
         text = "".join(f"[mcp_servers.{name}]\ncommand = '{command}'\n" for name, command in config.items())
@@ -735,6 +745,20 @@ class RecipeAndCommandTests(unittest.TestCase):
             kwargs = server.adapter.prepare_model.call_args.kwargs
             self.assertEqual((kwargs["model_context"], kwargs["profile"]["contextSize"]), (False, 20_480))
             self.assertEqual(len(notes), 1)  # below 32,768: the user is told
+
+            server.adapter.effective_context_tokens.side_effect = None
+            server.adapter.effective_context_tokens.return_value = 12_032
+            with self.assertRaises(LaunchError):
+                server.start(choice)
+
+            # CUDA ladder: FP16 KV short (12K) -> Q8_0 KV still short (24K) -> RAM KV (-nkvo) hits target (32K).
+            server.adapter.effective_context_tokens.side_effect = [12_032, 24_576, 32_768]
+            model, notes = server.start(choice, target_context=32_768)
+            last_profile = server.adapter.prepare_model.call_args.kwargs["profile"]
+            self.assertEqual(model.context, 32_768)
+            self.assertTrue(last_profile["llama"]["noKvOffload"])
+            self.assertEqual(last_profile["llama"]["kvCacheTypeK"], "q8_0")
+            self.assertTrue(any("system RAM" in n for n in notes))
 
     def test_path_edit_only_touches_our_folder(self) -> None:
         added = edit_path(r"C:\A;;%X%\b", r"C:\G\bin", add=True)
