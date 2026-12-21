@@ -932,6 +932,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         fallback_budget_fn=_fallback_budget,
                         force_direct_search=force_search,
                         max_tool_rounds=3,
+                        searxng_reader_url=(
+                            str(services.search_config.get_public().get("searxngUrl") or "")
+                            if (search_provider or services.search_config.get_public().get("defaultProvider")) == "searxng"
+                            else None
+                        ),
                     )
                 except ChatProxyError as exc:
                     self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})

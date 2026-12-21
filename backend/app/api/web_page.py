@@ -17,6 +17,8 @@ from app.api.search import _USER_AGENT
 PAGE_TIMEOUT_SECONDS = 10.0
 PAGE_MAX_BYTES = 2 * 1024 * 1024
 _ALLOWED_CONTENT_TYPES = ("text/html", "text/plain")
+_READER_CONTENT_TYPES = ("text/markdown", "text/plain")
+_READER_UNSUPPORTED: set[str] = set()
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 
 
@@ -183,9 +185,59 @@ def extract_page_text(body: str, content_type: str) -> tuple[str, str]:
     return " ".join(parser.title.split()), parser.text()
 
 
-def fetch_page_text(url: str) -> dict[str, str]:
+def _fetch_via_searxng_reader(url: str, searxng_url: str) -> dict[str, str] | None:
+    """Try `<searxng_url>/read?url=...`; return None to fall back to direct fetch."""
+    base = str(searxng_url or "").strip().rstrip("/")
+    if not base or base in _READER_UNSUPPORTED:
+        return None
+    req = urllib.request.Request(
+        f"{base}/read?url={urllib.parse.quote(url, safe='')}",
+        headers={"User-Agent": _USER_AGENT, "Accept": "text/markdown, text/plain;q=0.9"},
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=PAGE_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (404, 405, 501):
+            _READER_UNSUPPORTED.add(base)
+        return None
+    except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError, ValueError):
+        return None
+    try:
+        content_type = resp.headers.get_content_type()
+        if content_type not in _READER_CONTENT_TYPES:
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while size < PAGE_MAX_BYTES:
+            chunk = resp.read(min(65536, PAGE_MAX_BYTES - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        charset = resp.headers.get_content_charset() or "utf-8"
+    except (TimeoutError, socket.timeout, http.client.HTTPException, OSError):
+        return None
+    finally:
+        resp.close()
+    try:
+        text = b"".join(chunks).decode(charset, errors="replace").strip()
+    except LookupError:
+        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    first_line = text.splitlines()[0].strip()
+    title = first_line[2:].strip() if first_line.startswith("# ") else ""
+    return {"url": url, "title": title, "text": text}
+
+
+def fetch_page_text(url: str, *, searxng_url: str | None = None) -> dict[str, str]:
     """Fetch an allowed public page and return its final URL, title, and plain text."""
     check_url_allowed(url)
+    if searxng_url:
+        reader_page = _fetch_via_searxng_reader(url, searxng_url)
+        if reader_page is not None:
+            return reader_page
     req = urllib.request.Request(
         url,
         headers={"User-Agent": _USER_AGENT, "Accept": "text/html, text/plain;q=0.9"},

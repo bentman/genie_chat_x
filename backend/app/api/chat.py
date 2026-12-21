@@ -615,6 +615,7 @@ def _open_url_for_model(
     seen_urls: set[str],
     next_index: int,
     max_chars: int,
+    searxng_reader_url: str | None = None,
 ) -> tuple[str, dict[str, object] | None, str | None, int]:
     """Open an allowed URL; return (tool message text, source item, error, next citation index)."""
     entry = allowed.get(normalize_url(raw_url))
@@ -622,7 +623,7 @@ def _open_url_for_model(
         err = "Only links from this chat's search results or the user's messages can be opened."
         return f"{err} Search first, or answer with what you have.", None, err, next_index
     try:
-        page = fetch_page_text(str(entry["url"]))
+        page = fetch_page_text(str(entry["url"]), searxng_url=searxng_reader_url)
     except (PageFetchError, OSError, ValueError) as exc:
         return f"Could not open the page: {exc} Answer with what you have.", None, str(exc), next_index
     idx = entry.get("citationIndex")
@@ -739,6 +740,7 @@ def proxy_agentic_chat_stream(
     fallback_budget_fn: object,
     force_direct_search: bool = False,
     max_tool_rounds: int = 3,
+    searxng_reader_url: str | None = None,
 ) -> None:
     """Execute Think -> Web Search -> Think -> Answer via OpenAI tool calls (with 400/422 & force fallback)."""
     eff_disclosures = list(disclosures)
@@ -771,7 +773,12 @@ def proxy_agentic_chat_stream(
             outcomes = list(
                 pool.map(
                     lambda hit: _open_url_for_model(
-                        str(hit["url"]), allowed=allowed, seen_urls=set(), next_index=0, max_chars=per_page
+                        str(hit["url"]),
+                        allowed=allowed,
+                        seen_urls=set(),
+                        next_index=0,
+                        max_chars=per_page,
+                        searxng_reader_url=searxng_reader_url,
                     ),
                     top,
                 )
@@ -1020,6 +1027,7 @@ def proxy_agentic_chat_stream(
                             seen_urls=seen_urls,
                             next_index=next_idx,
                             max_chars=_page_char_budget(context_tokens, current_messages),
+                            searxng_reader_url=searxng_reader_url,
                         )
                         _send_open_url_result(handler.wfile, call_id, page_url, page_source, page_err)
                     tool_messages.append({"role": "tool", "tool_call_id": call_id, "name": "open_url", "content": page_msg})

@@ -1229,6 +1229,44 @@ class OpenUrlGuardAndTextTests(unittest.TestCase):
             self.assertNotIn(dropped, text)
         self.assertEqual(extract_page_text("  plain\n\n\n\ntext  ", "text/plain"), ("", "plain\n\ntext"))
 
+    def test_searxng_reader_with_ssrf_guard_and_404_fallback(self) -> None:
+        from app.api import web_page
+
+        web_page._READER_UNSUPPORTED.clear()
+        with self.assertRaises(PageFetchError):
+            web_page.fetch_page_text("http://127.0.0.1/secret", searxng_url="http://192.168.0.89:8080")
+
+        reader_resp = MagicMock()
+        reader_resp.headers.get_content_type.return_value = "text/markdown"
+        reader_resp.headers.get_content_charset.return_value = "utf-8"
+        reader_resp.read.side_effect = [b"# Reader Title\n\nClean markdown body.", b""]
+        with (
+            patch("app.api.web_page.check_url_allowed", return_value="https://example.com/a"),
+            patch("app.api.web_page.urllib.request.urlopen", return_value=reader_resp) as mock_open,
+        ):
+            page = web_page.fetch_page_text("https://example.com/a", searxng_url="http://192.168.0.89:8080/")
+        self.assertEqual(page["title"], "Reader Title")
+        self.assertIn("Clean markdown body.", page["text"])
+        self.assertIn("/read?url=https%3A%2F%2Fexample.com%2Fa", mock_open.call_args.args[0].full_url)
+
+        err_404 = urllib.error.HTTPError("http://no-reader/read", 404, "Not Found", {}, None)  # type: ignore[arg-type]
+        direct_resp = MagicMock()
+        direct_resp.headers.get_content_type.return_value = "text/plain"
+        direct_resp.headers.get_content_charset.return_value = "utf-8"
+        direct_resp.geturl.return_value = "https://example.com/b"
+        direct_resp.read.side_effect = [b"Direct body", b"", b"Direct body", b""]
+        opener = MagicMock()
+        opener.open.return_value = direct_resp
+        with (
+            patch("app.api.web_page.check_url_allowed", return_value="https://example.com/b"),
+            patch("app.api.web_page.urllib.request.urlopen", side_effect=err_404) as mock_open_404,
+            patch("app.api.web_page._build_opener", return_value=opener),
+        ):
+            fallback1 = web_page.fetch_page_text("https://example.com/b", searxng_url="http://no-reader:8080")
+            fallback2 = web_page.fetch_page_text("https://example.com/b", searxng_url="http://no-reader:8080")
+        self.assertEqual((fallback1["text"], fallback2["text"]), ("Direct body", "Direct body"))
+        self.assertEqual(mock_open_404.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
