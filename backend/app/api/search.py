@@ -225,7 +225,7 @@ class SearchConfigStore:
 
     def _defaults(self) -> dict[str, object]:
         return {
-            "defaultProvider": "duckduckgo",
+            "defaultProvider": "ddgs",
             "maxResults": 5,
             "includeWikipedia": False,
             "searxngUrl": DEFAULT_SEARXNG_URL,
@@ -264,7 +264,7 @@ class SearchConfigStore:
                 except OSError:
                     return cfg
         if cfg["defaultProvider"] not in PROVIDERS:
-            cfg["defaultProvider"] = "duckduckgo"
+            cfg["defaultProvider"] = "ddgs"
         elif cfg["defaultProvider"] == "auto":
             cfg["defaultProvider"] = "ddgs"
         cfg["maxResults"] = max(1, min(10, int(cfg.get("maxResults") or 5)))
@@ -506,6 +506,8 @@ def search_tavily(
     effective_key = (api_key or "").strip() or os.environ.get("TAVILY_API_KEY", "").strip()
     parsed_url = urllib.parse.urlsplit(clean_url)
     official_tavily = parsed_url.scheme == "https" and parsed_url.hostname == "api.tavily.com"
+    if official_tavily and not effective_key:
+        raise SearchError("Tavily requires an API key for api.tavily.com. Add one in Search settings or set TAVILY_API_KEY.")
     loopback_tavily = parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}
     if effective_key and not official_tavily and not loopback_tavily:
         effective_key = ""
@@ -632,15 +634,15 @@ def run_search(
         except Exception as exc:
             warnings.append(f"wikipedia: {exc}")
 
-    if not primary and not wiki and provider not in ("duckduckgo", "searxng"):
+    if not primary and not wiki and provider not in ("ddgs", "searxng"):
         try:
-            primary = _search_with("duckduckgo", effective_query)
+            primary = _search_with("ddgs", effective_query)
         except SearchError as exc:
-            warnings.append(f"duckduckgo: {exc}")
+            warnings.append(f"ddgs: {exc}")
         if primary:
-            used_provider = "duckduckgo"
+            used_provider = "ddgs"
             warnings.append(
-                f"{PROVIDER_LABELS.get(provider, provider)} found nothing, so this search was sent to DuckDuckGo instead."
+                f"{PROVIDER_LABELS.get(provider, provider)} found nothing, so this search was sent to DDGS (auto-meta) instead."
             )
 
     seen: set[str] = set()

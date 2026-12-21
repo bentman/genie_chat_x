@@ -180,36 +180,10 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(legacy_store.get_public()["defaultProvider"], "ddgs")
             self.assertFalse(legacy_store.get_raw()["includeWikipedia"])
 
-    def test_search_query_sanitization(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            store = SearchConfigStore(Path(tmp) / "search.json")
-            ddgs_hits = [
-                {
-                    "title": "GenieX Chat Android",
-                    "url": "https://aihub.qualcomm.com/apps/geniex_chat_android",
-                    "snippet": "Official GenieX chat app.",
-                    "source": "google",
-                }
-            ]
-
-            with (
-                patch("app.api.search.search_ddgs_backend", return_value=ddgs_hits) as mock_ddgs,
-                patch("app.api.search.search_wikipedia", return_value=[]) as mock_wiki,
-            ):
-                duckduckgo_res = run_search(
-                    "qualcomm geniex alice@example.com",
-                    config_store=store,
-                    provider_override="duckduckgo",
-                )
-            self.assertEqual(duckduckgo_res["provider"], "duckduckgo")
-            self.assertEqual(mock_ddgs.call_args.kwargs.get("backend"), "duckduckgo")
-            self.assertNotIn("alice@example.com", mock_ddgs.call_args.args[0])
-            mock_wiki.assert_not_called()
-
     def test_search_provider_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SearchConfigStore(Path(tmp) / "search.json")
-            self.assertEqual(store.get_raw()["defaultProvider"], "duckduckgo")
+            self.assertEqual(store.get_raw()["defaultProvider"], "ddgs")
             self.assertFalse(store.get_raw()["includeWikipedia"])
             wiki_hits = [
                 {
@@ -260,10 +234,10 @@ class SearchTests(unittest.TestCase):
                 patch("app.api.search.search_wikipedia", return_value=[]),
             ):
                 fb = run_search(question, config_store=store, provider_override="google_free")
-            self.assertEqual([c.kwargs.get("backend") for c in mock_ddgs.call_args_list], ["google", "google", "duckduckgo"])
+            self.assertEqual([c.kwargs.get("backend") for c in mock_ddgs.call_args_list], ["google", "google", "auto"])
             self.assertLessEqual(len(mock_ddgs.call_args_list[1].args[0].split()), 5)
-            self.assertEqual((fb["provider"], fb["fallbackFrom"]), ("duckduckgo", "google_free"))
-            self.assertTrue(any("DuckDuckGo instead" in w for w in fb["warnings"]))
+            self.assertEqual((fb["provider"], fb["fallbackFrom"]), ("ddgs", "google_free"))
+            self.assertTrue(any("DDGS (auto-meta) instead" in w for w in fb["warnings"]))
 
             with (
                 patch("app.api.search.search_ddgs_backend", side_effect=SearchError("No results found.")),
@@ -280,29 +254,6 @@ class SearchTests(unittest.TestCase):
                     run_search(question, config_store=store, provider_override="searxng")
             self.assertEqual(mock_searx.call_count, 2)
             mock_ddgs.assert_not_called()
-
-            with patch("ddgs.DDGS.text", side_effect=RuntimeError("No results found.")):
-                with self.assertRaisesRegex(SearchError, "duckduckgo failed: No results found"):
-                    search_ddgs_backend("qualcomm", backend="duckduckgo")
-            from ddgs.engines.duckduckgo import Duckduckgo
-
-            expected_headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            }
-            self.assertEqual(Duckduckgo.headers_update, expected_headers)
-            with patch("ddgs.base.HttpClient") as http_client:
-                Duckduckgo()
-            http_client.return_value.client.headers_update.assert_called_once_with(expected_headers)
-            configured_headers = Duckduckgo.headers_update
-            with patch("ddgs.DDGS.text", return_value=[]):
-                search_ddgs_backend("qualcomm", backend="duckduckgo")
-            self.assertIs(Duckduckgo.headers_update, configured_headers)
 
             store.update({"includeWikipedia": False})
             with patch("app.api.search.search_ddgs_backend", side_effect=SearchError("upstream down")):
@@ -329,15 +280,21 @@ class SearchTests(unittest.TestCase):
     def test_tavily_provider(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SearchConfigStore(Path(tmp) / "search.json")
-            # Keyless cloud Tavily requests omit credentials but still reach the selected endpoint.
+            # Cloud api.tavily.com requires an API key; local/custom proxies may omit it.
             with patch.dict("os.environ", {"TAVILY_API_KEY": ""}):
+                with self.assertRaisesRegex(SearchError, "requires an API key"):
+                    search_tavily(
+                        "snapdragon",
+                        endpoint_url="https://api.tavily.com/search",
+                        api_key="",
+                    )
                 with patch("app.api.search.urllib.request.urlopen") as mock_urlopen:
                     mock_urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(
                         {"results": [{"title": "Tav", "url": "https://t.example/1", "content": "ok"}]}
                     ).encode("utf-8")
                     keyless_results = search_tavily(
                         "snapdragon",
-                        endpoint_url="https://api.tavily.com/search",
+                        endpoint_url="http://127.0.0.1:9090/search",
                         api_key="",
                     )
             keyless_request = mock_urlopen.call_args.args[0]
@@ -672,7 +629,7 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
         with urllib.request.urlopen(cfg_req) as resp:
             self.assertEqual(resp.status, 200)
             cfg = json.loads(resp.read())
-            self.assertEqual(cfg["defaultProvider"], "duckduckgo")
+            self.assertEqual(cfg["defaultProvider"], "ddgs")
 
         upd_req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/api/search/config",

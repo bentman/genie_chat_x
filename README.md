@@ -1,9 +1,9 @@
 # 🧞‍♂️ genie_chat_x
 
-Private, local AI chat for Windows 11 using LLM and VLM models.
+Private, local AI chat and coding-agent launcher for Windows 11.
 
-* Not an Electron runtime pretending a chat box needs 400 MB of RAM before loading a model.
-* No cloud account, vector database, or terminal juggling every time you want to ask a question.
+- Not an Electron app pretending a chat box needs 400 MB of RAM before loading a model.
+- No cloud account, vector database, or terminal juggling every time you want to ask a question.
 
 > Copilot+ PCs on ARM64 promised effortless on-device AI.  
 > Turns out the silicon arrived before the desktop software did—so here we are.
@@ -12,91 +12,73 @@ Private, local AI chat for Windows 11 using LLM and VLM models.
 
 ## 📐 1. Setup
 
-### Install (Quick-Start)
+### Quick-Start (Recommended)
 
-Run in PowerShell to install or update. No Git required.
+Run in PowerShell to install or update. No Git required:
 
 ```powershell
 irm https://raw.githubusercontent.com/bentman/genie_chat_x/main/install.ps1 | iex
 ```
 
-The installer downloads Genie Chat X, then checks for Python and your PC's model runtime (`geniex.exe` on Snapdragon X, `llama.exe` on x64) and offers to install any missing pieces.
+The installer downloads Genie Chat X, then checks for Python and your PC's model runtime (`geniex.exe` on Snapdragon X, `llama.exe` on x64) and offers to install anything missing.
 
-- **App:** `%LOCALAPPDATA%\Programs\GenieChatX` by default, or `%GENIE_HOME%` if set. Run `GenieChatX.cmd` from that folder.
-- **Chats and settings:** `%LOCALAPPDATA%\GenieChatX`, even if you install the app elsewhere. Uninstall keeps this folder.
+- **App folder:** `%LOCALAPPDATA%\Programs\GenieChatX` (or `%GENIE_HOME%` if set).
+- **Chats and settings:** `%LOCALAPPDATA%\GenieChatX`, kept even if you install elsewhere or uninstall.
 
-To pass options (`-GenieHome`, `-WhatIf`, or `-Uninstall`), run the scriptblock with arguments—for example:
+To pass options (`-GenieHome`, `-WhatIf`, or `-Uninstall`), run the scriptblock with arguments:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/bentman/genie_chat_x/main/install.ps1))) -Uninstall
 ```
 
-For a custom folder, pass the same `-GenieHome` when updating or uninstalling.
+For a custom install folder, pass the same `-GenieHome` when updating or uninstalling.
 
-### Manual install
+### Manual Setup (or if you prefer doing things by hand)
 
-Download or clone this repository, then open it in PowerShell.
-
-### Requirements
-
-* Windows 11
-* Microsoft Edge
-* A native Windows Python 3.10 or newer; Python 3.12 or 3.13 is recommended
-
-Install Python if needed:
-
-```powershell
-winget install Python.Python.3.13
-```
-
-The app's launcher creates `backend\.venv` and installs the Python dependencies on first launch.
-
-### Snapdragon X (ARM64)
-
-1. Update the graphics and NPU drivers with **[Snapdragon Control Panel](https://apps.microsoft.com/detail/9nf8h0h7wmlt?hl=en-US&gl=US)**:
-   **Software Update**
-
-2. Install the Qualcomm GenieX CLI:
+1. **System requirements:** Windows 11, Microsoft Edge, and native Windows Python 3.10+ (3.12 or 3.13 recommended).
    ```powershell
-   winget install Qualcomm.GenieX.CLI
+   winget install Python.Python.3.13
    ```
+2. **Download or clone** this repository, then open the folder in PowerShell.
+3. **Install your hardware runtime:**
 
-### Windows x64
+   - **Snapdragon X (ARM64):**
+     1. Update graphics and NPU drivers via **[Snapdragon Control Panel](https://apps.microsoft.com/detail/9nf8h0h7wmlt?hl=en-US&gl=US)** → **Software Update**.
+     2. Install Qualcomm GenieX CLI:
+        ```powershell
+        winget install Qualcomm.GenieX.CLI
+        ```
 
-#### NVIDIA GPU
+   - **Windows x64 — NVIDIA GPU:**
+     1. Update your GPU driver in the **[NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/)** (**Drivers → Download → Install**).
+     2. Install the CUDA Toolkit:
+        ```powershell
+        winget install Nvidia.CUDA
+        ```
+     3. Install [llama.app](https://llama.app/docs/installation):
+        ```powershell
+        irm https://llama.app/install.ps1 | iex
+        ```
 
-1. Download and install the **[NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/)**.
-2. Open **Drivers → Download → Install** and update the GPU driver.
-3. Install the CUDA Toolkit:
-   ```powershell
-   winget install Nvidia.CUDA
-   ```
-4. Install [llama.app](https://llama.app/docs/installation):
-   ```powershell
-   irm https://llama.app/install.ps1 | iex
-   ```
+   - **Windows x64 — CPU only:**
+     Install llama.app; `genie_chat_x` will use CPU mode:
+     ```powershell
+     irm https://llama.app/install.ps1 | iex
+     ```
 
-#### CPU only
-
-Install llama.app; genie_chat_x will use CPU mode:
-
-```powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-> AMD GPU and Intel GPU/NPU is not yet supported - coming soon: "best-effort" support in development.
+> AMD GPU and Intel GPU/NPU support is not ready yet—currently in the "best-effort" workshop.
 
 ---
 
 ## 🚀 2. Launch
 
-Double-click **`GenieChatX.cmd`** or run:
+Double-click **`GenieChatX.cmd`** or run it from PowerShell:
 
 ```powershell
 & ".\GenieChatX.cmd"
 ```
 
-The first launch creates `backend\.venv`, installs dependencies, starts the local backend, and opens the app in Microsoft Edge App Mode. If Edge is unavailable, it opens in your default browser.
+First launch creates `backend\.venv`, installs dependencies, starts the local backend, and opens the UI in Microsoft Edge App Mode (falling back to your default browser if Edge isn't available).
 
 To check Python, hardware, and runtime status without changing anything:
 
@@ -106,52 +88,54 @@ To check Python, hardware, and runtime status without changing anything:
 
 ---
 
-## 🧬 3. Using the App
+## 💬 3. Using the App
 
-### 1. Add a model
+### Add a Model
 
-Open **Models**:
+Open the **Models** tab (see [MODEL_EXAMPLES.md](MODEL_EXAMPLES.md) for curated picks by GPU memory):
 
-* **Snapdragon X:** Search Hugging Face for GGUF models (Q4_0 runs best on the NPU), or import a local folder or `.zip`. Qualcomm AI Hub models are also listed, but they are fixed at 4,096 tokens and may not work reliably.
-* **Windows x64:** Search Hugging Face for GGUF models or add a local `.gguf` file without copying it.
+- **Snapdragon X:** Search Hugging Face for GGUF models (`Q4_0` runs best on the NPU), or import a local folder or `.zip`. Qualcomm AI Hub models are listed too, though they are fixed at 4,096 tokens and can be temperamental.
+- **Windows x64:** Search Hugging Face for GGUF models or link a local `.gguf` file without copying it.
 
-Select **Profile** beside an installed model to adjust context length, GPU memory settings, sampling, thinking behavior, or the system prompt. Built-in family presets are enabled by default.
+Before downloading from Hugging Face, check both badges:
+- **Memory Estimate** shows whether the model fits your GPU/RAM for everyday chat.
+- **Coding Fit** shows whether it can hold enough context (32K+) on your GPU for coding agents.
 
-Optional runtime settings are under **Models → Hardware & Setup**.
+Select **Profile** beside an installed model to tune context length, GPU/KV memory settings, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings live under **Models → Hardware & Setup**.
 
-### 2. Start a chat
+### Chat, Files, Images & Search
 
-Open **Chat**, select a model, and enter a message.
+Open **Chat**, pick a model, and start typing:
 
-You can:
+- **Files:** Drop or paste PDF, Word (`.docx`), or plain-text/code files (`.txt`, `.md`, `.csv`, `.json`, `.py`, `.ps1`, and friends). Other formats are politely turned away.
+- **Images:** Drop or paste `.png`, `.jpg`, `.webp`, or `.gif` images (with a vision-capable model).
+- **Think:** Toggle reasoning mode on for harder questions, off for quick answers.
+- **Web Search:** Send sanitized keywords (passwords and ID numbers stripped) to a search provider; the model reads short result summaries (and can open pages on demand), not your chat history.
+- **Extras:** Edit and resend messages, copy replies, or export the conversation as Markdown.
 
-* Drop or paste PDF, Word (`.docx`), and plain-text or code files (`.txt`, `.md`, `.csv`, `.json`, `.py`, `.ps1`, and friends). Other formats are politely turned away.
-* Drop or paste `.png`, `.jpg`, `.webp`, or `.gif` images
-* Enable **Think** for reasoning
-* Enable **Web Search** for current information. Your question's keywords (with passwords and ID numbers removed) are sent to the search service, and the model reads the short result summaries, not the full pages.
-* Edit and resend messages, copy replies, or export the chat as Markdown
+### Configure Search (Optional)
 
-### 3. Configure search (optional)
+Open **Search**. **DDGS (auto-meta)** (the default) and **Google** work out of the box with no setup.
 
-Open **Search**. **DuckDuckGo**, **DDGS**, and **Google** work without configuration.
-
-For another provider, add a local SearXNG URL, or a Tavily endpoint (plus an API key if yours wants one).
+For your own backend, add a local **SearXNG** URL (`format=json` enabled), or configure **Tavily** (cloud `api.tavily.com` requires an API key; a local proxy can omit it).
 
 ---
 
-## ⌨️ 4. Using 'genie' in cli-agent
+## ⌨️ 4. Coding Agents (`genie`)
 
-If you have Claude Code, Codex CLI, Copilot CLI, or Antigravity CLI (`agy`) installed, it can run on your local model.
+If you use **Claude Code**, **Codex CLI**, **Copilot CLI**, or **Antigravity CLI (`agy`)**, `genie` can point them at your local model for a single session—without touching your normal cloud setup.
 
-In the app, select **Coding agents**, copy a command, and paste it into PowerShell in your project folder. GenieChatX closes first, so the agent can use the memory. Your chats are already saved; if a reply is still being written, a message is unsent, or a model is downloading, it stays open and tells you why.
+### From the App
+Open **Coding agents** in GenieChatX, copy the command, and paste it into PowerShell in your project folder. GenieChatX closes first to free memory for the agent (your chats are already saved; if a reply, unsent message, or download is active, it stays open and tells you why).
 
-Or use the terminal directly. Run this once, then open a new terminal:
+### From the Terminal
+Run this once, then open a new terminal:
 
 ```powershell
 .\genie.cmd --install
 ```
 
-After that, in any project folder:
+Then, in any project folder:
 
 ```powershell
 genie claude
@@ -159,52 +143,46 @@ genie codex --model unsloth/Qwen3.5-4B-GGUF:Q4_0
 genie copilot -- -p "explain this project"
 ```
 
-Everything after `--` goes to the agent. `genie --list` shows installed models and agents, and `genie --uninstall` removes the command.
+Everything after `--` goes straight to the agent. Use `genie --list` to see installed models and agents, and `genie --uninstall` to remove the command.
 
-Options (`genie --help` shows the same list):
+### Options & Examples
 
 | Option | Effect |
 |---|---|
-| `-h`, `--help` | Show genie's help |
-| `--model MODEL` | Installed model to use; any unambiguous part of its name works |
-| `--context TOKENS` | Context size, 8,192 to 1,048,576 (default: the most the model supports that fits in memory) |
+| `-h`, `--help` | Show `genie` help |
+| `--model MODEL` | Installed model to use (any unambiguous part of its name works) |
+| `--context TOKENS` | Context size, 8,192 to 1,048,576 (default: auto-fitted for the agent and your GPU) |
 | `--think` / `--no-think` | Turn the model's thinking on or off |
 | `--list` | List installed models and agents |
-| `--install` | Make `genie` work from any folder |
+| `--install` | Make `genie` available from any folder |
 | `--uninstall` | Undo `--install` |
 
-Examples:
-
 ```powershell
-genie agy --model granite               # pick a model by part of its name
-genie claude --context 32768            # pick the context size yourself
-genie codex --no-think                  # skip the model's thinking
-genie claude -- --help                  # the agent's own help, not genie's
-genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project"   # all together now
+genie agy --model gemma-4-12b             # match a model by part of its name
+genie claude --context 32768              # pick the context size yourself
+genie codex --no-think                    # skip the model's thinking
+genie claude -- --help                    # show the agent's own help, not genie's
+genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project"
 ```
 
-* Settings apply to that session only; your usual agent setup is not changed.
-* Replies come only from the local model. The agent's own web tools and extensions may still go online. Copilot runs in its offline mode.
-* This applies only when you start the agent with `genie`. Typing `copilot` or `codex` on its own uses its usual cloud model.
-* `genie` gives the model hints, such as PowerShell equivalents for Linux commands, but never stops it or turns its tools off. 
-  - Press Esc or Ctrl+C in the agent to stop a model that is stuck.
-* `genie` uses the most context the model supports that fits comfortably in free memory (GPU memory on NVIDIA). 
-  - Use `--context 32768` to choose a size yourself; smaller uses less memory.
-* Agents work best with 32,768 tokens of context or more. `genie` warns below that and refuses models with less than 16,384, so Qualcomm AI Hub models (4,096) cannot be used.
-* Small models can be slow or make mistakes (big ones too, just more confidently). Review changes before keeping them.
-* For Codex, web search and ChatGPT account connectors are off, and so are plugins when the context is under 100,000 tokens. 
-  - Add `-- -c features.apps=true -c features.plugins=true` to turn them on.
+### Good to Know
+
+- **Session-only:** Typing `claude`, `codex`, `copilot`, or `agy` on its own still uses your usual cloud model.
+- **Local replies, agent tools:** Model replies come from your local GPU/NPU; the agent's own web tools or extensions may still go online (Copilot runs in offline mode).
+- **Memory & context:** On NVIDIA GPUs, `genie` automatically targets 32K+ context—trying FP16 on GPU first, then Q8_0 KV cache, then keeping weights on GPU with conversation memory in system RAM if needed. It warns below 32,768 tokens and refuses models below 16,384 (24,576 for `agy`), so 4,096-token Qualcomm AI Hub models cannot be used.
+- **Codex defaults:** Web search and ChatGPT account connectors are off, and plugins are off below 100,000 tokens. Pass `-- -c features.apps=true -c features.plugins=true` to re-enable them.
+- **Reality check:** Small models can be slow or make mistakes (big ones too, just more confidently). Press `Esc` or `Ctrl+C` to stop a stuck model, and review changes before keeping them.
 
 ---
 
 ## 🛠️ Troubleshooting
 
-* **App won't start?** Run the diagnostic check in PowerShell:
+- **App won't start?** Run the diagnostic check in PowerShell:
   ```powershell
   .\backend\.venv\Scripts\python.exe .\backend\run.py --check
   ```
-  If `backend\.venv` doesn't exist yet, `GenieChatX.cmd` runs this check for you when setup fails.
-* **App starts, but hardware or a runtime looks wrong?** Open **Models → Hardware & Setup** inside the app (or run the same `--check` command above).
+  If `backend\.venv` doesn't exist yet, `GenieChatX.cmd` runs this check automatically when setup fails.
+- **Hardware or runtime looks wrong?** Open **Models → Hardware & Setup** in the app (or run the `--check` command above).
 
 ---
 

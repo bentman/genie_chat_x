@@ -1,4 +1,4 @@
-"""Qualcomm GenieX runtime adapter preserving all existing ARM64 behavior."""
+"""Qualcomm GenieX runtime adapter for Snapdragon X (ARM64)."""
 
 from __future__ import annotations
 

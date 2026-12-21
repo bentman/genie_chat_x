@@ -347,7 +347,7 @@
 
           <hr class="divider" />
           <h3>SearXNG &amp; Tavily (Optional)</h3>
-          <p class="subtitle">Free providers need no setup. Tavily works without a key at lower limits; an API key provides higher limits.</p>
+          <p class="subtitle">Free providers need no setup. Tavily's cloud API requires an API key (a local proxy can omit it).</p>
 
           <label class="field">
             <span>SearXNG URL (local or self-hosted, requires <code>format=json</code> enabled)</span>
@@ -360,7 +360,7 @@
               <input type="text" id="cfgTavilyUrl" placeholder="https://api.tavily.com/search" />
             </label>
             <label class="field">
-              <span>Tavily API Key (optional; higher limits; or set <code>TAVILY_API_KEY</code>)</span>
+              <span>Tavily API Key (required for <code>api.tavily.com</code>; or set <code>TAVILY_API_KEY</code>)</span>
               <div class="inline-row">
                 <input type="password" id="cfgTavilyKey" placeholder="tvly-..." autocomplete="off" />
                 <button class="btn btn-secondary btn-sm hidden" id="clearTavilyKeyBtn" type="button">Clear Key</button>
