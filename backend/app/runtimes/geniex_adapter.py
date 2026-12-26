@@ -9,12 +9,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from app.api import drafters
 from app.api.chat import DEFAULT_PROMPT_CHAR_BUDGET
 from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager, find_geniex_binary, get_memory_info
 from app.api.model_catalog import chat_context_for_memory, estimate_llama_fit
 from app.api.models import ModelActionError
 from app.api.models import list_installed_models as geniex_list_installed_models
 from app.api.models import remove_model_variant as geniex_remove_model_variant
+from app.environment import llama_hf_cache_dir
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities
 from app.runtimes.llamacpp_store import read_gguf_metadata
 
@@ -100,10 +102,15 @@ class GenieXAdapter(RuntimeAdapter):
         *,
         context_override: int | None = None,
         keepalive_seconds: int = DEFAULT_KEEPALIVE_SECONDS,
+        extra_options: str = "",
+        hf_cache_dir: Path | None = None,
     ) -> None:
         self.manager = manager or GenieXManager()
         self.context_override = context_override
         self.keepalive_seconds = keepalive_seconds
+        self.extra_options = extra_options
+        # Drafters are kept in the same place as with llama.cpp; GenieX is given the file's path.
+        self.hf_cache_dir = hf_cache_dir or llama_hf_cache_dir()
         self._supported_samplers_cache: tuple[str, ...] | None = None
         self._fitted_ctx: dict[str, int] = {}
 
@@ -146,6 +153,26 @@ class GenieXAdapter(RuntimeAdapter):
             if prec.startswith(("Q", "IQ", "F16", "F32", "BF16")) and not prec.startswith("W"):
                 return True
         return "gguf" in model.lower()
+
+    def drafter_entry(self, model: str) -> dict[str, Any] | None:
+        """What the drafter search needs to know about a model; None when GenieX cannot draft for it."""
+        return self._drafter_entry(model) if self._is_gguf_model(model) else None
+
+    @staticmethod
+    def _drafter_entry(model: str) -> dict[str, Any]:
+        name = model.rsplit(":", 1)[0]
+        return {"name": name, "source": "local" if name.startswith("local/") else "hf_cache"}
+
+    def _select_drafter(
+        self, model: str, profile: dict[str, Any] | None, is_gguf: bool
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        choice = ((profile or {}).get("llama") or {}).get("drafter")
+        if not is_gguf:
+            unused = choice not in (None, drafters.AUTO, drafters.OFF)
+            return None, "This model cannot use a drafter on GenieX, so replies run without it." if unused else None
+        if choice in (None, "", drafters.AUTO):
+            return None, None  # measured slower on the NPU and GPU, so a drafter here is the user's choice
+        return drafters.selected(self._drafter_entry(model), self.hf_cache_dir, choice)
 
     def supports_vision(self, model: str) -> bool | None:
         cached = self._find_cached_model(model)
@@ -208,6 +235,7 @@ class GenieXAdapter(RuntimeAdapter):
         self.manager.ensure_started(
             app_origin=app_origin,
             keepalive_seconds=self.keepalive_seconds,
+            extra_options=self.extra_options,
         )
         return self.get_status()
 
@@ -268,6 +296,7 @@ class GenieXAdapter(RuntimeAdapter):
     ) -> dict[str, Any]:
         # GenieX serves multiple installed models dynamically without restarting `geniex serve`.
         disclosures: list[str] = []
+        is_gguf = self._is_gguf_model(model)
         if isinstance(profile, dict):
             llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
             ignored_llama = [k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV") if llama_cfg.get(k) is not None]
@@ -280,17 +309,22 @@ class GenieXAdapter(RuntimeAdapter):
             think_cfg = profile.get("think") if isinstance(profile.get("think"), dict) else {}
             if think_cfg.get("reasoningBudget") is not None:
                 disclosures.append("Qualcomm GenieX does not support reasoningBudget; ignored.")
-            if profile.get("contextSize") is not None and not self._is_gguf_model(model):
+            if profile.get("contextSize") is not None and not is_gguf:
                 disclosures.append(
                     f"QAIRT model '{model}' uses a fixed 4096 context on GenieX; profile contextSize ({profile['contextSize']}) applies only to GGUF models."
                 )
+            if (profile.get("geniex") or {}).get("compute") not in (None, "npu") and not is_gguf:
+                disclosures.append("Qualcomm AI Hub models run on the NPU only; the 'Run on' setting was not used.")
+        _, drafter_note = self._select_drafter(model, profile, is_gguf)
+        if drafter_note:
+            disclosures.append(drafter_note)
         has_prof_ctx = isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0
-        if not has_prof_ctx and not self.context_override and self._is_gguf_model(model):
+        if not has_prof_ctx and not self.context_override and is_gguf:
             # Sized once per model, before it loads, so later requests keep the same context.
-            self._fitted_ctx.setdefault(model, self._fit_context(model))
+            self._fitted_ctx.setdefault(model, self._fit_context(model, profile))
         return {"ready": True, "model": model, "switched": False, "disclosures": disclosures}
 
-    def _fit_context(self, model: str) -> int:
+    def _fit_context(self, model: str, profile: dict[str, Any] | None = None) -> int:
         """The most of the model's own context that fits free memory (the NPU and GPU share system RAM)."""
         entry = self._find_cached_model(model) or {}
         precision = model.rsplit(":", 1)[1] if ":" in model else ""
@@ -299,8 +333,10 @@ class GenieXAdapter(RuntimeAdapter):
         model_max = meta.get("contextLength") if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
         if not path or not model_max:
             return UNREPORTED_GGUF_CONTEXT
-        # GenieX loads a vision model's projector with the weights.
+        # GenieX loads a vision model's projector, and any drafter, with the weights.
         size = path.stat().st_size + geniex_projector_bytes(str(entry.get("name") or model))
+        drafter, _ = self._select_drafter(model, profile, True)
+        size += drafter["memoryBytes"] if drafter else 0
         memory = get_memory_info()
 
         def fit_at(context: int) -> dict[str, Any]:
@@ -383,8 +419,14 @@ class GenieXAdapter(RuntimeAdapter):
             "enable_think": eff_think,
             "max_tokens": max_tokens,
         }
-        if self._is_gguf_model(model) and context_tokens and context_tokens > 0:
+        is_gguf = self._is_gguf_model(model)
+        if is_gguf and context_tokens and context_tokens > 0:
             base_payload["nctx"] = int(context_tokens)
+        geniex_cfg = (profile or {}).get("geniex") or {}
+        if geniex_cfg.get("compute") and is_gguf:
+            base_payload["compute"] = geniex_cfg["compute"]
+        if geniex_cfg.get("powerMode"):
+            base_payload["power_mode"] = geniex_cfg["powerMode"]
         if tools:
             base_payload["tools"] = tools
 
@@ -395,6 +437,24 @@ class GenieXAdapter(RuntimeAdapter):
         }
 
         fallback_pairs: list[tuple[dict[str, Any], str]] = []
+        drafter, _ = self._select_drafter(model, profile, is_gguf)
+        has_image = any(
+            isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+            for m in api_messages
+        )
+        if drafter and has_image:
+            # GenieX rejects pictures while drafting.
+            drafter = None
+            disclosures.append("This chat has a picture, so the drafter was not used for this reply.")
+        if drafter:
+            fallback_pairs.append(
+                (dict(payload), "The drafter could not be used, so this reply ran without it. You can turn it off in the model's profile.")
+            )
+            payload |= {"spec_type": drafter["specType"], "spec_n_max": drafter["draftMax"]}
+            if drafter["path"]:
+                payload["spec_draft_model"] = str(drafter["path"])
+        elif is_gguf and (has_image or ((profile or {}).get("llama") or {}).get("drafter") == drafters.OFF):
+            payload["spec_type"] = base_payload["spec_type"] = ""  # also overrides a default given to the server
         # Fallback preserving core OpenAI samplers (temperature, top_p, presence_penalty)
         core_samplers = {k: v for k, v in applied_sampling.items() if k in _OPENAI_CORE_SAMPLERS}
         dropped_ext = [k for k in applied_sampling if k not in _OPENAI_CORE_SAMPLERS]
@@ -441,5 +501,5 @@ class GenieXAdapter(RuntimeAdapter):
                 return int(profile["contextSize"])
             if self.context_override:
                 return int(self.context_override)
-            return self._fitted_ctx.get(model) or self._fit_context(model)
+            return self._fitted_ctx.get(model) or self._fit_context(model, profile)
         return 4096

@@ -442,18 +442,21 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             if path == "/api/drafters":
                 active = services.runtimes.get_active()
                 model = (qs.get("model") or [""])[0]
-                if not isinstance(active, LlamaCppAdapter):
-                    self._send_json(HTTPStatus.OK, {"supported": False, "drafters": []})
-                    return
+                is_llama = isinstance(active, LlamaCppAdapter)
                 try:
                     if not model:
                         found = drafters.downloaded(active.hf_cache_dir)
                     else:
-                        entry = active._lookup_entry(model)
+                        entry = active._lookup_entry(model) if is_llama else active.drafter_entry(model)
+                        if not entry and not is_llama:
+                            self._send_json(HTTPStatus.OK, {"supported": False, "drafters": []})
+                            return
                         if not entry:
                             raise ModelActionError("Model not found.")
                         lookup = drafters.search if (qs.get("search") or [""])[0] == "1" else drafters.known
                         found = lookup(entry, active.hf_cache_dir)
+                        if not is_llama:
+                            found = [{**d, "automatic": False} for d in found] + [drafters.no_download()]
                     self._send_json(HTTPStatus.OK, {"supported": True, "drafters": found})
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -742,14 +745,18 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     return
                 active = services.runtimes.get_active()
                 try:
-                    if not isinstance(active, LlamaCppAdapter):
-                        raise ModelActionError("Drafters are used with llama.cpp only.")
+                    is_llama = isinstance(active, LlamaCppAdapter)
                     drafter_id = str(body.get("id") or "")
                     repo, file = drafters.parse_id(drafter_id)
                     if path == "/api/drafters/remove":
-                        active.stop_if_drafting_with(drafter_id)
+                        if is_llama:
+                            active.stop_if_drafting_with(drafter_id)
                         drafters.remove(active.hf_cache_dir, drafter_id)
                         self._send_json(HTTPStatus.OK, {"removed": drafter_id})
+                        return
+                    if not is_llama:
+                        job = services.pulls.start_drafter_download(repo=repo, file=file, cache_dir=active.hf_cache_dir)
+                        self._send_json(HTTPStatus.ACCEPTED, job)
                         return
                     binary = active._resolve_binary(services.environment)
                     if not binary:

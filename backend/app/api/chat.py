@@ -322,7 +322,8 @@ def _open_with_fallbacks(
     try:
         return _open_chat_upstream(base_url, primary_payload)
     except urllib.error.HTTPError as exc:
-        if exc.code in (400, 422):
+        # GenieX answers 500 when a drafter does not suit the model; the same request without it can still work.
+        if exc.code in (400, 422) or (exc.code == 500 and primary_payload.get("spec_type")):
             last_exc: urllib.error.HTTPError = exc
             for cand_payload, cand_note in candidates:
                 try:

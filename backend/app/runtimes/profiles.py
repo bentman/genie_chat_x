@@ -15,7 +15,7 @@ from app.environment import app_data_dir
 BUILTIN_PRESETS_PATH = Path(__file__).resolve().with_name("builtin_profiles.json")
 # Highest token count a setting may name; the model and llama serve set the real limit at load time.
 MAX_TOKENS_SETTING = 16_777_216
-PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "think", "llama")
+PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "think", "llama", "geniex")
 SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
 THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
 LLAMA_KEYS = (
@@ -29,6 +29,16 @@ LLAMA_SERVER_KEYS = {
     "cpuShare": ("moe-cache-cpu-share", False, 0.0, 1.0),
     "idleSleep": ("sleep-idle-seconds", True, 1, 86_400),
 }
+# GenieX settings sent with each request; the names are GenieX's own.
+GENIEX_CHOICES = {
+    "compute": ("npu", "gpu", "cpu", "hybrid"),
+    "powerMode": (
+        "low_power_saver", "power_saver", "high_power_saver", "low_balanced", "balanced",
+        "high_performance", "sustained_high_performance", "burst",
+    ),
+}
+# The app decides these when it starts `geniex serve`.
+GENIEX_APP_OPTIONS = frozenset({"host", "origins", "keepalive", "https", "certfile", "keyfile", "data-dir", "help", "version"})
 # The app decides where the server listens, which model it serves, who may call it and where it logs.
 _APP_OPTIONS = frozenset({
     "host", "port", "reuse-port", "path", "api-prefix", "api-key", "api-key-file", "ssl-key-file", "ssl-cert-file",
@@ -45,8 +55,8 @@ RISKY_OPTIONS = frozenset({
 _OPTION_LINE = re.compile(r"^--([a-z0-9][a-z0-9-]+)(?:[ =]\s*(.*))?$")
 
 
-def parse_extra_options(text: str) -> list[tuple[str, str]]:
-    """(name, value) for each `--name value` line of the extra llama options box."""
+def parse_extra_options(text: str, app_options: frozenset[str] = _APP_OPTIONS) -> list[tuple[str, str]]:
+    """(name, value) for each `--name value` line of an extra options box."""
     options: list[tuple[str, str]] = []
     for line in str(text or "").splitlines():
         line = line.strip()
@@ -56,7 +66,7 @@ def parse_extra_options(text: str) -> list[tuple[str, str]]:
         if not match:
             raise ValueError(f"Write one option per line in its long form, like '--threads 8'. Not understood: {line}")
         name, value = match.group(1), (match.group(2) or "").strip()
-        if name in _APP_OPTIONS or name.removeprefix("no-") in _APP_OPTIONS:
+        if name in app_options or name.removeprefix("no-") in app_options:
             raise ValueError(f"--{name} is set by the app and cannot be changed here.")
         if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
             value = value[1:-1]
@@ -236,7 +246,7 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                     if lkey not in LLAMA_KEYS:
                         raise ValueError(f"Unsupported llama field '{lkey}'.")
                     if lkey == "drafter":
-                        if lval not in (None, "auto", "off", "built-in"):
+                        if lval not in (None, "auto", "off", "built-in", "ngram-simple"):
                             from app.api.drafters import ModelActionError, parse_id
 
                             try:
@@ -275,6 +285,15 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                             raise ValueError(f"llama.{lkey} must be 'f16' or 'q8_0'.")
                 validate_llama_kv_compatibility(l_clean)
                 cleaned["llama"] = l_clean
+        elif key == "geniex":
+            if val is not None and not isinstance(val, dict):
+                raise ValueError("geniex must be an object.")
+            for gkey, gval in (val or {}).items():
+                if gkey not in GENIEX_CHOICES:
+                    raise ValueError(f"Unsupported geniex field '{gkey}'.")
+                if gval not in (None, *GENIEX_CHOICES[gkey]):
+                    raise ValueError(f"geniex.{gkey} must be one of: {', '.join(GENIEX_CHOICES[gkey])}.")
+            cleaned["geniex"] = val
     return cleaned
 
 

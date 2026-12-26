@@ -175,6 +175,7 @@ class GenieXManager:
         app_origin: str | None = None,
         wait_seconds: float = 15.0,
         keepalive_seconds: int = DEFAULT_KEEPALIVE_SECONDS,
+        extra_options: str = "",
     ) -> dict[str, object]:
         """Start `geniex serve` only if offline; never replaces an external listener."""
         online, _ = self.health_check()
@@ -191,6 +192,10 @@ class GenieXManager:
         cmd = [binary, "serve", "--host", GENIEX_HOST, "--keepalive", str(ka)]
         if app_origin:
             cmd.extend(["--origins", app_origin])
+        if extra_options:
+            from app.runtimes.profiles import GENIEX_APP_OPTIONS, parse_extra_options
+
+            cmd.extend(f"--{name}={value}" for name, value in parse_extra_options(extra_options, GENIEX_APP_OPTIONS))
 
         with self._lock:
             if self._process is None or self._process.poll() is not None:
@@ -212,6 +217,7 @@ class GenieXManager:
                 if self._process is not None and self._process.poll() is not None:
                     raise RuntimeError(
                         f"geniex serve exited early with code {self._process.returncode}"
+                        + (". Check the extra GenieX options under Hardware & setup." if extra_options else "")
                     )
             time.sleep(0.4)
 

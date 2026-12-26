@@ -203,7 +203,9 @@ class Run:
                 detail = raw or f"HTTP {response.status}"
             failure = self._failure(detail)
             # Only a rejected parameter is worth retrying with a simpler request.
-            if response.status not in (400, 422) or isinstance(failure, ContextOverflow):
+            # GenieX answers 500 when a drafter does not suit the model.
+            retry = response.status in (400, 422) or (response.status == 500 and payload.get("spec_type"))
+            if not retry or isinstance(failure, ContextOverflow):
                 break
         raise failure
 

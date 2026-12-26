@@ -12,7 +12,7 @@ from typing import Any
 from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager
 from app.environment import app_data_dir, detect_environment
 from app.runtimes.base import RuntimeAdapter
-from app.runtimes.profiles import MAX_TOKENS_SETTING
+from app.runtimes.profiles import GENIEX_APP_OPTIONS, MAX_TOKENS_SETTING, parse_extra_options
 from app.runtimes.geniex_adapter import GenieXAdapter
 from app.runtimes.llamacpp_adapter import DEFAULT_LLAMA_BASE_URL, GgufModelStore, LlamaCppAdapter
 
@@ -33,6 +33,7 @@ class RuntimeConfigStore:
             "llamaServerPath": "",
             "contextSize": None,
             "keepAliveSeconds": DEFAULT_KEEPALIVE_SECONDS,
+            "geniexOptions": "",
         }
 
     def get(self) -> dict[str, Any]:
@@ -50,6 +51,7 @@ class RuntimeConfigStore:
         if cfg["preferredRuntime"] not in SUPPORTED_RUNTIMES:
             cfg["preferredRuntime"] = None
         cfg["llamaServerPath"] = str(cfg.get("llamaServerPath") or "").strip()
+        cfg["geniexOptions"] = str(cfg.get("geniexOptions") or "").strip()
         ctx = cfg.get("contextSize")
         cfg["contextSize"] = int(ctx) if isinstance(ctx, int) and 1024 <= ctx <= MAX_TOKENS_SETTING else None
         ka = cfg.get("keepAliveSeconds")
@@ -71,6 +73,11 @@ class RuntimeConfigStore:
             if raw_path and not Path(raw_path).is_file():
                 raise ValueError(f"llama.exe not found at: {raw_path}")
             current["llamaServerPath"] = raw_path
+
+        if "geniexOptions" in patch:
+            options = str(patch["geniexOptions"] or "").strip()
+            parse_extra_options(options, GENIEX_APP_OPTIONS)
+            current["geniexOptions"] = options
 
         if "contextSize" in patch:
             raw_ctx = patch["contextSize"]
@@ -162,6 +169,8 @@ class RuntimeRegistry:
                 manager=self.geniex_manager,
                 context_override=cfg["contextSize"],
                 keepalive_seconds=cfg["keepAliveSeconds"],
+                extra_options=cfg["geniexOptions"],
+                hf_cache_dir=hf_cache_dir,
             ),
             "llama-cuda": LlamaCppAdapter(
                 mode="cuda",
@@ -210,6 +219,7 @@ class RuntimeRegistry:
         if isinstance(geniex_adapter, GenieXAdapter):
             geniex_adapter.context_override = cfg["contextSize"]
             geniex_adapter.keepalive_seconds = cfg["keepAliveSeconds"]
+            geniex_adapter.extra_options = cfg["geniexOptions"]
         for rid in ("llama-cuda", "llama-cpu"):
             adapter = self.adapters[rid]
             if isinstance(adapter, LlamaCppAdapter):

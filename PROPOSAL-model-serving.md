@@ -1,6 +1,6 @@
 # Proposal: bigger models, faster replies, more runtime features
 
-Date: 2026-12-25. Status: Phases 0 to 5 are built; the rest is proposal.
+Date: 2026-12-25. Status: Phases 0 to 6 are built; the rest is proposal.
 
 **Basis:** port what `..\jarvisv7` already does, then add what it does not.
 
@@ -68,7 +68,7 @@ With a drafter and no context set, llama fell to 4,096 here. `--fit-ctx` sets a 
 - **Server options:** controls for GPU layers, parallel replies, cache size, CPU share, idle sleep; an "extra options" box (the app keeps host, port and model; warn on `--tools`, `--agent`, MCP); server log view.
 - **Prompt cache on disk** (`--cache-disk`, experimental), **several GPUs**, **`--rpc`** to a second PC with a data warning (not tried).
 - **Later:** audio input, "ask my documents" (embeddings, reranking), MCP, LoRA.
-- **GenieX:** compute choice, load options, per-request drafting (`spec_type`, `spec_draft_model`, `spec_n_max`; the app pulls the drafter first). Not tested, this is an x64 machine.
+- **GenieX:** compute choice, load options, per-request drafting (`spec_type`, `spec_draft_model`, `spec_n_max`; the app downloads the drafter first). Built in Phase 6.
 
 ## 7. Build order
 
@@ -80,7 +80,7 @@ With a drafter and no context set, llama fell to 4,096 here. `--fit-ctx` sets a 
 | 3 | Preset launch, split launch | **Done**. Retry without drafter moved to 4: the app cannot add a drafter yet |
 | 4 | Drafter search, download, picker, retry without drafter | **Done**, except tokens per second and accepted share after each reply |
 | 5 | Profile settings and extra options | **Done** |
-| 6 | GenieX options and drafting | checked on a Snapdragon |
+| 6 | GenieX options and drafting | **Done** |
 
 Phases 3, 5 and 6 touch chat launch or request code.
 
@@ -114,10 +114,49 @@ Qwen3.5-9B on the RTX 3060.
 - An unknown option or a bad value stops the load with llama's own one-line reason.
 - `--tools` asks for confirmation when saved and adds a note when the model loads.
 
+## Checked after Phase 6
+
+Snapdragon X, 16 GB, GenieX 0.14.0. The options were read from `geniex serve --help` and the server's own API description.
+
+**Built**
+- Profile: **Run on** (Auto, NPU, GPU, CPU, Mixed) and **NPU power**, sent with each request. Auto sends nothing.
+- Drafter picker for GGUF models. Files go to the same cache folder as with llama.cpp, and GenieX is given the path. The app downloads them itself, so llama.cpp is not needed. **Auto uses no drafter on GenieX**, because the one measured was slower on the NPU and GPU.
+- **Repeat text from the chat** (`ngram-simple`): drafting with no download. Offered on GenieX, never automatic.
+- **Extra GenieX options** under Hardware & setup, such as `--load-mode mmap`. Used the next time GenieX starts.
+
+**GenieX behaviour the app handles**
+- It refuses pictures while drafting, so those messages go without it, with a note.
+- It answers 500 when a drafter does not suit the model. The app retries without the drafter, with a note.
+- Qualcomm AI Hub models run on the NPU only and cannot draft.
+
+**Measured**, one short reply each, tokens per second:
+
+| Qwen3-4B Q4_K_M | Speed |
+|---|---|
+| NPU / CPU / GPU / Mixed, writing code | 19 / 29 / 18 / 17 |
+| NPU, small code edit: without / with Repeat text | 19 / 27 |
+| Repeating three lines: NPU without / CPU with Repeat text | 19 / 54 |
+
+With the checked DFlash2 drafter (552 MB, downloaded by the app), without / with it:
+
+| Qwen3-4B Q4_K_M | Code | Prose |
+|---|---|---|
+| NPU | 19 / 12 | 19 / 5 |
+| CPU | 27 / 54 | 27 / 15 |
+| GPU | 17 / 2 | 17 / 2 |
+
+The first GPU load took 43 seconds. Changing Run on, power or drafter reloads the model.
+
+**Not offered**
+- Layer count (`ngl`): 10 layers on the NPU gave unreadable text.
+- A drafter built into the model: GenieX's API asks for a separate drafter file, and no such model was here to try.
+
+**Known gap:** a wrong value in the extra options (`--load-mode banana`) is only refused when a model loads, with GenieX's own unclear message.
+
 ## Compared with Magnitude
 
 Read from its installed engine and data, 0.3.52. Same order: the model's own drafter, a checked one, one built in; a drafter the user enters is never automatic. Choices are recommended, none, or a named one. Differences: it leaves the automatic drafter off when the model only fits the computer without it (not copied; did not arise above), and it deletes its own drafters that no model uses (here the user deletes them). Its checked list also pairs Qwen3.6-35B-A3B with `magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF` (not added).
 
 ## Not tested
 
-Nothing was run from JARVISv7; this comes from reading it. Also untested: disk streaming, `--rpc`, GenieX.
+Nothing was run from JARVISv7; this comes from reading it. Also untested: disk streaming, `--rpc`, other drafters and other models on GenieX.

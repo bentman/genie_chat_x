@@ -16,6 +16,7 @@ from app.api.model_support import ModelActionError
 
 BUILT_IN = "built-in"
 AUTO = "auto"
+NGRAM = "ngram-simple"  # guesses by repeating text already in the chat; needs no download
 OFF = "off"
 
 _MIB = 1024**2
@@ -145,10 +146,20 @@ def known(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
     return ranked(found)
 
 
+def no_download() -> dict[str, Any]:
+    """Drafting without a drafter: good for editing or repeating text, little gain elsewhere."""
+    return {
+        "id": NGRAM, "repo": "", "file": "", "method": "Repeat", "specType": NGRAM, "draftMax": 8,
+        "sizeBytes": 0, "memoryBytes": 0, "source": BUILT_IN, "path": None, "installed": True, "automatic": False,
+    }
+
+
 def selected(entry: dict[str, Any], cache_dir: Path, choice: str | None) -> tuple[dict[str, Any] | None, str | None]:
     """The drafter to serve with: the chosen one, else the best automatic one downloaded. With a note."""
     if choice == OFF:
         return None, None
+    if choice == NGRAM:
+        return no_download(), None
     found = known(entry, cache_dir)
     if choice in (None, "", AUTO):
         return next((d for d in found if d["installed"] and d["automatic"]), None), None

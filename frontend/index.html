@@ -219,6 +219,30 @@
               <span class="subtitle" id="drafterStatus"></span>
             </div>
           </div>
+          <div class="form-grid hidden" id="profGeniexFields">
+            <label class="field"><span>Run on</span>
+              <select id="profCompute">
+                <option value="">Auto (NPU)</option>
+                <option value="npu">NPU</option>
+                <option value="gpu">Graphics (GPU)</option>
+                <option value="cpu">Processor (CPU)</option>
+                <option value="hybrid">Mixed (GenieX shares the work out)</option>
+              </select>
+            </label>
+            <label class="field"><span>NPU power</span>
+              <select id="profPowerMode">
+                <option value="">Auto (fastest)</option>
+                <option value="burst">Burst (fastest)</option>
+                <option value="sustained_high_performance">Sustained high performance</option>
+                <option value="high_performance">High performance</option>
+                <option value="balanced">Balanced</option>
+                <option value="low_balanced">Low balanced</option>
+                <option value="high_power_saver">High power saver</option>
+                <option value="power_saver">Power saver</option>
+                <option value="low_power_saver">Low power saver</option>
+              </select>
+            </label>
+          </div>
           <details class="profile-advanced" id="profileAdvancedDetails">
             <summary>Advanced — Sampling &amp; GPU/KV Memory</summary>
             <div class="form-grid">
@@ -345,6 +369,10 @@
               <input type="number" id="cfgKeepAlive" min="60" max="86400" step="60" placeholder="900" />
             </label>
           </div>
+          <label class="field hidden" id="cfgGeniexOptionsField">
+            <span>Extra GenieX options, one per line (used the next time GenieX starts)</span>
+            <textarea id="cfgGeniexOptions" rows="2" maxlength="2000" placeholder="--load-mode mmap"></textarea>
+          </label>
           <div class="inline-row">
             <button class="btn btn-secondary btn-sm" id="saveRuntimeCfgBtn" type="submit">Save Runtime Settings</button>
             <button class="btn btn-secondary btn-sm" id="rescanEnvBtn" type="button">Re-scan Hardware</button>

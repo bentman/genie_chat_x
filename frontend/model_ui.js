@@ -64,6 +64,8 @@ export function createModelUi(context) {
   const drafterStatus = document.getElementById('drafterStatus');
   const drafterList = document.getElementById('drafterList');
   const serverFields = document.getElementById('profServerFields');
+  const geniexFields = document.getElementById('profGeniexFields');
+  const GENIEX_INPUTS = { compute: 'profCompute', powerMode: 'profPowerMode' };
   const serverLogDetails = document.getElementById('serverLogDetails');
   const serverLog = document.getElementById('serverLog');
   const SERVER_INPUTS = {
@@ -97,19 +99,22 @@ export function createModelUi(context) {
 
   function drafterName(d) {
     if (d.id === 'built-in') return 'MTP, built into the model';
+    if (d.id === 'ngram-simple') return 'Repeat text from the chat (no download; helps when editing text or code)';
     return `${d.method} · ${d.repo}`;
   }
 
   function drafterLabel(d) {
-    if (d.id === 'built-in') return drafterName(d);
+    if (!d.repo) return drafterName(d);
     const state = d.installed ? 'downloaded' : 'not downloaded';
     return `${drafterName(d)} · ${formatSize(d.sizeBytes)} · ${DRAFTER_SOURCE[d.source]} · ${state}`;
   }
 
   function fillDrafterSelect(value) {
     const auto = drafters.find((d) => d.installed && d.automatic);
+    const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
+    const noAuto = isGeniex ? 'Auto (no drafter; on GenieX one can slow replies down)' : 'Auto (none downloaded)';
     const options = [
-      ['', auto ? `Auto (now: ${drafterName(auto)})` : 'Auto (none downloaded)'],
+      ['', auto ? `Auto (now: ${drafterName(auto)})` : noAuto],
       ['off', 'Off'],
       ...drafters.map((d) => [d.id, drafterLabel(d)]),
     ];
@@ -132,16 +137,15 @@ export function createModelUi(context) {
 
   async function loadDrafters(search = false) {
     const target = state.editingProfileTarget;
-    const isGeniex = getCurrentStatus() && getCurrentStatus().activeRuntime === 'geniex';
-    drafterField.classList.toggle('hidden', Boolean(isGeniex));
-    if (isGeniex || !target) return;
+    if (!target) return;
     drafterStatus.textContent = search ? 'Searching Hugging Face…' : '';
     try {
       const data = await apiJson(`/api/drafters?model=${encodeURIComponent(target)}${search ? '&search=1' : ''}`);
       if (target !== state.editingProfileTarget) return;
+      drafterField.classList.toggle('hidden', !data.supported);
       drafters = data.drafters || [];
       fillDrafterSelect(pickedDrafter ? drafterSelect.value : savedDrafter);
-      drafterStatus.textContent = search && !drafters.length ? 'No drafter found for this model.' : '';
+      drafterStatus.textContent = search && !drafters.some((d) => d.repo) ? 'No drafter found for this model.' : '';
     } catch (err) {
       drafterStatus.textContent = err.message;
     }
@@ -255,6 +259,7 @@ export function createModelUi(context) {
       el.classList.toggle('hidden', isGeniex);
     }
     serverFields.classList.toggle('hidden', isGeniex);
+    geniexFields.classList.toggle('hidden', !isGeniex);
 
     profileEditorTitle.textContent = `Profile — ${resolved.model || resolved.baseRepo}`;
     const layers = (resolved.sources || []).map((s) => (s.kind === 'preset' ? `Preset: ${s.name}` : (s.kind === 'base' ? 'Base Override' : 'Variant Override')));
@@ -346,6 +351,9 @@ export function createModelUi(context) {
       const input = document.getElementById(id);
       input.value = numVal(lLlama[key]);
       if (iLlama[key] != null && key !== 'extraOptions') input.placeholder = `Inherit (${iLlama[key]})`;
+    }
+    for (const [key, id] of Object.entries(GENIEX_INPUTS)) {
+      document.getElementById(id).value = (layer.geniex || {})[key] || '';
     }
     savedDrafter = lLlama.drafter || '';
     pickedDrafter = false;

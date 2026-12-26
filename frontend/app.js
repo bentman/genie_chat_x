@@ -966,6 +966,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     const isArm64 = os.nativeArch === 'arm64';
     cfgLlamaPathField.classList.toggle('hidden', isArm64);
     cfgKeepAliveField.classList.toggle('hidden', !isArm64);
+    document.getElementById('cfgGeniexOptionsField').classList.toggle('hidden', !isArm64);
     runtimeConfigForm.classList.remove('hidden');
   }
 
@@ -1087,6 +1088,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       if (status.runtimeConfig) {
         cfgLlamaPath.value = status.runtimeConfig.llamaServerPath || '';
         cfgContextSize.value = status.runtimeConfig.contextSize ? String(status.runtimeConfig.contextSize) : '';
+        document.getElementById('cfgGeniexOptions').value = status.runtimeConfig.geniexOptions || '';
         cfgKeepAlive.value = status.runtimeConfig.keepAliveSeconds ? String(status.runtimeConfig.keepAliveSeconds) : '900';
       }
 
@@ -1312,6 +1314,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
           llamaServerPath: cfgLlamaPath.value.trim(),
           contextSize: ctxVal ? Number(ctxVal) : null,
           keepAliveSeconds: kaVal ? Number(kaVal) : null,
+          geniexOptions: document.getElementById('cfgGeniexOptions').value.trim(),
         }),
       });
       runtimeCfgStatus.textContent = 'Saved.';
@@ -1461,7 +1464,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         reasoningBudget: profReasoningBudgetField.classList.contains('hidden') ? null : numOrNull(profReasoningBudget),
       },
       llama: profGpuLayersField.classList.contains('hidden')
-        ? {}
+        ? { drafter: strOrNull(document.getElementById('profDrafter')) }
         : {
             gpuLayers: numOrNull(profGpuLayers),
             flashAttn: strOrNull(profFlashAttn),
@@ -1475,6 +1478,12 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
             extraOptions: strOrNull(document.getElementById('profExtraOptions')),
           },
     };
+    if (!document.getElementById('profGeniexFields').classList.contains('hidden')) {
+      patch.geniex = {
+        compute: strOrNull(document.getElementById('profCompute')),
+        powerMode: strOrNull(document.getElementById('profPowerMode')),
+      };
+    }
     const risky = /^\s*--(tools|agent|mcp-|ui-mcp|webui-mcp)/m.test(patch.llama.extraOptions || '');
     if (risky && !window.confirm('These options let the model run commands, read and change files, or reach other programs on this PC. Save them?')) {
       profileSaveStatus.textContent = 'Not saved.';

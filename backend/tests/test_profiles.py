@@ -162,6 +162,8 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off", "kvCacheTypeV": "q8_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"kvCacheTypeK": "q4_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"drafter": "org/repo/../../secret.gguf"}}),
+                ("openbmb/MiniCPM5-2B-GGUF", {"geniex": {"compute": "tpu"}}),
+                ("openbmb/MiniCPM5-2B-GGUF", {"geniex": {"layers": 3}}),
             ]
             for key, patch_obj in invalid_cases:
                 with self.assertRaises(ValueError, msg=f"Expected ValueError for {key}: {patch_obj}"):
@@ -175,11 +177,15 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                     store.upsert_profile("org/server", {"llama": {"extraOptions": refused}})
 
             chosen = "org/repo-DFlash-GGUF/repo-dflash-Q8_0.gguf"
-            for value in ("off", chosen):
+            for value in ("off", "ngram-simple", chosen):
                 saved = store.upsert_profile("org/model", {"llama": {"drafter": value}})
                 self.assertEqual(saved["effective"]["llama"]["drafter"], value)
             cleared = store.upsert_profile("org/model", {"llama": {"drafter": None}})
             self.assertFalse((cleared["effective"].get("llama") or {}).get("drafter"))
+            saved = store.upsert_profile("org/model", {"geniex": {"compute": "gpu", "powerMode": "balanced"}})
+            self.assertEqual(saved["effective"]["geniex"], {"compute": "gpu", "powerMode": "balanced"})
+            saved = store.upsert_profile("org/model", {"geniex": {"compute": None, "powerMode": "balanced"}})
+            self.assertEqual(saved["effective"]["geniex"], {"powerMode": "balanced"})
 
             # Split incompatible combo across base + variant is also rejected
             store.upsert_profile("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off"}})
@@ -340,7 +346,7 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             folder = Path(tmp) / "models" / "org" / "M-GGUF"
             folder.mkdir(parents=True)
             (folder / "M-Q4_0.gguf").write_bytes(b"0" * 1024)
-            gx_fit = GenieXAdapter()
+            gx_fit = GenieXAdapter(hf_cache_dir=Path(tmp) / "hf")
             meta = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
             with (
                 patch.object(gx_fit, "_find_cached_model", return_value={"name": "org/M-GGUF", "runtime": "llama_cpp"}),
@@ -354,6 +360,14 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 with patch("app.runtimes.geniex_adapter.estimate_llama_fit", wraps=estimate_llama_fit) as fit:
                     gx_fit._fit_context("org/M-GGUF:Q4_0")
                 self.assertEqual(fit.call_args.args[0], 1024 + 2048)
+                # So does a drafter: its file plus working space.
+                drafter = Path(tmp) / "hf" / "models--org--M-MTP-GGUF" / "snapshots" / "a" / "M-MTP-Q8_0.gguf"
+                drafter.parent.mkdir(parents=True)
+                drafter.write_bytes(b"0" * 512)
+                chosen = {"llama": {"drafter": "org/M-MTP-GGUF/M-MTP-Q8_0.gguf"}}
+                with patch("app.runtimes.geniex_adapter.estimate_llama_fit", wraps=estimate_llama_fit) as fit:
+                    gx_fit._fit_context("org/M-GGUF:Q4_0", chosen)
+                self.assertEqual(fit.call_args.args[0], 1024 + 2048 + 512 + 256 * 1024**2)
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
             # Each installed quant reports its own file size (the Models panel shows one row per quant).
             listed = [{"name": "org/M-GGUF", "precisions": ["Q4_0"], "sizeBytes": 3072}]
@@ -364,7 +378,9 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 variants = gx_fit.list_installed_models()[0]["variants"]
             self.assertEqual(variants["Q4_0"], {"id": "org/M-GGUF:Q4_0", "sizeBytes": 1024})
 
-        gx = GenieXAdapter()
+        no_drafters = tempfile.TemporaryDirectory()
+        self.addCleanup(no_drafters.cleanup)
+        gx = GenieXAdapter(hf_cache_dir=Path(no_drafters.name))
         gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
         req = gx.build_chat_request(
             model="unsloth/Qwen3.5-4B-GGUF:Q4_0",

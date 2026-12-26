@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -20,7 +22,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api import drafters
+from app.api import chat, drafters
+from app.api.geniex import GenieXManager
 from app.api.model_jobs import PullJobManager
 from app.api.chat import (
     _AGENTIC_SEARCH_SUFFIX,
@@ -322,7 +325,9 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(compute_prompt_char_budget(262144), (262144 - 32768) * 3)
 
     def test_geniex_adapter_context_vision_status_and_config(self) -> None:
-        gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200)
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        gx = GenieXAdapter(context_override=8192, keepalive_seconds=1200, hf_cache_dir=Path(cache.name))
         gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
         with patch.object(
             gx,
@@ -360,6 +365,52 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             )
             self.assertEqual(req_gguf["payload"]["nctx"], 8192)
             self.assertEqual(req_gguf["payload"]["tools"], [WEB_SEARCH_TOOL])
+            self.assertFalse({"compute", "power_mode", "spec_type"} & set(req_gguf["payload"]))  # nothing chosen, nothing sent
+
+            def request(profile: dict[str, object], *, model: str = "unsloth/Qwen3.5-4B-GGUF:Q4_0", content: object = "hi") -> dict[str, object]:
+                messages = [{"role": "user", "content": content}]
+                return gx.build_chat_request(model=model, api_messages=messages, enable_think=False, max_tokens=512, profile=profile)
+
+            # Where to run and NPU power go with each request; AI Hub models only run on the NPU.
+            chosen = {"geniex": {"compute": "gpu", "powerMode": "balanced"}}
+            sent = request(chosen)
+            for payload in (sent["payload"], sent["fallbackPayloads"][-1][0]):
+                self.assertEqual((payload["compute"], payload["power_mode"]), ("gpu", "balanced"))
+            aihub = "qualcomm/Qwen3-0.6B:W4A16"
+            self.assertNotIn("compute", request(chosen, model=aihub)["payload"])
+            self.assertIn("NPU only", " ".join(gx.prepare_model(aihub, profile=chosen)["disclosures"]))
+
+            # A downloaded drafter is used only when chosen, sent by its path, and the retry leaves it out.
+            repo, file = "magnitudedev/Qwen3.5-4B-DFlash-GGUF", "Qwen3.5-4B-DFlash-Q8_0.gguf"
+            path = gx.hf_cache_dir / f"models--{repo.replace('/', '--')}" / "snapshots" / "a" / file
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"GGUF_DRAFT")
+            self.assertNotIn("spec_type", request({})["payload"])
+            with_drafter = {"llama": {"drafter": f"{repo}/{file}"}}
+            sent = request(with_drafter)
+            self.assertEqual(sent["payload"]["spec_type"], "draft-dflash")
+            self.assertEqual((sent["payload"]["spec_draft_model"], sent["payload"]["spec_n_max"]), (str(path), 15))
+            for payload, _ in sent["fallbackPayloads"]:
+                self.assertNotIn("spec_type", payload)
+            self.assertIn("without it", sent["fallbackPayloads"][0][1])
+            for primary, retried in ((sent["payload"], True), (sent["fallbackPayloads"][0][0], False)):
+                refusal = urllib.error.HTTPError("http://x", 500, "bad drafter", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+                notes: list[str] = []
+                with patch("app.api.chat._open_chat_upstream", side_effect=[refusal, "stream"]):
+                    if retried:
+                        self.assertEqual(chat._open_with_fallbacks("http://x", primary, sent["fallbackPayloads"], notes), "stream")
+                        self.assertIn("drafter could not be used", notes[0])
+                    else:
+                        with self.assertRaises(chat.ChatProxyError):
+                            chat._open_with_fallbacks("http://x", primary, sent["fallbackPayloads"], notes)
+            self.assertEqual(request({"llama": {"drafter": "off"}})["payload"]["spec_type"], "")
+            repeat = request({"llama": {"drafter": "ngram-simple"}})["payload"]
+            self.assertEqual((repeat["spec_type"], "spec_draft_model" in repeat), ("ngram-simple", False))
+            # GenieX refuses pictures while drafting.
+            picture = request(with_drafter, content=[{"type": "image_url", "image_url": {"url": "data:"}}])
+            self.assertEqual(picture["payload"]["spec_type"], "")
+            self.assertIn("picture", " ".join(picture["disclosures"]))
+            self.assertNotIn("spec_type", request({"llama": {"drafter": "ngram-simple"}}, model=aihub)["payload"])
 
         with (
             patch.object(gx.manager, "get_status", return_value={"geniexInstalled": True, "serverRunning": True, "ownedByApp": True}),
@@ -382,6 +433,20 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             cfg_store = RuntimeConfigStore(Path(tmp_cfg) / "rt.json")
             updated = cfg_store.update({"keepAliveSeconds": 1800, "contextSize": 8192})
             self.assertEqual(updated["keepAliveSeconds"], 1800)
+            self.assertEqual(cfg_store.update({"geniexOptions": "--load-mode mmap\n--no-repack"})["contextSize"], 8192)
+            for refused in ("--host 0.0.0.0", "--origins *", "--https", "load-mode mmap"):
+                with self.assertRaises(ValueError, msg=refused):
+                    cfg_store.update({"geniexOptions": refused})
+            manager = GenieXManager()
+            started = {"geniexInstalled": True}
+            with (
+                patch("app.api.geniex.find_geniex_binary", return_value="geniex.exe"),
+                patch.object(manager, "health_check", side_effect=[(False, None), (True, None)]),
+                patch.object(manager, "get_status", return_value=started),
+                patch("app.api.geniex.subprocess.Popen") as popen,
+            ):
+                manager.ensure_started(extra_options=cfg_store.get()["geniexOptions"])
+            self.assertEqual(popen.call_args.args[0][-2:], ["--load-mode=mmap", "--no-repack=true"])
             self.assertEqual(updated["contextSize"], 8192)
             with self.assertRaises(ValueError):
                 cfg_store.update({"keepAliveSeconds": 10})
@@ -555,6 +620,23 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
 
             drafters.remove(cache_dir, checked_id)
             self.assertFalse(checked_dir.exists())
+
+            # Without llama.cpp the app downloads the drafter itself, and keeps only a complete file.
+            data = b"GGUF_DRAFT_2"
+            listing = {"sha": "abc1234", "siblings": [
+                {"rfilename": "Qwen3.5-4B-DFlash-Q8_0.gguf", "size": len(data), "lfs": {"sha256": hashlib.sha256(data).hexdigest()}},
+            ]}
+            for received, status in ((data[:-1] + b"X", "failed"), (data, "completed")):
+                jobs._jobs["d"] = {"id": "d", "status": "running"}
+                with (
+                    patch("app.api.model_catalog._hf_get_json", return_value=listing),
+                    patch("app.api.model_jobs.urllib.request.urlopen", return_value=io.BytesIO(received)),
+                ):
+                    jobs._run_drafter_download("d", checked_repo, "Qwen3.5-4B-DFlash-Q8_0.gguf", cache_dir)
+                self.assertEqual(jobs.get_job("d")["status"], status)
+                kept = [p.name for p in checked_dir.rglob("*") if p.is_file()]
+                self.assertEqual(kept, ["Qwen3.5-4B-DFlash-Q8_0.gguf"] if status == "completed" else [])
+            drafters.remove(cache_dir, checked_id)
             with self.assertRaises(ModelActionError):
                 drafters.remove(cache_dir, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
 

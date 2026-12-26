@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -338,6 +342,65 @@ class PullJobManager:
             daemon=True,
         ).start()
         return dict(job)
+
+    def start_drafter_download(self, *, repo: str, file: str, cache_dir: Path) -> dict[str, object]:
+        """Download one drafter file from Hugging Face without llama.cpp, into the same cache folders it uses."""
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id, "target": f"{repo}/{file}", "hub": "hf", "status": "running", "percent": 0,
+            "message": f"Starting download of drafter {file}…", "error": None, "createdAt": time.time(),
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+        threading.Thread(target=self._run_drafter_download, args=(job_id, repo, file, cache_dir), daemon=True).start()
+        return dict(job)
+
+    def _run_drafter_download(self, job_id: str, repo: str, file: str, cache_dir: Path) -> None:
+        from app.api.model_catalog import _USER_AGENT, _hf_get_json
+
+        part: Path | None = None
+        try:
+            info = _hf_get_json(f"https://huggingface.co/api/models/{repo}?blobs=true")
+            info = info if isinstance(info, dict) else {}
+            found = next((s for s in info.get("siblings") or [] if s.get("rfilename") == file), None)
+            revision = str(info.get("sha") or "")
+            if not found or not re.fullmatch(r"[0-9a-f]{7,64}", revision):
+                raise ModelActionError("The drafter file is no longer on Hugging Face.")
+            size = int(found.get("size") or 0)
+            if size >= get_disk_info()["freeBytes"]:
+                raise ModelActionError("Not enough free disk space for this drafter.")
+            target = cache_dir / f"models--{repo.replace('/', '--')}" / "snapshots" / revision / file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name(f"{target.name}.{job_id}.part")
+            request = urllib.request.Request(
+                f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(file)}",
+                headers={"User-Agent": _USER_AGENT},
+            )
+            token = _resolve_hf_token()
+            if token:
+                # Not passed on when Hugging Face redirects to its file host.
+                request.add_unredirected_header("Authorization", f"Bearer {token}")
+            digest, done = hashlib.sha256(), 0
+            with urllib.request.urlopen(request, timeout=30) as response, part.open("wb") as out:
+                while chunk := response.read(1024 * 1024):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if size:
+                        self._update(
+                            job_id, percent=min(99, done * 100 // size),
+                            message=f"Downloading {file} ({done / 1024**2:.0f} / {size / 1024**2:.0f} MiB)",
+                        )
+            expected = str((found.get("lfs") or {}).get("sha256") or "")
+            if (size and done != size) or (expected and digest.hexdigest() != expected):
+                raise ModelActionError("The download was incomplete or damaged. Please try again.")
+            part.replace(target)
+            self._update(job_id, status="completed", percent=100, message=f"Ready: {file}")
+        except (ModelActionError, urllib.error.URLError, OSError, ValueError) as exc:
+            _LOGGER.warning("Drafter download %s failed: %s", job_id, exc)
+            self._update(job_id, status="failed", error=f"Download failed: {exc}", message=str(exc))
+            if part is not None:
+                part.unlink(missing_ok=True)
 
     def _run_llama_job(
         self,
