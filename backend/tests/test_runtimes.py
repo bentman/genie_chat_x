@@ -20,6 +20,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.api import drafters
+from app.api.model_jobs import PullJobManager
 from app.api.chat import (
     _AGENTIC_SEARCH_SUFFIX,
     WEB_SEARCH_TOOL,
@@ -53,6 +55,7 @@ from app.runtimes import (
     suggest_replacement_model,
 )
 from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
+from app.runtimes.llamacpp_store import is_drafter_file
 from app.server import create_http_server, create_services
 
 
@@ -463,7 +466,7 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertTrue(adapter.supports_vision("unsloth/Qwen3.5-4B-GGUF:Q8_0"))
             self.assertFalse(adapter.supports_vision("bartowski/Llama-3.2-3B-GGUF:Q4_K_M"))
 
-            cmd_hf = adapter._build_launch_command(
+            cmd_hf, preset_hf, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe",
                 entry=entry,
                 host="127.0.0.1",
@@ -473,7 +476,87 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 threads=8,
                 model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
             )
-            self.assertEqual(cmd_hf[:5], [r"C:\Apps\llama.exe", "serve", "-hf", "unsloth/Qwen3.5-4B-GGUF:Q8_0", "--offline"])
+            self.assertEqual(cmd_hf[:2], [r"C:\Apps\llama.exe", "serve"])
+            self.assertIn("--models-preset", cmd_hf)
+            self.assertIn("--offline", cmd_hf)
+            self.assertIn("[genie-chat-x]\nhf-repo = unsloth/Qwen3.5-4B-GGUF:Q8_0\nctx-size = 8192\n", preset_hf)
+
+            moe = {"sizeBytes": 20 * 1024**3, "ggufMeta": {"expertCount": 256}}
+            gpu = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
+            adapter._supports_moe_cache_fit = True
+            self.assertTrue(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None))
+            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, 20))
+            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", {**moe, "sizeBytes": 4 * 1024**3}, gpu, None))
+
+            # A drafter from the checked list is picked by itself; one declared on Hugging Face is not.
+            checked_repo = "magnitudedev/Qwen3.5-4B-DFlash-GGUF"
+            checked_dir = cache_dir / f"models--{checked_repo.replace('/', '--')}"
+            (checked_dir / "snapshots" / "a").mkdir(parents=True)
+            (checked_dir / "snapshots" / "a" / "Qwen3.5-4B-DFlash-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
+            checked_id = f"{checked_repo}/Qwen3.5-4B-DFlash-Q8_0.gguf"
+            own, _ = drafters.selected(entry, cache_dir, None)
+            self.assertEqual(own["source"], "model")
+            self.assertEqual([d["source"] for d in drafters.known(entry, cache_dir)], ["model", "reviewed"])
+            drafter, note = drafters.selected(entry, cache_dir, checked_id)
+            self.assertEqual((drafter["source"], note), ("reviewed", None))
+            self.assertEqual(drafters.selected(entry, cache_dir, "off"), (None, None))
+            self.assertIn("not downloaded", drafters.selected(entry, cache_dir, "org/x/x-mtp-Q8_0.gguf")[1])
+
+            def fake_hf(url: str, timeout: float = 10.0) -> object:
+                if "filter=" in url:
+                    return [{"id": "org/Qwen3.5-4B-MTP-GGUF", "tags": []}, {"id": "org/old-GGUF", "tags": ["superseded"]}]
+                if "MTP" in url:
+                    return {"siblings": [{"rfilename": "Qwen3.5-4B-MTP-Q8_0.gguf", "size": 5}]}
+                return {"siblings": [], "cardData": {"base_model": "Qwen/Qwen3.5-4B"}}
+
+            with patch("app.api.drafters._hf_get_json", side_effect=fake_hf):
+                found = drafters.search(entry, cache_dir)
+            self.assertEqual([(d["source"], d["installed"]) for d in found], [("model", True), ("reviewed", True), ("declared", False)])
+
+            _, preset_draft, _ = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+                moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3,
+            )
+            for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 4096"):
+                self.assertIn(f"\n{line}\n", preset_draft)
+            self.assertNotIn("moe-cache-fit", preset_draft)
+
+            # A drafter that fails to load is dropped and the model is loaded without it.
+            adapter.binary_path = str(q8_file)
+            adapter._help_text = "draft-mtp,draft-dflash"
+            with (
+                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
+                patch.object(adapter, "_probe_cli_flags"),
+                patch.object(adapter, "_launch", side_effect=[RuntimeError("bad drafter"), 4096]) as launch,
+            ):
+                loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False])
+            self.assertIsNone(loaded["drafter"])
+            self.assertIn("could not be loaded", loaded["disclosures"][-1])
+            adapter.stop_owned()
+
+            # Downloading a drafter from a newer revision must not take the model's revision away.
+            ref = vlm_repo / "refs" / "main"
+            before = ref.read_text(encoding="utf-8")
+
+            def fake_pull(*_args: object, **_kwargs: object) -> None:
+                newer = vlm_repo / "snapshots" / "newer"
+                newer.mkdir()
+                (newer / "x-mtp-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
+                ref.write_text("newer", encoding="utf-8")
+
+            jobs = PullJobManager()
+            with patch.object(jobs, "_stream_pull_process", side_effect=fake_pull):
+                jobs._jobs["j"] = {"id": "j", "status": "running"}
+                jobs._run_llama_job("j", [], "unsloth/Qwen3.5-4B-GGUF", "drafter", "llama.exe", cache_dir, False, 0, "x-mtp-Q8_0.gguf")
+            self.assertEqual(jobs.get_job("j")["status"], "completed")
+            self.assertEqual(ref.read_text(encoding="utf-8"), before)
+
+            drafters.remove(cache_dir, checked_id)
+            self.assertFalse(checked_dir.exists())
+            with self.assertRaises(ModelActionError):
+                drafters.remove(cache_dir, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
 
             # Removing bare name must fail without allow_whole_model
             with self.assertRaises(ModelActionError):
@@ -582,6 +665,27 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             hybrid_path.write_bytes(bytes(h_buf))
 
             hybrid = read_gguf_metadata(hybrid_path)
+
+            # Drafters are told apart by name or header and are not chat models; built-in MTP stays one.
+            def _gguf(name: str, arch: str, *extra: tuple[str, int, bytes]) -> Path:
+                items = [("general.architecture", 8, _s(arch)), *extra]
+                body = b"".join(_s(k) + struct.pack("<I", vt) + data for k, vt, data in items)
+                path = root / name
+                path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + body)
+                return path
+
+            size_9b = ("general.size_label", 8, _s("9B"))
+            mtp_layers = ("qwen35.nextn_predict_layers", 4, struct.pack("<I", 1))
+            for drafter in (
+                _gguf("m-dflash2-Q4_K_M.gguf", "qwen35"),
+                _gguf("by-arch.gguf", "gemma4-assistant"),
+                _gguf("by-size.gguf", "qwen35", size_9b),
+            ):
+                self.assertTrue(is_drafter_file(drafter), drafter.name)
+            built_in = _gguf("Model-MTP-Q4_K_M.gguf", "qwen35", mtp_layers)
+            self.assertFalse(is_drafter_file(built_in))
+            self.assertEqual(read_gguf_metadata(built_in)["draftLayers"], 1)
+            self.assertFalse(is_drafter_file(_gguf("big-00001-of-00004.gguf", "qwen35", size_9b)))
             self.assertEqual((hybrid["headCountKv"], hybrid["attentionLayers"], hybrid["blockCount"]), (8, 4, 42))
             fit_args = dict(
                 runtime_id="llama-cuda",
@@ -704,6 +808,11 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 self.assertIn("Context limit exceeded", err_sse)
                 self.assertNotIn("event: done", err_sse)
 
+                with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/drafters", headers=headers)) as resp:
+                    self.assertEqual(json.loads(resp.read()), {"supported": True, "drafters": []})
+                with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/server/log", headers=headers)) as resp:
+                    self.assertEqual(json.loads(resp.read()), {"lines": []})
+
                 # 2. Client disconnect cancels upstream streaming cleanly
                 slow_req = urllib.request.Request(
                     f"{app_url}/api/chat",
@@ -742,7 +851,7 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                 self.assertIsNotNone(dummy_proc.poll())
 
                 adapter._supports_reasoning_flag = True
-                cmd_unified = adapter._build_launch_command(
+                cmd_unified, preset_unified, folder = adapter._build_launch_command(
                     binary=r"C:\Apps\llama.exe",
                     entry={"entryPath": r"C:\Models\qwen.gguf", "mmprojPath": None},
                     host="127.0.0.1",
@@ -752,8 +861,22 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                     threads=8,
                     model="Qwen/Qwen3-4B:Q4_K_M",
                 )
-                self.assertEqual(cmd_unified[:3], [r"C:\Apps\llama.exe", "serve", "-m"])
-                self.assertIn("--reasoning-format", cmd_unified)
+                self.assertNotIn("-m", cmd_unified)
+                self.assertIn("\nmodel = C:/Models/qwen.gguf\n", preset_unified)
+                self.assertIn("\nreasoning-format = auto\n", preset_unified)
+                self.assertIsNone(folder)
+                _, preset_hash, folder = adapter._build_launch_command(
+                    binary=r"C:\Apps\llama.exe",
+                    entry={"entryPath": r"C:\My #1\qwen.gguf"},
+                    host="127.0.0.1",
+                    port=18182,
+                    ctx_len=0,
+                    gpu_layers=None,
+                    threads=8,
+                    model="local/qwen:Q4_K_M",
+                )
+                self.assertIn("\nmodel = qwen.gguf\n", preset_hash)
+                self.assertEqual(folder, r"C:\My #1")
             finally:
                 server.shutdown()
                 server.server_close()

@@ -423,6 +423,18 @@ class ModelAdvisorTests(unittest.TestCase):
         big_projector = [dict(s, size=3_000_000_000) if "mmproj" in s["rfilename"] else s for s in siblings]
         self.assertEqual(cuda_fit(big_projector)["label"], cuda_fit(siblings)["label"])
 
+        # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
+        quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
+                  (("Q3_K_M", 8), ("Q4_K_M", 9), ("Q6_K", 8), ("Q8_0", 11))]
+        card = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
+        def suggested(measured: dict | None = None) -> dict:
+            return analyze_hf_siblings(quants, avail_bytes=32 * 1024**3, total_bytes=64 * 1024**3,
+                                       runtime_id="llama-cuda", env_report=card, measured=measured)
+        self.assertEqual([v["precision"] for v in suggested()["variants"] if v["recommended"]], ["Q6_K"])
+        # llama's measured memory replaces the estimate for a downloaded version.
+        q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
+        self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))
+
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):
             remove_model_variant("qualcomm/Qwen3-0.6B")

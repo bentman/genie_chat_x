@@ -209,10 +209,16 @@ def _detect_quant_tag(filename: str) -> str:
             return part_match.group(1).upper()
     return Path(stem).stem.upper()
 
+# "MTP" counts only at the start of a name: elsewhere it marks a full model with its drafter built in.
+_DRAFT_NAME_RE = re.compile(
+    r"^mtp[-_.]|(?:^|[-_.])(?:dflash\d*|dspark\d*|eagle-?3|lilicorr|draft|drafter|fastmtp)(?=[-_.]|$)", re.IGNORECASE
+)
+
+
 def is_draft_gguf(path: str | Path) -> bool:
-    """MTP draft heads (speculative decoding) ship beside the weights but are not chat models."""
+    """Drafters (speculative decoding) speed up another model and are not chat models."""
     p = Path(str(path).replace("\\", "/"))
-    return p.name.lower().startswith("mtp-") or p.parent.name.lower() == "mtp"
+    return bool(_DRAFT_NAME_RE.search(p.stem)) or p.parent.name.lower() == "mtp"
 
 def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
     q = quant.upper()
@@ -542,6 +548,7 @@ def estimate_llama_fit(
     attention_layers: int | None = None,
     model_shape: dict[str, int] | None = None,
     param_count: int | None = None,
+    measured_need_bytes: int | None = None,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
 
@@ -596,7 +603,8 @@ def estimate_llama_fit(
         runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
-    estimated_need = weight_bytes + kv_bytes + runtime_overhead
+    # llama's own figure for a downloaded model replaces the estimate.
+    estimated_need = measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
 
     if runtime_id == "llama-cpu":
@@ -710,6 +718,70 @@ def estimate_llama_fit(
         "availVramBytes": usable_vram,
     }
 
+# One line per device from `llama fit-params --fit-print on`: MiB for the model, its context and working space.
+_FIT_PRINT_RE = re.compile(r"^(\S+) (\d+) (\d+) (\d+)\s*$", re.MULTILINE)
+
+
+def _fit_print_gpu_bytes(binary: str, model_path: str, context: int) -> int | None:
+    try:
+        proc = subprocess.run(
+            [binary, "fit-params", "--model", model_path, "--ctx-size", str(context), "--fit-print", "on"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    used = sum(
+        sum(int(v) for v in amounts) for device, *amounts in _FIT_PRINT_RE.findall(proc.stdout) if device != "Host"
+    )
+    return used * 1024 * 1024 or None
+
+
+def measured_gpu_need(binary: str, model_path: str, model_context: int) -> Callable[[int], int] | None:
+    """GPU bytes by context for a downloaded model, from two llama measurements (context memory grows evenly)."""
+    low, high = min(4096, model_context), min(32_768, model_context)
+    at_low = _fit_print_gpu_bytes(binary, model_path, low)
+    at_high = _fit_print_gpu_bytes(binary, model_path, high) if high > low else at_low
+    if not at_low or not at_high:
+        return None
+    per_token = (at_high - at_low) / (high - low) if high > low else 0.0
+    return lambda context: int(at_low + per_token * (context - low))
+
+
+# Below four bits answers get noticeably worse, so a smaller version is offered but never suggested.
+_LOW_BITS_RE = re.compile(r"Q[1-3]_")
+_UNCOMPRESSED = frozenset({"F32", "F16", "BF16"})
+# Room for the conversation beside the model on the GPU.
+_CONVERSATION_BYTES = 2 * 1024**3
+
+
+def recommended_precision(variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None) -> str | None:
+    """The version to try first: the closest to the original that stays quick here (from JARVISv7)."""
+    usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds"]
+    if runtime_id == "llama-cuda" and gpu_total_bytes:
+        # 1 GiB for Windows and 1 GiB llama serve keeps free.
+        room = gpu_total_bytes - 2 * 1024**3 - _CONVERSATION_BYTES
+        on_gpu = [
+            v for v in usual
+            if v["modelBytes"] <= room
+            and v["precision"] not in _UNCOMPRESSED
+            and not _LOW_BITS_RE.search(v["precision"])
+        ]
+        if on_gpu:
+            return max(on_gpu, key=lambda v: v["modelBytes"])["precision"]
+    names = [v["precision"] for v in usual]
+    order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
+    if runtime_id == "geniex":
+        order = ("Q4_0", *order)
+    for name in order:
+        if name in names:
+            return name
+    by_size = sorted(usual, key=lambda v: v["modelBytes"])
+    return next((v["precision"] for v in by_size if not _LOW_BITS_RE.search(v["precision"])), names[0] if names else None)
+
+
 def _coding_fit(
     mem_fit: dict[str, object],
     model_context_length: int | None,
@@ -797,6 +869,7 @@ def analyze_hf_siblings(
     param_billions: float | None = None,
     model_shape: dict[str, int] | None = None,
     model_context_length: int | None = None,
+    measured: dict[str, Callable[[int], int]] | None = None,
 ) -> dict[str, object]:
     """Group GGUF files (including split shards and projectors) and score quant fit."""
     projectors: list[dict[str, object]] = []
@@ -858,7 +931,10 @@ def analyze_hf_siblings(
             # into the 1 GiB it keeps free.
             gpu_total = (nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
             weights = model_bytes if runtime_id == "llama-cuda" else total_download_bytes
-            def fit_at(context: int, size: int = weights, q: str = quant, mb: int = model_bytes) -> dict[str, object]:
+            need_at = (measured or {}).get(quant)
+            def fit_at(
+                context: int, size: int = weights, q: str = quant, mb: int = model_bytes, need=need_at
+            ) -> dict[str, object]:
                 return estimate_llama_fit(
                     size,
                     runtime_id=runtime_id,
@@ -874,6 +950,7 @@ def analyze_hf_siblings(
                     model_shape=model_shape,
                     # Embedding share applies to the weights only, not the vision projector.
                     param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
+                    measured_need_bytes=need(context) if need else None,
                 )
 
             if runtime_id == "llama-cuda":
@@ -914,6 +991,7 @@ def analyze_hf_siblings(
                 "compatibility": compat,
                 "memoryFit": mem_fit,
                 "codingFit": coding_fit,
+                "measured": bool(measured and quant in measured),
             }
         )
 
@@ -925,7 +1003,33 @@ def analyze_hf_siblings(
             v["totalBytes"],
         )
     )
+    best = recommended_precision(
+        variants, runtime_id=runtime_id, gpu_total_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
+    )
+    for variant in variants:
+        variant["recommended"] = variant["precision"] == best
     return {"projectors": projectors, "bestProjector": best_projector, "variants": variants}
+
+def _measure_downloaded(
+    repo_id: str, siblings: list[dict[str, object]], env_report: dict[str, object] | None, model_context: object
+) -> dict[str, Callable[[int], int]]:
+    """llama's own memory figures for the versions of this repository already on this PC."""
+    from app.environment import find_llama_binary
+    from app.runtimes.llamacpp_store import inspect_hf_cache_entry
+
+    binary = find_llama_binary()
+    if not binary or not isinstance(model_context, int) or model_context <= 0:
+        return {}
+    names = (str(s.get("rfilename") or "") for s in siblings if isinstance(s, dict))
+    quants = {_detect_quant_tag(n) for n in names if n.lower().endswith(".gguf") and not is_draft_gguf(n)}
+    measured: dict[str, Callable[[int], int]] = {}
+    for quant in quants:
+        entry = inspect_hf_cache_entry(f"{repo_id}:{quant}")
+        need = measured_gpu_need(str(binary), str(entry["entryPath"]), model_context) if entry else None
+        if need:
+            measured[quant] = need
+    return measured
+
 
 def inspect_hf_repo(
     repo_id: str,
@@ -952,6 +1056,10 @@ def inspect_hf_repo(
     model_shape = fetch_model_shape(clean_repo, data.get("cardData")) if runtime_id == "llama-cuda" else None
     gguf_ctx = gguf_info.get("context_length")
     mem = get_memory_info()
+    measured = (
+        _measure_downloaded(clean_repo, siblings, env_report, gguf_ctx)
+        if runtime_id == "llama-cuda" else {}
+    )
     analyzed = analyze_hf_siblings(
         siblings,
         avail_bytes=mem["availBytes"],
@@ -963,6 +1071,7 @@ def inspect_hf_repo(
         param_billions=param_b,
         model_shape=model_shape,
         model_context_length=int(gguf_ctx) if isinstance(gguf_ctx, int) and gguf_ctx > 0 else None,
+        measured=measured,
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")

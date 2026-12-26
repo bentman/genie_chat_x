@@ -38,7 +38,9 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   const messagesEl = document.getElementById('messages');
   const jumpBottomBtn = document.getElementById('jumpBottomBtn');
   const emptyStateEl = document.getElementById('emptyState');
-  const emptySubtitle = document.getElementById('emptySubtitle');
+  const emptyReady = document.getElementById('emptyReady');
+  const emptyNoModel = document.getElementById('emptyNoModel');
+  const getModelBtn = document.getElementById('getModelBtn');
   const noticeBanner = document.getElementById('noticeBanner');
   const noticeText = document.getElementById('noticeText');
   const noticeActionBtn = document.getElementById('noticeActionBtn');
@@ -223,6 +225,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     badgeClass,
     applyModelThinkState,
     openProfileEditor,
+    populateProfileFormFromResolved,
     renderInstalledTable,
     loadAihubList,
     inspectHfRepo,
@@ -654,16 +657,38 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     updateContextMeter();
   }
 
+  const icon = (d) => `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+  const RENAME_ICON = icon('M11 2.5l2.5 2.5L6 12.5l-3.3.8.8-3.3zM9.5 4l2.5 2.5');
+  const DELETE_ICON = icon('M2.5 4.5h11M6 4V2.5h4V4M4 4.5l.6 9h6.8l.6-9M6.6 7v4M9.4 7v4');
+
+  function dateGroup(updatedAt, midnight) {
+    if (!updatedAt || updatedAt >= midnight) return 'Today';
+    if (updatedAt >= midnight - 86400) return 'Yesterday';
+    if (updatedAt >= midnight - 6 * 86400) return 'Past week';
+    return 'Older';
+  }
+
   function renderConversations() {
     convList.innerHTML = '';
     const filter = (convSearchInput?.value || '').trim().toLowerCase();
+    const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+    let lastGroup = '';
     for (const c of conversations) {
       if (filter && !(c.title || 'New Chat').toLowerCase().includes(filter)) continue;
+      const group = dateGroup(Number(c.updatedAt) || 0, midnight);
+      if (group !== lastGroup) {
+        const heading = document.createElement('h2');
+        heading.className = 'conv-group';
+        heading.textContent = group;
+        convList.appendChild(heading);
+        lastGroup = group;
+      }
       const row = document.createElement('div');
       row.className = `conv-item${c.id === activeConvId ? ' active' : ''}`;
       row.addEventListener('click', () => { void selectConversation(c.id); });
 
-      const title = document.createElement('span');
+      const title = document.createElement('button');
+      title.type = 'button';
       title.className = 'conv-title';
       title.textContent = c.title || 'New Chat';
       title.title = c.title || 'New Chat';
@@ -674,7 +699,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       const renameBtn = document.createElement('button');
       renameBtn.type = 'button';
       renameBtn.title = 'Rename';
-      renameBtn.textContent = '✎';
+      renameBtn.setAttribute('aria-label', 'Rename');
+      renameBtn.innerHTML = RENAME_ICON;
       renameBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         const next = window.prompt('Rename conversation:', c.title || 'New Chat');
@@ -690,7 +716,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.title = 'Delete';
-      delBtn.textContent = '🗑';
+      delBtn.setAttribute('aria-label', 'Delete');
+      delBtn.innerHTML = DELETE_ICON;
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (!window.confirm(`Delete "${c.title || 'New Chat'}"?`)) return;
@@ -961,18 +988,16 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     }
 
     if (isGeniex) {
-      installedHeading.textContent = 'Installed Models — Qualcomm GenieX';
+      installedHeading.textContent = 'Installed models (Qualcomm GenieX)';
       localImportHint.textContent = 'Copy a local model folder or .zip into GenieX.';
       localSubmitBtn.textContent = 'Import Copy';
-      emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
-      promptInput.placeholder = 'Message GenieX, paste screenshot, or drop file…';
+      promptInput.placeholder = 'Message GenieX, paste a screenshot, or drop a file';
       quitAppBtn.title = 'Stop app and any owned GenieX server';
     } else {
-      installedHeading.textContent = `Installed Models — ${status.runtimeLabel || 'llama.cpp'}`;
+      installedHeading.textContent = `Installed models (${status.runtimeLabel || 'llama.cpp'})`;
       localImportHint.textContent = 'Link an existing .gguf file or folder in place (no copy; removing never deletes your files).';
       localSubmitBtn.textContent = 'Link Local GGUF';
-      emptySubtitle.textContent = 'Ask a question, drop a file or image, or turn on Web Search.';
-      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'}, paste screenshot, or drop file…`;
+      promptInput.placeholder = `Message ${status.runtimeLabel || 'llama.cpp'}, paste a screenshot, or drop a file`;
       quitAppBtn.title = 'Stop app and any owned llama serve process';
     }
   }
@@ -1043,6 +1068,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         startGeniexBtn.classList.add('hidden');
       }
 
+      statusText.title = statusText.textContent;
+
       const statParts = [];
       if (status.gpu && status.activeRuntime === 'llama-cuda') {
         const vTotal = formatGiB(status.gpu.totalVramBytes);
@@ -1105,6 +1132,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         }
         modelSelect.disabled = false;
       }
+      emptyReady.classList.toggle('hidden', choices.length === 0);
+      emptyNoModel.classList.toggle('hidden', choices.length > 0);
       applyModelThinkState(modelSelect.value);
       updateContextMeter();
     } catch (err) {
@@ -1200,6 +1229,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     searchTestForm,
     searchTestQuery,
     searchTestOutput,
+    privacyLine: document.getElementById('privacyLine'),
   });
   const { loadSearchConfig } = searchUi;
 
@@ -1437,8 +1467,20 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
             flashAttn: strOrNull(profFlashAttn),
             kvCacheTypeK: strOrNull(profKvK),
             kvCacheTypeV: strOrNull(profKvV),
+            drafter: strOrNull(document.getElementById('profDrafter')),
+            parallel: numOrNull(document.getElementById('profParallel')),
+            cacheRam: numOrNull(document.getElementById('profCacheRam')),
+            cpuShare: numOrNull(document.getElementById('profCpuShare')),
+            idleSleep: numOrNull(document.getElementById('profIdleSleep')),
+            extraOptions: strOrNull(document.getElementById('profExtraOptions')),
           },
     };
+    const risky = /^\s*--(tools|agent|mcp-|ui-mcp|webui-mcp)/m.test(patch.llama.extraOptions || '');
+    if (risky && !window.confirm('These options let the model run commands, read and change files, or reach other programs on this PC. Save them?')) {
+      profileSaveStatus.textContent = 'Not saved.';
+      saveProfileBtn.disabled = false;
+      return;
+    }
     try {
       await apiJson('/api/profiles', {
         method: 'POST',
@@ -1508,7 +1550,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     localStorage.setItem(THINK_KEY, String(thinkToggle.checked));
   });
 
-  newChatBtn.addEventListener('click', () => void createNewChat());
+  newChatBtn.addEventListener('click', () => void createNewChat().then(() => promptInput.focus()));
+  getModelBtn.addEventListener('click', () => switchTab('models'));
   if (localStorage.getItem(SIDEBAR_KEY) === 'true') {
     sidebar.classList.add('collapsed');
   }
@@ -1629,6 +1672,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   for (const btn of document.querySelectorAll('.starter-btn')) {
     btn.addEventListener('click', () => {
       promptInput.value = btn.dataset.prompt || '';
+      promptInput.dispatchEvent(new Event('input'));
       promptInput.focus();
     });
   }

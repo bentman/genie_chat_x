@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -17,7 +18,52 @@ MAX_TOKENS_SETTING = 16_777_216
 PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "think", "llama")
 SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
 THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
-LLAMA_KEYS = ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV")
+LLAMA_KEYS = (
+    "gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter",
+    "parallel", "cacheRam", "cpuShare", "idleSleep", "extraOptions",
+)
+# Profile key -> (llama option, whole number, lowest, highest).
+LLAMA_SERVER_KEYS = {
+    "parallel": ("parallel", True, 1, 64),
+    "cacheRam": ("cache-ram", True, -1, 1_048_576),
+    "cpuShare": ("moe-cache-cpu-share", False, 0.0, 1.0),
+    "idleSleep": ("sleep-idle-seconds", True, 1, 86_400),
+}
+# The app decides where the server listens, which model it serves, who may call it and where it logs.
+_APP_OPTIONS = frozenset({
+    "host", "port", "reuse-port", "path", "api-prefix", "api-key", "api-key-file", "ssl-key-file", "ssl-cert-file",
+    "cors-origins", "cors-methods", "cors-headers", "cors-credentials", "offline",
+    "model", "m", "model-url", "mu", "docker-repo", "dr", "hf", "hfr", "hf-repo", "hff", "hf-file", "hft", "hf-token",
+    "a", "alias", "tags", "models-preset", "models-dir", "models-max", "models-autoload", "load-on-startup",
+    "stop-timeout", "dedup-cache-models", "log-file", "log-disable",
+})
+# Options that let the model act on this PC or reach other programs.
+RISKY_OPTIONS = frozenset({
+    "tools", "tools-runtime", "agent", "mcp-servers-config", "mcp-servers-json",
+    "ui-mcp-proxy", "webui-mcp-proxy", "ui-mcp-proxy-allow-private-urls",
+})
+_OPTION_LINE = re.compile(r"^--([a-z0-9][a-z0-9-]+)(?:[ =]\s*(.*))?$")
+
+
+def parse_extra_options(text: str) -> list[tuple[str, str]]:
+    """(name, value) for each `--name value` line of the extra llama options box."""
+    options: list[tuple[str, str]] = []
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = _OPTION_LINE.match(line)
+        if not match:
+            raise ValueError(f"Write one option per line in its long form, like '--threads 8'. Not understood: {line}")
+        name, value = match.group(1), (match.group(2) or "").strip()
+        if name in _APP_OPTIONS or name.removeprefix("no-") in _APP_OPTIONS:
+            raise ValueError(f"--{name} is set by the app and cannot be changed here.")
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if " #" in value or " ;" in value or value.startswith(("#", ";")):
+            raise ValueError(f"--{name}: llama cannot read a value containing ' #' or ' ;'.")
+        options.append((name, value or "true"))
+    return options
 
 _SAMPLER_BOUNDS: dict[str, tuple[type[int | float], float, float]] = {
     "temperature": (float, 0.0, 2.0),
@@ -189,6 +235,28 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                 for lkey, lval in val.items():
                     if lkey not in LLAMA_KEYS:
                         raise ValueError(f"Unsupported llama field '{lkey}'.")
+                    if lkey == "drafter":
+                        if lval not in (None, "auto", "off", "built-in"):
+                            from app.api.drafters import ModelActionError, parse_id
+
+                            try:
+                                parse_id(str(lval))
+                            except ModelActionError as exc:
+                                raise ValueError(str(exc)) from exc
+                        l_clean["drafter"] = None if lval == "auto" else lval
+                        continue
+                    if lkey in LLAMA_SERVER_KEYS:
+                        _, whole, low, high = LLAMA_SERVER_KEYS[lkey]
+                        l_clean[lkey] = None if lval is None else _validate_num_bound(
+                            f"llama.{lkey}", lval, is_int=whole, low=low, high=high
+                        )
+                        continue
+                    if lkey == "extraOptions":
+                        if lval is not None and (not isinstance(lval, str) or len(lval) > 2000):
+                            raise ValueError("llama.extraOptions must be text of at most 2000 characters.")
+                        parse_extra_options(lval or "")
+                        l_clean[lkey] = (lval or "").strip() or None
+                        continue
                     if lkey == "gpuLayers":
                         l_clean["gpuLayers"] = _validate_num_bound("llama.gpuLayers", lval, is_int=True, low=0, high=999)
                     elif lkey == "flashAttn":

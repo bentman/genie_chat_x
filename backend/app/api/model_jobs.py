@@ -307,6 +307,38 @@ class PullJobManager:
         thread.start()
         return dict(job)
 
+    def start_drafter_pull(
+        self,
+        *,
+        repo: str,
+        file: str,
+        binary: str,
+        cache_dir: Path | None = None,
+        use_cache_env: bool = False,
+        expected_bytes: int = 0,
+    ) -> dict[str, object]:
+        """Pull one drafter file with `llama download`."""
+        cmd = [*llama_download_command_prefix(binary), "-hf", repo, "--hf-file", file, "--no-mmproj"]
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            "id": job_id,
+            "target": f"{repo}/{file}",
+            "hub": "hf",
+            "status": "running",
+            "percent": 0,
+            "message": f"Starting download of drafter {file}…",
+            "error": None,
+            "createdAt": time.time(),
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+        threading.Thread(
+            target=self._run_llama_job,
+            args=(job_id, cmd, repo, "drafter", binary, cache_dir, use_cache_env, int(expected_bytes or 0), file),
+            daemon=True,
+        ).start()
+        return dict(job)
+
     def _run_llama_job(
         self,
         job_id: str,
@@ -317,7 +349,9 @@ class PullJobManager:
         cache_dir: Path | None,
         use_cache_env: bool,
         expected_bytes: int = 0,
+        drafter_file: str | None = None,
     ) -> None:
+        from app.api.drafters import installed_path
         from app.runtimes.llamacpp_adapter import list_hf_cached_models
 
         stop_poll = threading.Event()
@@ -354,6 +388,11 @@ class PullJobManager:
                         msg = f"Downloading {repo_name}:{expected_prec} ({downloaded / (1024**3):.2f} GiB)"
                     self._update(job_id, percent=pct, message=msg)
 
+            ref = repo_dir / "refs" / "main"
+            model_ref = ref.read_text(encoding="utf-8") if drafter_file and ref.is_file() else None
+            if model_ref and not any((repo_dir / "snapshots" / model_ref.strip()).rglob("*.gguf")):
+                model_ref = None
+
             poll_thread = threading.Thread(target=_poll_progress, daemon=True)
             poll_thread.start()
             try:
@@ -361,6 +400,16 @@ class PullJobManager:
             finally:
                 stop_poll.set()
                 poll_thread.join(timeout=1.0)
+                # A newer revision holding only the drafter must not take the place of the model's.
+                if model_ref:
+                    ref.write_text(model_ref, encoding="utf-8")
+
+            if drafter_file:
+                if installed_path(root, repo_name, drafter_file) is None:
+                    self._update(job_id, status="failed", error="The drafter file was not found after the download.")
+                else:
+                    self._update(job_id, status="completed", percent=100, message=f"Ready: {drafter_file}")
+                return
 
             installed = list_hf_cached_models(
                 binary,

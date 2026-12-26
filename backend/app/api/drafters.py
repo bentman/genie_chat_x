@@ -1,0 +1,233 @@
+"""Drafters: small helper models that guess ahead so one particular model answers faster.
+
+Ported from JARVISv7 (`models/drafters.py`, `services/model_hub.py`).
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from app.api.model_catalog import _hf_get_json
+from app.api.model_support import ModelActionError
+
+BUILT_IN = "built-in"
+AUTO = "auto"
+OFF = "off"
+
+_MIB = 1024**2
+# Fastest first: (label, file name, llama spec-type, tokens guessed at once, GPU memory beside the file).
+_METHODS = (
+    ("LiLiCorr", re.compile(r"lilicorr", re.IGNORECASE), "draft-lilicorr", 7, 1024 * _MIB),
+    ("DFlash2", re.compile(r"dflash2", re.IGNORECASE), "draft-dflash2", 7, 1024 * _MIB),
+    ("DSpark", re.compile(r"dspark", re.IGNORECASE), "draft-dspark", 7, 1024 * _MIB),
+    ("DFlash", re.compile(r"dflash", re.IGNORECASE), "draft-dflash", 15, 1024 * _MIB),
+    ("MTP", re.compile(r"(?:^|[-_.])mtp(?=[-_.]|$)", re.IGNORECASE), "draft-mtp", 2, 256 * _MIB),
+)
+_SOURCES = ("model", "reviewed", BUILT_IN, "declared", "base")
+_AUTOMATIC = frozenset({"model", "reviewed", BUILT_IN})
+# Drafters checked against their publisher's instructions: model -> (repository, file, bytes, tokens).
+_REVIEWED = {
+    "qwen3-4b": ("oneiron-dev/Qwen3-4B-DFlash2-GGUF", "qwen3-4b-dflash2-v2-swa-Q4_0-mix-d2t98k-Q4_0.gguf", 552_000_000, 11),
+    "qwen3-8b": ("oneiron-dev/Qwen3-8B-DFlash2-GGUF", "qwen3-8b-dflash2-Q4_K_M.gguf", 693_000_000, 15),
+    "qwen3.5-4b": ("magnitudedev/Qwen3.5-4B-DFlash-GGUF", "Qwen3.5-4B-DFlash-Q8_0.gguf", 685_000_000, 15),
+    "qwen3.5-9b": ("oneiron-dev/Qwen3.5-9B-DFlash-GGUF", "qwen3.5-9b-zlab-dflash-Q4_0-raw-d2t98k-Q4_0.gguf", 965_000_000, 7),
+}
+_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+_FILE_RE = re.compile(r"^(?:[\w.+-]+/)*[\w.+-]+\.gguf$", re.IGNORECASE)
+
+
+def parse_id(drafter_id: str) -> tuple[str, str]:
+    """(repository, file) of a drafter id; refuses anything that could leave the model cache."""
+    parts = str(drafter_id or "").split("/", 2)
+    repo, file = "/".join(parts[:2]), parts[2] if len(parts) == 3 else ""
+    if ".." in drafter_id or not _REPO_RE.match(repo) or not _FILE_RE.match(file):
+        raise ModelActionError("That is not a drafter file.")
+    return repo, file
+
+
+def method_of(file: str) -> tuple[str, str, int, int] | None:
+    """(label, spec-type, tokens, working bytes) from a drafter's file name."""
+    stem = Path(file).stem
+    for label, pattern, option, tokens, working in _METHODS:
+        if pattern.search(stem):
+            return label, option, tokens, working
+    return None
+
+
+def _repo_dir(cache_dir: Path, repo: str) -> Path:
+    return cache_dir / f"models--{repo.replace('/', '--')}"
+
+
+def installed_path(cache_dir: Path, repo: str, file: str) -> Path | None:
+    for path in sorted(_repo_dir(cache_dir, repo).glob("snapshots/*")):
+        if (path / file).is_file():
+            return path / file
+    return None
+
+
+def make(cache_dir: Path, repo: str, file: str, size: int, source: str) -> dict[str, Any] | None:
+    method = method_of(file)
+    if method is None:
+        return None
+    label, option, tokens, working = method
+    path = installed_path(cache_dir, repo, file)
+    size = path.stat().st_size if path else int(size or 0)
+    return {
+        "id": f"{repo}/{file}", "repo": repo, "file": file, "method": label, "specType": option,
+        "draftMax": tokens, "sizeBytes": size, "memoryBytes": size + working, "source": source,
+        "path": str(path) if path else None, "installed": path is not None,
+        "automatic": source in _AUTOMATIC,
+    }
+
+
+def _stem(repo: str) -> str:
+    return re.sub(r"-gguf$", "", repo.rsplit("/", 1)[-1], flags=re.IGNORECASE).casefold()
+
+
+def ranked(drafters: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+    """One drafter of each method from each repository, in the order they should be tried."""
+    labels = [m[0] for m in _METHODS]
+    ordered = sorted(
+        (d for d in drafters if d),
+        key=lambda d: (_SOURCES.index(d["source"]), labels.index(d["method"]), not d["installed"], d["sizeBytes"]),
+    )
+    kept: dict[tuple[str, str], dict[str, Any]] = {}
+    for drafter in ordered:
+        kept.setdefault((drafter["repo"].casefold(), drafter["method"]), drafter)
+    return list(kept.values())
+
+
+def downloaded(cache_dir: Path) -> list[dict[str, Any]]:
+    """Every drafter file in the model cache."""
+    from app.runtimes.llamacpp_store import is_drafter_file
+
+    found: dict[str, dict[str, Any]] = {}
+    for repo_dir in sorted(cache_dir.glob("models--*")):
+        repo = repo_dir.name[len("models--"):].replace("--", "/", 1)
+        for snapshot in sorted(repo_dir.glob("snapshots/*")):
+            for path in sorted(snapshot.rglob("*.gguf")):
+                if "mmproj" in path.name.lower() or not path.is_file() or not is_drafter_file(path):
+                    continue
+                file = path.relative_to(snapshot).as_posix()
+                item = make(cache_dir, repo, file, 0, "base")
+                if item:
+                    found[item["id"]] = item
+    return list(found.values())
+
+
+def known(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
+    """The drafters for a model that this computer knows of without asking Hugging Face, best first."""
+    name = str(entry.get("name") or "").split(":")[0]
+    stem = _stem(name)
+    found: list[dict[str, Any] | None] = []
+    for item in downloaded(cache_dir):
+        if item["repo"].casefold() == name.casefold():
+            found.append(make(cache_dir, item["repo"], item["file"], 0, "model"))
+        # A drafter repository is named after its model: <model>-<method>-GGUF.
+        elif re.match(rf"{re.escape(stem)}-(?:dflash\d*|dspark\d*|eagle-?3|lilicorr|mtp|draft)", _stem(item["repo"])):
+            found.append(item)
+    if stem in _REVIEWED:
+        repo, file, size, tokens = _REVIEWED[stem]
+        item = make(cache_dir, repo, file, size, "reviewed")
+        if item:
+            found = [d for d in found if not d or d["id"] != item["id"]]
+            found.append({**item, "draftMax": tokens})
+    if (entry.get("ggufMeta") or {}).get("draftLayers"):
+        found.append({
+            "id": BUILT_IN, "repo": "", "file": "", "method": "MTP", "specType": "draft-mtp", "draftMax": 2,
+            "sizeBytes": 0, "memoryBytes": 256 * _MIB, "source": BUILT_IN, "path": None,
+            "installed": True, "automatic": True,
+        })
+    return ranked(found)
+
+
+def selected(entry: dict[str, Any], cache_dir: Path, choice: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    """The drafter to serve with: the chosen one, else the best automatic one downloaded. With a note."""
+    if choice == OFF:
+        return None, None
+    found = known(entry, cache_dir)
+    if choice in (None, "", AUTO):
+        return next((d for d in found if d["installed"] and d["automatic"]), None), None
+    drafter = next((d for d in found if d["id"] == choice), None)
+    if drafter is None and choice != BUILT_IN:
+        repo, file = parse_id(choice)
+        drafter = make(cache_dir, repo, file, 0, "declared")
+    if drafter and drafter["installed"]:
+        return drafter, None
+    return None, "The chosen drafter is not downloaded, so replies run without it."
+
+
+def _gguf_sizes(repo: str) -> tuple[dict[str, int], dict[str, Any]]:
+    info = _hf_get_json(f"https://huggingface.co/api/models/{urllib.parse.quote(repo)}?blobs=true")
+    info = info if isinstance(info, dict) else {}
+    sizes = {
+        str(s.get("rfilename")): int(s.get("size") or 0)
+        for s in info.get("siblings") or []
+        if isinstance(s, dict) and str(s.get("rfilename") or "").lower().endswith(".gguf")
+    }
+    return sizes, info
+
+
+def search(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
+    """Ask Hugging Face for drafters as well. Only repository names are sent."""
+    repo = str(entry.get("name") or "").split(":")[0]
+    found: list[dict[str, Any] | None] = list(known(entry, cache_dir))
+    if entry.get("source") != "hf_cache" or not _REPO_RE.match(repo):
+        return ranked(found)
+    sizes, info = _gguf_sizes(repo)
+    found += [make(cache_dir, repo, f, n, "model") for f, n in sizes.items() if _is_drafter_name(f)]
+
+    base = (info.get("cardData") or {}).get("base_model")
+    target = str((base[0] if isinstance(base, list) and base else base) or "") or re.sub(r"-gguf$", "", repo, flags=re.I)
+    exact = _stem(repo) in {_stem(target), target.replace("/", "_").casefold()}
+    query = urllib.parse.urlencode(
+        [("filter", f"base_model:drafter:{target}"), ("filter", "gguf"), ("sort", "downloads"),
+         ("expand[]", "tags"), ("limit", "6")]
+    )
+    declared = _hf_get_json(f"https://huggingface.co/api/models?{query}")
+    for item in declared if isinstance(declared, list) else []:
+        other = str(item.get("id") or "")
+        if not _REPO_RE.match(other) or "superseded" in (item.get("tags") or []):
+            continue
+        files, _ = _gguf_sizes(other)
+        found += [make(cache_dir, other, f, n, "declared" if exact else "base") for f, n in files.items()]
+    # What is on this computer keeps its place; the same file found again is not listed twice.
+    unique: dict[str, dict[str, Any]] = {}
+    for drafter in sorted((d for d in found if d), key=lambda d: _SOURCES.index(d["source"])):
+        unique.setdefault(drafter["id"], drafter)
+    return ranked(list(unique.values()))
+
+
+def _is_drafter_name(file: str) -> bool:
+    from app.api.model_catalog import is_draft_gguf
+
+    return "mmproj" not in file.lower() and is_draft_gguf(file)
+
+
+def remove(cache_dir: Path, drafter_id: str) -> None:
+    """Delete one downloaded drafter; its folder goes too when nothing else is in it."""
+    from app.runtimes.llamacpp_store import is_drafter_file
+
+    repo, file = parse_id(drafter_id)
+    path = installed_path(cache_dir, repo, file)
+    repo_dir = _repo_dir(cache_dir, repo)
+    if path is None or not is_drafter_file(path):
+        raise ModelActionError("That drafter is not downloaded.")
+    others = [p for p in repo_dir.glob("snapshots/*/**/*.gguf") if p.is_file() and p.relative_to(repo_dir).parts[2:] != Path(file).parts]
+    try:
+        if not others:
+            shutil.rmtree(repo_dir)
+            return
+        for snapshot in repo_dir.glob("snapshots/*"):
+            target = snapshot / file
+            if target.is_symlink():
+                blob = target.resolve()
+                if blob.is_relative_to((repo_dir / "blobs").resolve()):
+                    blob.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+    except OSError as exc:
+        raise ModelActionError(f"Could not delete the drafter; stop the model and try again: {exc}") from exc

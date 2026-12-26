@@ -13,6 +13,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from app.api import drafters
 from app.api.chat import (
     ChatProxyError,
     ConversationStore,
@@ -432,6 +433,32 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
+            if path == "/api/server/log":
+                active = services.runtimes.get_active()
+                lines = active.server_log() if isinstance(active, LlamaCppAdapter) else []
+                self._send_json(HTTPStatus.OK, {"lines": lines})
+                return
+
+            if path == "/api/drafters":
+                active = services.runtimes.get_active()
+                model = (qs.get("model") or [""])[0]
+                if not isinstance(active, LlamaCppAdapter):
+                    self._send_json(HTTPStatus.OK, {"supported": False, "drafters": []})
+                    return
+                try:
+                    if not model:
+                        found = drafters.downloaded(active.hf_cache_dir)
+                    else:
+                        entry = active._lookup_entry(model)
+                        if not entry:
+                            raise ModelActionError("Model not found.")
+                        lookup = drafters.search if (qs.get("search") or [""])[0] == "1" else drafters.known
+                        found = lookup(entry, active.hf_cache_dir)
+                    self._send_json(HTTPStatus.OK, {"supported": True, "drafters": found})
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path.startswith("/api/models/jobs/"):
                 job_id = path.removeprefix("/api/models/jobs/")
                 job = services.pulls.get_job(job_id)
@@ -703,6 +730,37 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         model_hub=hub,
                         local_path=str(body.get("localPath") or "") or None,
                         model_type=str(body.get("modelType") or "") or None,
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, job)
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path in ("/api/drafters/download", "/api/drafters/remove"):
+                body = self._read_json_body(max_bytes=4_096)
+                if body is None:
+                    return
+                active = services.runtimes.get_active()
+                try:
+                    if not isinstance(active, LlamaCppAdapter):
+                        raise ModelActionError("Drafters are used with llama.cpp only.")
+                    drafter_id = str(body.get("id") or "")
+                    repo, file = drafters.parse_id(drafter_id)
+                    if path == "/api/drafters/remove":
+                        active.stop_if_drafting_with(drafter_id)
+                        drafters.remove(active.hf_cache_dir, drafter_id)
+                        self._send_json(HTTPStatus.OK, {"removed": drafter_id})
+                        return
+                    binary = active._resolve_binary(services.environment)
+                    if not binary:
+                        raise ModelActionError("llama.exe not found.")
+                    job = services.pulls.start_drafter_pull(
+                        repo=repo,
+                        file=file,
+                        binary=binary,
+                        cache_dir=active.hf_cache_dir,
+                        use_cache_env=active._custom_hf_cache_dir is not None,
+                        expected_bytes=int(body.get("sizeBytes") or 0),
                     )
                     self._send_json(HTTPStatus.ACCEPTED, job)
                 except ModelActionError as exc:

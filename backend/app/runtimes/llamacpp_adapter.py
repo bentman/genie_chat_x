@@ -15,6 +15,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from app.api import drafters
 from app.api.chat import compute_prompt_char_budget
 from app.api.geniex import get_disk_info, get_memory_info
 from app.api.models import (
@@ -30,6 +31,7 @@ from app.environment import (
     llama_server_command_prefix,
 )
 from app.runtimes.base import RuntimeAdapter, RuntimeCapabilities, validate_loopback_base_url
+from app.runtimes.profiles import LLAMA_SERVER_KEYS, RISKY_OPTIONS, parse_extra_options
 from app.runtimes.llamacpp_store import (
     GgufModelStore,
     inspect_hf_cache_entry,
@@ -42,6 +44,26 @@ from app.runtimes.llamacpp_store import (
 DEFAULT_LLAMA_HOST = os.environ.get("LLAMA_SERVER_HOST", "127.0.0.1:18182")
 DEFAULT_LLAMA_BASE_URL = f"http://{DEFAULT_LLAMA_HOST}"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# The model's name on the app's own server. A section named after the model would be rewritten
+# by llama (UD-Q4_K_S is listed as Q4_K_S), and it refuses such a name as an alias.
+_PRESET_SECTION = "genie-chat-x"
+
+
+def _profile_options(profile: dict[str, Any] | None) -> dict[str, Any]:
+    """Preset entries for the server settings and extra options saved in a profile."""
+    llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+    options: dict[str, Any] = {
+        option: llama_cfg[key] for key, (option, *_) in LLAMA_SERVER_KEYS.items() if llama_cfg.get(key) is not None
+    }
+    if "parallel" in options:
+        # One shared pool, so asking for more replies at once does not divide the conversation length.
+        options["kv-unified"] = "true"
+    options.update(parse_extra_options(llama_cfg.get("extraOptions") or ""))
+    return options
+
+
+def _cuts_preset_value(text: str) -> bool:
+    return " #" in text or " ;" in text
 
 
 class LlamaCppAdapter(RuntimeAdapter):
@@ -70,7 +92,7 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
-        self._stderr_tail: deque[str] = deque(maxlen=40)
+        self._stderr_tail: deque[str] = deque(maxlen=200)
         self._loaded_model: str | None = None
         self._active_ctx_len: int | None = None
         self._loaded_launch_signature: tuple[Any, ...] | None = None
@@ -86,6 +108,10 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._supports_kv_type_k: bool | None = None
         self._supports_kv_type_v: bool | None = None
         self._supports_no_kv_offload: bool | None = None
+        self._supports_moe_cache_fit: bool | None = None
+        self._help_text = ""
+        self._loaded_drafter: str | None = None
+        self._drafter_note: str | None = None
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -158,6 +184,8 @@ class LlamaCppAdapter(RuntimeAdapter):
                     str(item["id"])
                     for item in payload.get("data", [])
                     if isinstance(item, dict) and item.get("id")
+                    # A server that lists every downloaded model says which of them are loaded.
+                    and (not isinstance(item.get("status"), dict) or item["status"].get("value") in ("loaded", "sleeping"))
                 ]
         except (http.client.HTTPException, OSError, TimeoutError, json.JSONDecodeError, ValueError):
             pass
@@ -165,9 +193,20 @@ class LlamaCppAdapter(RuntimeAdapter):
             conn.close()
         return reachable, ready, models
 
+    def _model_state(self, timeout: float = 1.0) -> tuple[str, bool]:
+        """(status, failed) of the model on the app's own server, which answers before the model has loaded."""
+        res = self._http_get_json("/v1/models", timeout=timeout)
+        data = res[1].get("data") if res and isinstance(res[1], dict) else None
+        for item in data if isinstance(data, list) else []:
+            if isinstance(item, dict) and item.get("id") == _PRESET_SECTION and isinstance(item.get("status"), dict):
+                return str(item["status"].get("value") or ""), bool(item["status"].get("failed"))
+        return "", False
+
     def _probe_live_context(self, timeout: float = 0.6) -> int | None:
         """Query `llama serve` /props for the actual allocated KV-cache n_ctx."""
-        res = self._http_get_json("/props", timeout=timeout)
+        # The app's own server needs the model named; a server started by someone else may not.
+        query = f"?model={_PRESET_SECTION}" if self.is_owned_running() else ""
+        res = self._http_get_json(f"/props{query}", timeout=timeout)
         if res is None:
             return None
         status, payload = res
@@ -191,6 +230,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         reachable, ready, external_models = self._probe_health()
         owned = self.is_owned_running()
         external = bool(reachable and not owned)
+        if owned:
+            ready = reachable and self._load_state == "ready"
         gpus = (env_report or {}).get("gpus") or []
         nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
         binary = self._resolve_binary(env_report)
@@ -258,6 +299,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             help_text = proc.stdout or ""
         except (OSError, subprocess.SubprocessError):
             help_text = ""
+        self._help_text = help_text
         if self._supports_reasoning_flag is None:
             self._supports_reasoning_flag = "--reasoning-format" in help_text
         if self._supports_reasoning_budget is None:
@@ -270,6 +312,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             self._supports_kv_type_v = "--cache-type-v" in help_text
         if self._supports_no_kv_offload is None:
             self._supports_no_kv_offload = "--no-kv-offload" in help_text
+        if self._supports_moe_cache_fit is None:
+            self._supports_moe_cache_fit = "--moe-cache-fit" in help_text
 
     def _supports_reasoning_format(self, binary: str) -> bool:
         self._probe_cli_flags(binary)
@@ -345,7 +389,7 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         if flash_to_apply:
             if self._supports_flash_attn:
-                extra.extend(["-fa", flash_to_apply])
+                extra.extend(["--flash-attn", flash_to_apply])
                 flash_eff = flash_to_apply
             else:
                 disclosures.append(
@@ -354,7 +398,7 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         if kv_k_cfg in ("f16", "q8_0"):
             if self._supports_kv_type_k:
-                extra.extend(["-ctk", str(kv_k_cfg)])
+                extra.extend(["--cache-type-k", str(kv_k_cfg)])
                 kv_k_eff = str(kv_k_cfg)
             else:
                 disclosures.append(
@@ -363,7 +407,7 @@ class LlamaCppAdapter(RuntimeAdapter):
 
         if kv_v_to_apply:
             if self._supports_kv_type_v:
-                extra.extend(["-ctv", str(kv_v_to_apply)])
+                extra.extend(["--cache-type-v", str(kv_v_to_apply)])
                 kv_v_eff = str(kv_v_to_apply)
             else:
                 disclosures.append(
@@ -373,7 +417,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         no_kvo_eff = False
         if llama_cfg.get("noKvOffload") is True:
             if self._supports_no_kv_offload:
-                extra.append("-nkvo")
+                extra.append("--no-kv-offload")
                 no_kvo_eff = True
             else:
                 disclosures.append("Installed llama.exe does not support --no-kv-offload; KV cache remains on GPU.")
@@ -408,25 +452,112 @@ class LlamaCppAdapter(RuntimeAdapter):
         threads: int,
         model: str,
         profile: dict[str, Any] | None = None,
-    ) -> list[str]:
-        cmd = llama_server_command_prefix(binary)
+        moe_cache_fit: bool = False,
+        drafter: dict[str, Any] | None = None,
+        gpu_total_bytes: int = 0,
+    ) -> tuple[list[str], str, str | None]:
+        """Return (command, preset file text, folder the preset's file names are relative to).
+
+        `llama serve` given a model on its command line may hand it to a shared background
+        service that outlives the app. A preset file keeps the server a process the app owns.
+        """
+        folder: str | None = None
+        options: dict[str, Any] = {}
         if entry.get("source") == "hf_cache":
-            cmd.extend(["-hf", model, "--offline"])
+            options["hf-repo"] = model
         else:
-            cmd.extend(["-m", str(entry["entryPath"])])
+            files = {"model": Path(str(entry["entryPath"]))}
             mmproj = entry.get("mmprojPath")
             if mmproj and Path(str(mmproj)).is_file():
-                cmd.extend(["--mmproj", str(mmproj)])
-        cmd.extend(["--host", host, "--port", str(port)])
+                files["mmproj"] = Path(str(mmproj))
+            # A preset value ends at " #" or " ;". Folder names with those are left out of the file.
+            if any(_cuts_preset_value(path.as_posix()) for path in files.values()):
+                folder = str(files["model"].parent)
+                if any(_cuts_preset_value(path.name) or str(path.parent) != folder for path in files.values()):
+                    raise ModelActionError("Rename the model file or its folder to remove ' #' and ' ;', then try again.")
+                options.update({key: path.name for key, path in files.items()})
+            else:
+                options.update({key: path.as_posix() for key, path in files.items()})
         # Left unset, llama serve uses the model's own context and fits it and the GPU layers to free memory.
         if ctx_len:
-            cmd.extend(["-c", str(ctx_len)])
+            options["ctx-size"] = ctx_len
         if gpu_layers is not None:
-            cmd.extend(["-ngl", str(gpu_layers)])
-        cmd.extend(["-t", str(threads), "--alias", model])
+            options["gpu-layers"] = gpu_layers
+        options["threads"] = threads
+        if moe_cache_fit and not drafter:
+            options["moe-cache-fit"] = "true"
+        if drafter:
+            options["spec-type"] = drafter["specType"]
+            options["spec-draft-n-max"] = drafter["draftMax"]
+            if drafter["path"]:
+                options["spec-draft-model"] = Path(drafter["path"]).as_posix()
+                options["spec-draft-ngl"] = "all" if self.mode == "cuda" else 0
+            # llama cannot measure a drafter when it fits a model: set its memory aside, and keep it from
+            # shrinking the conversation to its 4K minimum.
+            if not ctx_len:
+                options["fit-ctx"] = min(32768, self._flags_context(entry, 0))
+            if self.mode == "cuda":
+                options["fit-target"] = 1024 + drafter["memoryBytes"] // 1024**2
+            if moe_cache_fit:
+                # llama ignores moe-cache-fit beside a drafter, so the expert cache is sized here.
+                options["cpu-moe"] = "true"
+                options["moe-cache-mib"] = gpu_total_bytes // 3 // 1024**2
         extra, _, _ = self._resolve_launch_flags(binary, self._flags_context(entry, ctx_len), profile)
-        cmd.extend(extra)
-        return cmd
+        flags = iter(extra)
+        for flag in flags:
+            if flag == "--no-kv-offload":
+                options["kv-offload"] = "false"
+            else:
+                options[flag.removeprefix("--")] = next(flags)
+
+        # What the user asked for wins over what the app worked out.
+        options.update(_profile_options(profile))
+
+        preset_path = self.gguf_store.catalog_path.with_name(f"llama-preset-{port}.ini")
+        lines = ["version = 1", "", f"[{_PRESET_SECTION}]"]
+        lines.extend(f"{key} = {value}" for key, value in options.items())
+        lines.append("load-on-startup = true")
+        preset_path.parent.mkdir(parents=True, exist_ok=True)
+        preset_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cmd = llama_server_command_prefix(binary)
+        cmd.extend(["--host", host, "--port", str(port), "--models-preset", str(preset_path)])
+        # llama accepts requests from any web page unless told otherwise.
+        cmd.extend(["--models-max", "1", "--no-models-autoload", "--offline", "--cors-origins", "localhost"])
+        return cmd, "\n".join(lines) + "\n", folder
+
+    def _needs_moe_cache_fit(
+        self, binary: str, entry: dict[str, Any], env_report: dict[str, Any] | None, gpu_layers: int | None
+    ) -> bool:
+        """True for a mixture-of-experts model too big for the GPU, unless the user placed layers themselves."""
+        meta = entry.get("ggufMeta") or {}
+        if self.mode != "cuda" or gpu_layers is not None or not meta.get("expertCount"):
+            return False
+        self._probe_cli_flags(binary)
+        gpus = (env_report or {}).get("gpus") or []
+        total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+        # llama keeps 1 GiB free and Windows uses about another.
+        return bool(self._supports_moe_cache_fit and total and int(entry.get("sizeBytes") or 0) > total - 2 * 1024**3)
+
+    def server_log(self) -> list[str]:
+        """The last lines the app's own server printed."""
+        return list(self._stderr_tail)
+
+    def stop_if_drafting_with(self, drafter_id: str) -> None:
+        if self.is_owned_running() and self._loaded_drafter == drafter_id:
+            self.stop_owned()
+
+    def _select_drafter(
+        self, binary: str, entry: dict[str, Any], profile: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+        drafter, note = drafters.selected(entry, self.hf_cache_dir, llama_cfg.get("drafter"))
+        if drafter:
+            self._probe_cli_flags(binary)
+            if drafter["specType"] not in self._help_text:
+                return None, f"This llama.cpp cannot run {drafter['method']} drafters, so replies run without it."
+            if drafter["path"] and _cuts_preset_value(Path(drafter["path"]).as_posix()):
+                return None, "The drafter's folder name has ' #' or ' ;', so replies run without it."
+        return drafter, note
 
     def _drain_stderr(self, pipe: Any) -> None:
         try:
@@ -522,7 +653,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         return ctx_len, gpu_layers, threads, disclosures
 
     def _format_launch_error(self, code: int | None) -> str:
-        tail = " | ".join(list(self._stderr_tail)[-8:])
+        lines = list(self._stderr_tail)
+        # A rejected setting is one plain line followed by pages of usage help.
+        rejected = [line for line in lines if "error while handling argument" in line]
+        errors = rejected or [line for line in lines if " E " in line]
+        tail = " | ".join((errors or lines)[-8:])
         lower = tail.lower()
         if "out of memory" in lower or "cudaerrormemoryallocation" in lower or "failed to allocate" in lower:
             return (
@@ -580,7 +715,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         if think_cfg.get("reasoningBudget") is not None:
             unapplied.append("reasoningBudget")
         llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
-        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV"):
+        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter", *LLAMA_SERVER_KEYS, "extraOptions"):
             if llama_cfg.get(field) is not None:
                 unapplied.append(field)
         if not unapplied:
@@ -634,6 +769,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             model_context,
             json.dumps({k: prof.get(k) for k in ("contextSize", "llama", "think")}, sort_keys=True, default=str),
         )
+        if self.is_owned_running():
+            ready = self._model_state()[0] in ("loaded", "sleeping")
         if self.is_owned_running() and ready and self._loaded_params_key == params_key and self._loaded_params:
             ctx_len, gpu_layers, threads, param_disclosures = self._loaded_params
         else:
@@ -644,7 +781,22 @@ class LlamaCppAdapter(RuntimeAdapter):
             binary, self._flags_context(entry, ctx_len), profile=profile
         )
         launch_disclosures = [*param_disclosures, *flag_disclosures]
-        launch_sig = (model, ctx_len, gpu_layers, sig_part)
+        moe_cache_fit = self._needs_moe_cache_fit(binary, entry, env_report, gpu_layers)
+        if moe_cache_fit:
+            launch_disclosures.append(
+                "This model is bigger than your graphics card, so part of it runs from system memory."
+            )
+
+        drafter, drafter_note = self._select_drafter(binary, entry, profile)
+        server_options = _profile_options(profile)
+        if RISKY_OPTIONS & set(server_options):
+            launch_disclosures.append("Extra options let this model use tools or other programs on this PC.")
+        launch_sig = (
+            model, ctx_len, gpu_layers, sig_part, drafter["id"] if drafter else None,
+            tuple(sorted((k, str(v)) for k, v in server_options.items())),
+        )
+        if drafter_note:
+            launch_disclosures.append(drafter_note)
 
         if self.is_owned_running() and self._loaded_launch_signature == launch_sig and ready:
             return {
@@ -653,16 +805,69 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "switched": False,
                 "contextLength": self._active_ctx_len or ctx_len,
                 "gpuLayers": gpu_layers,
-                "disclosures": launch_disclosures,
+                "disclosures": [*launch_disclosures, *([self._drafter_note] if self._drafter_note else [])],
             }
 
-        self.stop_owned()
 
+        gpus = (env_report or {}).get("gpus") or []
+        gpu_total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+        failed_note: str | None = None
+        attempts = [drafter, None] if drafter else [None]
+        for attempt in attempts:
+            try:
+                used_ctx = self._launch(
+                    binary, entry, env_report, model, profile,
+                    ctx_len=ctx_len, gpu_layers=gpu_layers, threads=threads, moe_cache_fit=moe_cache_fit,
+                    drafter=attempt, gpu_total_bytes=int(gpu_total or 0), wait_seconds=wait_seconds,
+                )
+            except (RuntimeError, TimeoutError):
+                if attempt is None:
+                    raise
+                failed_note = "The drafter could not be loaded, so replies run without it."
+                continue
+            self._loaded_params_key = params_key
+            self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
+            self._loaded_model = model
+            self._loaded_drafter = attempt["id"] if attempt else None
+            self._drafter_note = failed_note
+            self._active_ctx_len = used_ctx
+            self._loaded_launch_signature = launch_sig
+            self._load_state = "ready"
+            self._last_error = None
+            return {
+                "ready": True,
+                "model": model,
+                "switched": True,
+                "contextLength": used_ctx,
+                "gpuLayers": gpu_layers,
+                "drafter": self._loaded_drafter,
+                "disclosures": [*launch_disclosures, *([failed_note] if failed_note else [])],
+            }
+        raise AssertionError("unreachable")
+
+    def _launch(
+        self,
+        binary: str,
+        entry: dict[str, Any],
+        env_report: dict[str, Any] | None,
+        model: str,
+        profile: dict[str, Any] | None,
+        *,
+        ctx_len: int,
+        gpu_layers: int | None,
+        threads: int,
+        moe_cache_fit: bool,
+        drafter: dict[str, Any] | None,
+        gpu_total_bytes: int,
+        wait_seconds: float,
+    ) -> int:
+        """Start the server once and wait for the model; return the context it serves."""
+        self.stop_owned()
         parsed = urllib.parse.urlsplit(self.base_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 18182
 
-        cmd = self._build_launch_command(
+        cmd, _, preset_folder = self._build_launch_command(
             binary=binary,
             entry=entry,
             host=host,
@@ -672,6 +877,9 @@ class LlamaCppAdapter(RuntimeAdapter):
             threads=threads,
             model=model,
             profile=profile,
+            moe_cache_fit=moe_cache_fit,
+            drafter=drafter,
+            gpu_total_bytes=gpu_total_bytes,
         )
 
         self._stderr_tail.clear()
@@ -682,39 +890,26 @@ class LlamaCppAdapter(RuntimeAdapter):
         with self._lock:
             self._process = subprocess.Popen(
                 cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                # The model process logs to stdout and the server to stderr.
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                cwd=proc_cwd,
+                cwd=preset_folder or proc_cwd,
                 env=sub_env,
                 creationflags=_CREATE_NO_WINDOW,
             )
             proc = self._process
-            if proc.stderr is not None:
-                threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True).start()
+            if proc.stdout is not None:
+                threading.Thread(target=self._drain_stderr, args=(proc.stdout,), daemon=True).start()
 
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
-            r_reach, r_ready, _ = self._probe_health(timeout=1.0)
-            if r_reach and r_ready:
-                self._loaded_params_key = params_key
-                self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
-                if not ctx_len:
-                    # llama serve chose the context; report what it actually allocated.
-                    ctx_len = self._probe_live_context(timeout=2.0) or self._flags_context(entry, 0)
-                self._loaded_model = model
-                self._active_ctx_len = ctx_len
-                self._loaded_launch_signature = launch_sig
-                self._load_state = "ready"
-                return {
-                    "ready": True,
-                    "model": model,
-                    "switched": True,
-                    "contextLength": ctx_len,
-                    "gpuLayers": gpu_layers,
-                    "disclosures": launch_disclosures,
-                }
-            if proc.poll() is not None:
+            state, failed = self._model_state()
+            if state == "loaded":
+                # Report what llama actually allocated.
+                return self._probe_live_context(timeout=2.0) or ctx_len or self._flags_context(entry, 0)
+            if failed or proc.poll() is not None:
+                time.sleep(0.2)  # let the last log lines arrive
                 err = self._format_launch_error(proc.returncode)
                 self._load_state = "error"
                 self._last_error = err
@@ -745,6 +940,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._loaded_launch_signature = None
         self._loaded_params_key = None
         self._loaded_params = None
+        self._loaded_drafter = None
+        self._drafter_note = None
         if self._load_state != "error":
             self._load_state = "idle"
         return {"stopped": True}
@@ -879,7 +1076,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         include_think_kwarg = think_cfg.get("supported") is not False
 
         base_payload: dict[str, Any] = {
-            "model": model,
+            "model": _PRESET_SECTION if self.is_owned_running() else model,
             "messages": api_messages,
             "stream": True,
             "max_tokens": max_tokens,

@@ -59,7 +59,7 @@ LFM3 1.7B is text-only. LFM3-VL 2B is best for short image tasks, not long multi
 
 ## Want a stronger model?
 
-With **32 GB+ of system RAM**, MoE models larger than your GPU can still run (slower, since some weights/KV spill to RAM):
+MoE models larger than your GPU can still run (slower, since part of the model stays outside graphics memory; more system RAM helps):
 
 | Graphics memory | Try |
 |---|---|

@@ -20,6 +20,7 @@ export function createSearchUi(context) {
     searchTestForm,
     searchTestQuery,
     searchTestOutput,
+    privacyLine,
   } = context;
 
   async function loadSearchConfig() {
@@ -43,13 +44,22 @@ export function createSearchUi(context) {
         cfgTavilyKey.placeholder = 'Required for api.tavily.com';
         clearTavilyKeyBtn.classList.add('hidden');
       }
+      syncSearchProviderVisibility();
     } catch (err) {
       searchSaveStatus.textContent = err.message;
     }
   }
 
   function syncSearchProviderVisibility() {
-    searchProviderSelect.classList.toggle('hidden', !webSearchToggle.checked);
+    const on = webSearchToggle.checked;
+    searchProviderSelect.classList.toggle('hidden', !on);
+    const picked = searchProviderSelect.selectedOptions[0]?.textContent || 'the search provider';
+    const provider = picked.replace(/\s*\(.*\)$/, '');
+    const wiki = cfgIncludeWiki.checked ? ' and Wikipedia' : '';
+    privacyLine.classList.toggle('sends', on);
+    privacyLine.textContent = on
+      ? `Web search is on. A filtered query may be sent to ${provider}${wiki}, and result pages may be opened.`
+      : 'Web search is off. This chat stays on your PC.';
   }
 
   webSearchToggle.checked = localStorage.getItem(SEARCH_KEY) === 'true';
@@ -60,6 +70,7 @@ export function createSearchUi(context) {
   });
 
   searchProviderSelect.addEventListener('change', async () => {
+    syncSearchProviderVisibility();
     try {
       await apiJson('/api/search/config', {
         method: 'POST',

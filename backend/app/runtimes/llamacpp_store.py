@@ -159,12 +159,17 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         break
                     vtype = struct.unpack("<I", raw_type)[0]
                     is_arch_str = key == "general.architecture"
-                    is_target = is_arch_str or (
+                    # The model's description comes before the tokenizer tables, which are slow to skip.
+                    if key.startswith("tokenizer.") and any(k.endswith(".context_length") for k in raw_meta):
+                        break
+                    is_target = is_arch_str or key == "general.size_label" or (
                         key.endswith(".block_count")
+                        or key.endswith(".nextn_predict_layers")
                         or key.endswith(".attention.head_count_kv")
                         or key.endswith(".attention.key_length")
                         or key.endswith(".attention.value_length")
                         or key.endswith(".context_length")
+                        or key.endswith(".expert_count")
                     )
                     if vtype == 9 and key.endswith(".attention.head_count_kv"):
                         # Hybrid models list KV heads per layer; layers without attention have 0.
@@ -174,22 +179,10 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                             fh,
                             vtype,
                             file_size=file_size,
-                            decode_str=is_arch_str,
+                            decode_str=is_arch_str or key == "general.size_label",
                         )
                     if val is not None and is_target:
                         raw_meta[key] = val
-                        arch_now = str(raw_meta.get("general.architecture") or "").strip()
-                        if arch_now and all(
-                            f"{arch_now}.{s}" in raw_meta
-                            for s in (
-                                "block_count",
-                                "attention.head_count_kv",
-                                "attention.key_length",
-                                "attention.value_length",
-                                "context_length",
-                            )
-                        ):
-                            break
             except (OSError, EOFError, ValueError, struct.error):
                 # Preserve any already-parsed metadata if scanning encounters truncation or unsupported entries.
                 pass
@@ -206,6 +199,8 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
             ("attention.key_length", "headDimK"),
             ("attention.value_length", "headDimV"),
             ("context_length", "contextLength"),
+            ("nextn_predict_layers", "draftLayers"),
+            ("expert_count", "expertCount"),
         ):
             val = raw_meta.get(f"{arch}.{suffix}")
             if isinstance(val, list) and field == "headCountKv":
@@ -215,11 +210,33 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                     out["attentionLayers"] = len(attention)
             elif isinstance(val, int) and val > 0:
                 out[field] = val
+    if raw_meta.get("general.size_label"):
+        out["sizeLabel"] = str(raw_meta["general.size_label"])
     with _GGUF_META_LOCK:
         if len(_GGUF_META_CACHE) >= 512:
             _GGUF_META_CACHE.clear()
         _GGUF_META_CACHE[cache_key] = dict(out)
     return out
+
+_DRAFT_ARCH_RE = re.compile(r"^(?:dflash.*|eagle3|.*-assistant)$")
+_PLAIN_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([BM])$", re.IGNORECASE)
+
+
+def is_drafter_file(path: Path) -> bool:
+    """A drafter by its name, or by what its header shows when the name does not."""
+    if is_draft_gguf(path):
+        return True
+    meta = read_gguf_metadata(path)
+    if _DRAFT_ARCH_RE.match(str(meta.get("architecture") or "")):
+        return True
+    # A drafter can carry its model's own description but holds under one bit per parameter.
+    # One part of a split model is small for the same label, so parts are left out.
+    size = _PLAIN_SIZE_RE.match(str(meta.get("sizeLabel") or ""))
+    if not size or _SPLIT_RE.search(path.name):
+        return False
+    parameters = float(size.group(1)) * (1e9 if size.group(2).upper() == "B" else 1e6)
+    return path.stat().st_size * 8 < parameters
+
 
 _CACHE_LIST_RE = re.compile(r"^\s*\d+\.\s+(\S+)\s*$")
 
@@ -300,7 +317,7 @@ def _scan_repo_ggufs(repo_dir: Path) -> tuple[Path, list[Path], list[Path]] | No
         return None
     all_ggufs = sorted([p for p in snap_dir.rglob("*.gguf") if p.is_file()], key=lambda p: p.name.lower())
     proj_files = [p for p in all_ggufs if "mmproj" in p.name.lower()]
-    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
+    main_files = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_drafter_file(p)]
     if not main_files:
         return None
     return snap_dir, proj_files, main_files
@@ -472,7 +489,7 @@ def remove_hf_cached_model(
         ) from unlink_errors[0]
 
     remaining_weights = [
-        p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower() and not is_draft_gguf(p)
+        p for p in snap_dir.rglob("*.gguf") if p.is_file() and "mmproj" not in p.name.lower() and not is_drafter_file(p)
     ]
     if not remaining_weights:
         shutil.rmtree(repo_dir)
@@ -582,7 +599,7 @@ class GgufModelStore:
             if not all_ggufs:
                 raise ModelActionError(f"No .gguf files found in folder: {raw}")
             proj_candidates = [p for p in all_ggufs if "mmproj" in p.name.lower()]
-            main_candidates = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_draft_gguf(p)]
+            main_candidates = [p for p in all_ggufs if "mmproj" not in p.name.lower() and not is_drafter_file(p)]
             if not main_candidates:
                 raise ModelActionError(f"Only mmproj file(s) found in folder: {raw}")
             stems = {_SPLIT_RE.sub("", p.name) for p in main_candidates}

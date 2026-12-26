@@ -57,6 +57,151 @@ export function createModelUi(context) {
     pullMsg,
   } = context;
 
+  const drafterField = document.getElementById('profDrafterField');
+  const drafterSelect = document.getElementById('profDrafter');
+  const findDraftersBtn = document.getElementById('findDraftersBtn');
+  const getDrafterBtn = document.getElementById('getDrafterBtn');
+  const drafterStatus = document.getElementById('drafterStatus');
+  const drafterList = document.getElementById('drafterList');
+  const serverFields = document.getElementById('profServerFields');
+  const serverLogDetails = document.getElementById('serverLogDetails');
+  const serverLog = document.getElementById('serverLog');
+  const SERVER_INPUTS = {
+    parallel: 'profParallel', cacheRam: 'profCacheRam', cpuShare: 'profCpuShare',
+    idleSleep: 'profIdleSleep', extraOptions: 'profExtraOptions',
+  };
+
+  async function loadServerLog() {
+    try {
+      const data = await apiJson('/api/server/log');
+      serverLog.textContent = data.lines.length ? data.lines.join('\n') : 'Nothing yet. The log fills when a model loads.';
+      serverLog.scrollTop = serverLog.scrollHeight;
+    } catch (err) {
+      serverLog.textContent = err.message;
+    }
+  }
+
+  serverLogDetails.addEventListener('toggle', () => {
+    if (serverLogDetails.open) void loadServerLog();
+  });
+  document.getElementById('refreshServerLogBtn').addEventListener('click', () => void loadServerLog());
+
+  let drafters = [];
+  let savedDrafter = '';
+  let pickedDrafter = false;
+
+  const DRAFTER_SOURCE = {
+    model: 'from the model itself', reviewed: 'checked', 'built-in': 'built into the model',
+    declared: 'made for this model', base: 'made for a related model',
+  };
+
+  function drafterName(d) {
+    if (d.id === 'built-in') return 'MTP, built into the model';
+    return `${d.method} · ${d.repo}`;
+  }
+
+  function drafterLabel(d) {
+    if (d.id === 'built-in') return drafterName(d);
+    const state = d.installed ? 'downloaded' : 'not downloaded';
+    return `${drafterName(d)} · ${formatSize(d.sizeBytes)} · ${DRAFTER_SOURCE[d.source]} · ${state}`;
+  }
+
+  function fillDrafterSelect(value) {
+    const auto = drafters.find((d) => d.installed && d.automatic);
+    const options = [
+      ['', auto ? `Auto (now: ${drafterName(auto)})` : 'Auto (none downloaded)'],
+      ['off', 'Off'],
+      ...drafters.map((d) => [d.id, drafterLabel(d)]),
+    ];
+    if (value && !options.some(([id]) => id === value)) options.push([value, value]);
+    drafterSelect.innerHTML = '';
+    for (const [id, label] of options) {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = label;
+      drafterSelect.appendChild(opt);
+    }
+    drafterSelect.value = value || '';
+    showDrafterDownload();
+  }
+
+  function showDrafterDownload() {
+    const d = drafters.find((item) => item.id === drafterSelect.value);
+    getDrafterBtn.classList.toggle('hidden', !d || d.installed);
+  }
+
+  async function loadDrafters(search = false) {
+    const target = state.editingProfileTarget;
+    const isGeniex = getCurrentStatus() && getCurrentStatus().activeRuntime === 'geniex';
+    drafterField.classList.toggle('hidden', Boolean(isGeniex));
+    if (isGeniex || !target) return;
+    drafterStatus.textContent = search ? 'Searching Hugging Face…' : '';
+    try {
+      const data = await apiJson(`/api/drafters?model=${encodeURIComponent(target)}${search ? '&search=1' : ''}`);
+      if (target !== state.editingProfileTarget) return;
+      drafters = data.drafters || [];
+      fillDrafterSelect(pickedDrafter ? drafterSelect.value : savedDrafter);
+      drafterStatus.textContent = search && !drafters.length ? 'No drafter found for this model.' : '';
+    } catch (err) {
+      drafterStatus.textContent = err.message;
+    }
+  }
+
+  drafterSelect.addEventListener('change', () => {
+    pickedDrafter = true;
+    showDrafterDownload();
+  });
+  findDraftersBtn.addEventListener('click', () => void loadDrafters(true));
+  getDrafterBtn.addEventListener('click', () => {
+    const d = drafters.find((item) => item.id === drafterSelect.value);
+    if (!d) return;
+    drafterStatus.textContent = 'Downloading — progress is shown below. Save Profile to use it.';
+    void startPull({ id: d.id, sizeBytes: d.sizeBytes, model: d.file }, '/api/drafters/download', async () => {
+      await loadDrafters(true);
+    });
+  });
+
+  async function renderDrafterList() {
+    const data = await apiJson('/api/drafters').catch(() => null);
+    drafterList.innerHTML = '';
+    const items = (data && data.drafters) || [];
+    if (!items.length) return;
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>Downloaded drafter</th><th>Method</th><th>Size</th><th>Actions</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const d of items) {
+      const tr = document.createElement('tr');
+      for (const text of [d.id, d.method, formatSize(d.sizeBytes)]) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      const td = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-danger btn-sm';
+      btn.textContent = 'Delete';
+      btn.addEventListener('click', async () => {
+        if (!window.confirm(`Delete drafter '${d.id}'?`)) return;
+        try {
+          await apiJson('/api/drafters/remove', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: d.id }),
+          });
+          await refreshStatusAndInstalled();
+        } catch (err) {
+          window.alert(err.message);
+        }
+      });
+      td.appendChild(btn);
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    drafterList.appendChild(table);
+  }
+
   function badgeClass(tier) {
     if (tier === 'comfortable' || tier === 'npu_recommended' || tier === 'npu_native') return 'badge badge-ok';
     if (tier === 'tight' || tier === 'gpu_cpu_supported') return 'badge badge-warn';
@@ -109,6 +254,7 @@ export function createModelUi(context) {
     for (const el of [profReasoningBudgetField, profGpuLayersField, profFlashAttnField, profKvKField, profKvVField]) {
       el.classList.toggle('hidden', isGeniex);
     }
+    serverFields.classList.toggle('hidden', isGeniex);
 
     profileEditorTitle.textContent = `Profile — ${resolved.model || resolved.baseRepo}`;
     const layers = (resolved.sources || []).map((s) => (s.kind === 'preset' ? `Preset: ${s.name}` : (s.kind === 'base' ? 'Base Override' : 'Variant Override')));
@@ -196,22 +342,33 @@ export function createModelUi(context) {
     profFlashAttn.value = lLlama.flashAttn || '';
     profKvK.value = lLlama.kvCacheTypeK || '';
     profKvV.value = lLlama.kvCacheTypeV || '';
+    for (const [key, id] of Object.entries(SERVER_INPUTS)) {
+      const input = document.getElementById(id);
+      input.value = numVal(lLlama[key]);
+      if (iLlama[key] != null && key !== 'extraOptions') input.placeholder = `Inherit (${iLlama[key]})`;
+    }
+    savedDrafter = lLlama.drafter || '';
+    pickedDrafter = false;
+    fillDrafterSelect(savedDrafter);
   }
 
   async function openProfileEditor(target) {
     state.editingProfileTarget = target;
     profileSaveStatus.textContent = '';
+    drafters = [];
     profScopeSelect.innerHTML = '';
     const resolved = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(target)}`);
     useBuiltinPresetsToggle.checked = Boolean(resolved.useBuiltinPresets);
     populateProfileFormFromResolved(resolved);
     profileEditorCard.classList.remove('hidden');
     profileEditorCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    await loadDrafters();
   }
 
   function renderInstalledTable(models) {
     installedList.innerHTML = '';
     state.installedSummaryById = {};
+    void renderDrafterList();
     if (!models.length) {
       installedList.textContent = 'No models installed yet.';
       return;
@@ -411,6 +568,7 @@ export function createModelUi(context) {
         const cb = document.createElement('span');
         cb.className = badgeClass(v.compatibility?.status);
         cb.textContent = v.compatibility?.label || '';
+        if (v.recommended) cb.textContent = `Suggested · ${cb.textContent}`;
         tdC.appendChild(cb);
 
         const tdM = document.createElement('td');
@@ -451,7 +609,7 @@ export function createModelUi(context) {
     }
   }
 
-  async function startPull(payload) {
+  async function startPull(payload, url = '/api/models/pull', onDone = null) {
     if (state.activePullTimer) {
       clearTimeout(state.activePullTimer);
       state.activePullTimer = null;
@@ -463,7 +621,7 @@ export function createModelUi(context) {
     pullMsg.textContent = 'Starting…';
 
     try {
-      const job = await apiJson('/api/models/pull', {
+      const job = await apiJson(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -494,6 +652,7 @@ export function createModelUi(context) {
             ? `Completed: ${st.target}`
             : `Failed: ${st.target}`;
           await refreshStatusAndInstalled();
+          if (onDone) await onDone();
         } catch (err) {
           pullMsg.textContent = err.message;
         }
@@ -509,6 +668,7 @@ export function createModelUi(context) {
     badgeClass,
     applyModelThinkState,
     openProfileEditor,
+    populateProfileFormFromResolved,
     renderInstalledTable,
     loadAihubList,
     inspectHfRepo,

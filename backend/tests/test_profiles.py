@@ -161,10 +161,25 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                 ("openbmb/MiniCPM5-2B-GGUF", {"sampling": {"temperature": 3.5}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off", "kvCacheTypeV": "q8_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"kvCacheTypeK": "q4_0"}}),
+                ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"drafter": "org/repo/../../secret.gguf"}}),
             ]
             for key, patch_obj in invalid_cases:
                 with self.assertRaises(ValueError, msg=f"Expected ValueError for {key}: {patch_obj}"):
                     store.upsert_profile(key, patch_obj)
+
+            saved = store.upsert_profile("org/server", {"llama": {
+                "parallel": 2, "cacheRam": 0, "cpuShare": 0.5, "idleSleep": 60, "extraOptions": "--threads-batch 8\n--no-warmup"}})
+            self.assertEqual((saved["effective"]["llama"]["parallel"], saved["effective"]["llama"]["cacheRam"]), (2, 0))
+            for refused in ("--port 1", "--hf-repo a/b", "-m x.gguf", "--no-offline", "--cors-origins *", "threads 8"):
+                with self.assertRaises(ValueError, msg=refused):
+                    store.upsert_profile("org/server", {"llama": {"extraOptions": refused}})
+
+            chosen = "org/repo-DFlash-GGUF/repo-dflash-Q8_0.gguf"
+            for value in ("off", chosen):
+                saved = store.upsert_profile("org/model", {"llama": {"drafter": value}})
+                self.assertEqual(saved["effective"]["llama"]["drafter"], value)
+            cleared = store.upsert_profile("org/model", {"llama": {"drafter": None}})
+            self.assertFalse((cleared["effective"].get("llama") or {}).get("drafter"))
 
             # Split incompatible combo across base + variant is also rejected
             store.upsert_profile("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off"}})
@@ -188,7 +203,7 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             adapter._supports_kv_type_v = True
 
             # kvCacheTypeV='q8_0' with unset flashAttn auto-enables -fa on
-            cmd = adapter._build_launch_command(
+            _, preset, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe",
                 entry={"entryPath": str(root / "m.gguf"), "mmprojPath": None},
                 host="127.0.0.1",
@@ -202,14 +217,20 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                     "llama": {"kvCacheTypeK": "q8_0", "kvCacheTypeV": "q8_0"},
                 },
             )
-            self.assertEqual(cmd[cmd.index("-fa") + 1], "on")
-            self.assertEqual(cmd[cmd.index("-ctk") + 1], "q8_0")
-            self.assertEqual(cmd[cmd.index("-ctv") + 1], "q8_0")
-            self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], "1024")
-            self.assertEqual((cmd[cmd.index("-c") + 1], cmd[cmd.index("-ngl") + 1]), ("8192", "99"))
+            for line in ("flash-attn = on", "cache-type-k = q8_0", "cache-type-v = q8_0", "reasoning-budget = 1024",
+                         "ctx-size = 8192", "gpu-layers = 99"):
+                self.assertIn(f"\n{line}\n", preset)
+            cmd_server, preset_server, _ = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe", entry={"entryPath": str(root / "m.gguf")}, host="127.0.0.1", port=18182,
+                ctx_len=8192, gpu_layers=None, threads=8, model="org/m:Q8_0",
+                profile={"llama": {"parallel": 2, "idleSleep": 60, "extraOptions": "--threads 4\n--no-warmup"}},
+            )
+            for line in ("parallel = 2", "kv-unified = true", "sleep-idle-seconds = 60", "threads = 4", "no-warmup = true"):
+                self.assertIn(f"\n{line}\n", preset_server)
+            self.assertEqual(cmd_server[cmd_server.index("--cors-origins") + 1], "localhost")
 
             # Left unset, llama serve picks the context (model's own) and places GPU layers itself (--fit).
-            auto_cmd = adapter._build_launch_command(
+            _, auto_preset, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe",
                 entry={"entryPath": str(root / "m.gguf"), "mmprojPath": None},
                 host="127.0.0.1",
@@ -219,8 +240,8 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 threads=8,
                 model="openbmb/MiniCPM5-2B-GGUF:Q8_0",
             )
-            self.assertNotIn("-c", auto_cmd)
-            self.assertNotIn("-ngl", auto_cmd)
+            self.assertNotIn("ctx-size", auto_preset)
+            self.assertNotIn("gpu-layers", auto_preset)
 
             # Chat on NVIDIA: llama serve fits the model's own context and places the layers.
             gib = 1024**3
