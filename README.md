@@ -101,7 +101,30 @@ Before downloading from Hugging Face, check both badges:
 - **Memory Estimate** shows whether the model fits your GPU/RAM for everyday chat.
 - **Coding Fit** shows whether it can hold enough context (32K+) on your GPU for coding agents.
 
-Select **Profile** beside an installed model to tune context length, GPU/KV memory settings, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings live under **Models → Hardware & Setup**.
+Select **Profile** beside an installed model to tune context length, GPU/KV memory settings, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings live under **Models → Hardware & setup**. Not sure what any of that means? Leave it alone. The defaults won't be offended.
+
+### Faster Replies with Drafters (Optional)
+
+A **drafter** is a small helper model that guesses the next few words so the big model only has to check them. Think of an eager intern finishing your sentences: sometimes brilliant, sometimes just in the way.
+
+Open **Profile** beside a model and look for **Drafter**:
+
+- **Auto:** with llama.cpp, uses a suitable downloaded drafter if you have one. On Snapdragon (GenieX), Auto uses none, because drafters often slow things down there.
+- **Find drafters on Hugging Face:** looks for one that matches your model (this sends the model's name to Hugging Face). Pick it, click **Download drafter**, then **Save Profile**. Downloaded drafters are listed under your installed models, where you can delete them.
+- **Repeat text from the chat** (Snapdragon only): nothing to download. Handy when editing text or code.
+- **Off:** no intern today.
+
+Replies got slower? Switch it off. No feelings will be hurt.
+
+### Knobs for Tinkerers (Also Optional)
+
+Also in **Profile**, for those who can't see a button without pressing it:
+
+- **llama.cpp (x64):** under **Advanced — Server settings**, set how many replies run at once, or unload the model when it's been idle (your GPU enjoys a nap too).
+- **Snapdragon:** choose **Run on** (NPU, graphics, processor, or mixed) and **NPU power**.
+- **Extra options:** one per line, for llama (in **Profile**) or GenieX (under **Hardware & setup**).
+
+> ⚠️ Options such as `--tools`, `--agent`, or MCP let the model run commands and change files on your PC. If you wouldn't hand your keyboard to a confident stranger, skip them.
 
 ### Chat, Files, Images & Search
 
@@ -115,7 +138,7 @@ Open **Chat**, pick a model, and start typing:
 
 ### Configure Search (Optional)
 
-Open **Search**. **DDGS (auto-meta)** (the default) and **Google** work out of the box with no setup.
+Open the **Web search** tab. **DDGS (auto-meta)** (the default) and **Google** work out of the box with no setup.
 
 For your own backend, add a local **SearXNG** URL (`format=json` enabled), or configure **Tavily** (cloud `api.tavily.com` requires an API key; a local proxy can omit it).
 
@@ -182,7 +205,8 @@ genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project
   .\backend\.venv\Scripts\python.exe .\backend\run.py --check
   ```
   If `backend\.venv` doesn't exist yet, `GenieChatX.cmd` runs this check automatically when setup fails.
-- **Hardware or runtime looks wrong?** Open **Models → Hardware & Setup** in the app (or run the `--check` command above).
+- **Model won't load after you changed a setting?** Open **Models → Server log** (llama.cpp) to see what it's complaining about, or use **Reset Variant** in the model's Profile to start fresh.
+- **Hardware or runtime looks wrong?** Open **Models → Hardware & setup** in the app (or run the `--check` command above).
 
 ---
 
