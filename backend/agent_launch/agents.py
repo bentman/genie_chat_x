@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -117,10 +118,21 @@ def _broken_codex_servers() -> list[str]:
     return broken
 
 
+def _codex_offers(flag: str) -> bool:
+    """Whether the installed Codex lists this flag; older releases stop on one they do not know."""
+    codex = shutil.which("codex")
+    if not codex:
+        return False
+    try:
+        done = subprocess.run([codex, "--help"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return flag.encode() in done.stdout
+
+
 def _codex(session: Session) -> Launch:
     provider = "model_providers.genie"
     overrides = {
-        "model": MODEL_ALIAS,
         "model_provider": "genie",
         f"{provider}.name": "genie-launch",
         f"{provider}.base_url": f"{session.url}/v1",
@@ -131,15 +143,19 @@ def _codex(session: Session) -> Launch:
         f"{provider}.stream_idle_timeout_ms": 3600000,
         "model_context_window": session.context,
         "model_auto_compact_token_limit": session.context * 3 // 4,
-        # These run on OpenAI's servers; account connectors alone can overfill a local model.
-        "web_search": "disabled",
+        # Account connectors run on OpenAI's servers and alone can overfill a local model.
+        # Web search does too, but the gateway drops it, so it needs no setting here.
         "features.apps": False,
         **{f"mcp_servers.{name}.enabled": False for name in _broken_codex_servers()},
     }
     if session.context < ROOMY_CONTEXT:
         # Desktop-app plugins add tools and instructions a small context has no room for.
         overrides["features.plugins"] = False
-    args: list[str] = []
+    # Codex has deprecated -c for keys with a flag of their own.
+    args = ["--model", MODEL_ALIAS]
+    if _codex_offers("--no-daemon"):
+        # -c settings and the session key only reach a Codex that runs on its own; saying so avoids a warning.
+        args.append("--no-daemon")
     for key, value in overrides.items():
         args += ["-c", f"{key}={json.dumps(value)}"]
     return Launch(args=args, env={"GENIE_SESSION_KEY": session.key})

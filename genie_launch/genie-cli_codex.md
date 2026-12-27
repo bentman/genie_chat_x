@@ -21,7 +21,8 @@ the gateway, and puts the gateway's session key in `GENIE_SESSION_KEY`:
 
 ```powershell
 codex `
-  -c 'model="genie-local"' `
+  --model genie-local `
+  --no-daemon `
   -c 'model_provider="genie"' `
   -c 'model_providers.genie.name="genie-launch"' `
   -c 'model_providers.genie.base_url="http://127.0.0.1:<gateway-port>/v1"' `
@@ -32,7 +33,6 @@ codex `
   -c 'model_providers.genie.stream_idle_timeout_ms=3600000' `
   -c 'model_context_window=32768' `
   -c 'model_auto_compact_token_limit=24576' `
-  -c 'web_search="disabled"' `
   -c 'features.apps=false' `
   -c 'features.plugins=false'
 ```
@@ -46,6 +46,8 @@ no longer exists are turned off with `mcp_servers.<name>.enabled=false`.
 ## Notes
 
 - Codex sees the model as `genie-local`; the model server's alias is the installed model id.
+- Codex has deprecated `-c`; genie still uses it for settings that have no flag of their own. Its web search tool runs on OpenAI's servers, so the gateway drops it.
+- `--no-daemon` is added when the installed Codex offers it: the shared background server cannot take `-c` settings or the session key, and Codex warns if it has to skip it on its own.
 - Per-invocation `-c` overrides leave the user's normal Codex configuration unchanged.
 - Local inference does not necessarily eliminate all external connections from MCP servers, plugins, or web-search tools.
 

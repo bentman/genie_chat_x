@@ -638,7 +638,10 @@ class RecipeAndCommandTests(unittest.TestCase):
     def test_agent_defaults_are_scaled_down_only_for_a_small_context(self) -> None:
         for context, scaled in ((32768, True), (200_000, False)):
             session = Session("http://127.0.0.1:5", "k", context, "m", self.folder)
-            self.assertEqual("features.plugins=false" in AGENTS["codex"].recipe(session).args, scaled)
+            with mock.patch("agent_launch.agents._codex_offers", return_value=True):
+                args = AGENTS["codex"].recipe(session).args
+            self.assertEqual(args[:3], ["--model", "genie-local", "--no-daemon"])
+            self.assertEqual("features.plugins=false" in args, scaled)
 
     def test_claude_file_reads_are_a_share_of_the_context_until_its_own_default(self) -> None:
         for context, expected in ((32768, "2048"), (131072, "8192"), (400_000, None)):

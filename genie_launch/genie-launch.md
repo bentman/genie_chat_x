@@ -62,7 +62,7 @@ Each agent uses its own per-session mechanism. Saved agent settings are not edit
 | Agent | Mechanism | Notes |
 |---|---|---|
 | claude | `--settings <file>` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, context and output limits | Inherited `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variables are dropped; nonessential traffic is off |
-| codex | `-c` overrides for a `genie` model provider (`wire_api = "responses"`) | Web search and account connectors off; auto-compact at 75% of context; MCP servers whose program is missing are disabled |
+| codex | `-c` overrides for a `genie` model provider (`wire_api = "responses"`) | Account connectors off; web search dropped by the gateway; auto-compact at 75% of context; MCP servers whose program is missing are disabled |
 | copilot | `COPILOT_PROVIDERS_CONFIG` provider file, `COPILOT_OFFLINE=true` | No GitHub sign-in, indexing, telemetry, or cloud models |
 | agy | `--settings <file>` registering a custom Gemini model; `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY` | Model label shows the real model name; compaction uses the session context |
 

@@ -631,6 +631,7 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 with (
                     patch("app.api.model_catalog._hf_get_json", return_value=listing),
                     patch("app.api.model_jobs.urllib.request.urlopen", return_value=io.BytesIO(received)),
+                    patch("app.api.model_jobs._LOGGER"),  # the damaged file is deliberate; keep its warning quiet
                 ):
                     jobs._run_drafter_download("d", checked_repo, "Qwen3.5-4B-DFlash-Q8_0.gguf", cache_dir)
                 self.assertEqual(jobs.get_job("d")["status"], status)
