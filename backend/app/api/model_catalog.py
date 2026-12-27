@@ -608,6 +608,7 @@ def estimate_llama_fit(
     else:
         runtime_overhead = 384 * 1024 * 1024
     extra_vram = max(0, int(extra_vram_bytes or 0))
+    moe_active = bool(is_moe or shape.get("isMoe"))
     # llama's own figure for a downloaded model replaces the estimate.
     estimated_need = (measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead) + extra_vram
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
@@ -632,6 +633,13 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 0,
             "availBytes": avail_phys_bytes,
             "availVramBytes": None,
+            "memoryBreakdown": {
+                "vramBytes": 0,
+                "ramBytes": estimated_need,
+                "vramBudgetBytes": 0,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
         }
 
     # NVIDIA CUDA VRAM + partial CPU/RAM offload calculation
@@ -653,6 +661,13 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 32,
             "availBytes": avail_phys_bytes,
             "availVramBytes": None,
+            "memoryBreakdown": {
+                "vramBytes": 0,
+                "ramBytes": estimated_need,
+                "vramBudgetBytes": 0,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
         }
 
     if estimated_need <= vram_budget:
@@ -666,6 +681,13 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 99,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
+            "memoryBreakdown": {
+                "vramBytes": estimated_need,
+                "ramBytes": 0,
+                "vramBudgetBytes": vram_budget,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
         }
 
     if estimated_need <= usable_vram:
@@ -682,10 +704,17 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 99,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
+            "memoryBreakdown": {
+                "vramBytes": estimated_need,
+                "ramBytes": 0,
+                "vramBudgetBytes": vram_budget,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
         }
 
     # MoE CPU-expert offload (--moe-cache-fit / --cpu-moe): attention, KV, and hot weights stay on GPU.
-    if is_moe or bool(shape.get("isMoe")):
+    if moe_active:
         non_expert = max(int(weight_bytes * 0.25), min(weight_bytes, 1_500_000_000))
         moe_vram = non_expert + kv_bytes + runtime_overhead + extra_vram
         moe_ram = max(0, weight_bytes - non_expert)
@@ -700,6 +729,13 @@ def estimate_llama_fit(
                 "recommendedGpuLayers": 99,
                 "availBytes": avail_phys_bytes,
                 "availVramBytes": usable_vram,
+                "memoryBreakdown": {
+                    "vramBytes": moe_vram,
+                    "ramBytes": moe_ram,
+                    "vramBudgetBytes": vram_budget,
+                    "isMoe": True,
+                    "drafterBytes": extra_vram,
+                },
             }
 
     # Partial GPU offload: spill remainder to available system RAM only if system RAM can hold it.
@@ -723,6 +759,13 @@ def estimate_llama_fit(
             "recommendedGpuLayers": est_layers,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
+            "memoryBreakdown": {
+                "vramBytes": min(vram_budget, estimated_need),
+                "ramBytes": spill_bytes,
+                "vramBudgetBytes": vram_budget,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
         }
 
     return {
@@ -739,6 +782,13 @@ def estimate_llama_fit(
         "recommendedGpuLayers": est_layers,
         "availBytes": avail_phys_bytes,
         "availVramBytes": usable_vram,
+        "memoryBreakdown": {
+            "vramBytes": min(vram_budget, estimated_need),
+            "ramBytes": spill_bytes,
+            "vramBudgetBytes": vram_budget,
+            "isMoe": moe_active,
+            "drafterBytes": extra_vram,
+        },
     }
 
 # One line per device from `llama fit-params --fit-print on`: MiB for the model, its context and working space.
@@ -974,6 +1024,7 @@ def analyze_hf_siblings(
                     # Embedding share applies to the weights only, not the vision projector.
                     param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
                     measured_need_bytes=need(context) if need else None,
+                    is_moe=bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", repo_name, re.IGNORECASE)),
                 )
 
             if runtime_id == "llama-cuda":
@@ -1123,14 +1174,26 @@ def inspect_hf_repo(
             "Q4_0 is recommended as the starting point for Hexagon NPU."
         )
 
+    repo_drafters: list[dict[str, object]] = []
+    if runtime_id in {"llama-cuda", "llama-cpu"}:
+        from app.api import drafters as drafters_api
+        from app.runtimes.llamacpp_store import llama_hf_cache_dir
+
+        repo_drafters = [
+            d for d in drafters_api.known({"name": clean_repo}, llama_hf_cache_dir())
+            if d.get("repo") and d.get("file")
+        ]
+
     return {
         "repo": clean_repo,
         "runtime": runtime_id,
         "gated": bool(data.get("gated", False)),
         "isVlm": len(analyzed["projectors"]) > 0,
+        "isMoe": bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", clean_repo, re.IGNORECASE)),
         "projectors": analyzed["projectors"],
         "bestProjector": analyzed["bestProjector"],
         "variants": analyzed["variants"],
+        "drafters": repo_drafters,
         "memory": mem,
         "runtimeAdvisorNote": advisor_note,
     }

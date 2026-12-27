@@ -1368,27 +1368,71 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         hfResults.textContent = 'No GGUF repositories matched.';
         return;
       }
-      const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Repository</th><th>Downloads</th><th>Action</th></tr></thead>';
-      const tbody = document.createElement('tbody');
+      const bestRepo = rows.find((r) => !r.gated) || rows[0];
+      const head = document.createElement('div');
+      head.className = 'hf-results-head';
+      const headTitle = document.createElement('strong');
+      headTitle.textContent = `Search results (${rows.length})`;
+      const headHint = document.createElement('span');
+      headHint.className = 'subtitle';
+      headHint.textContent = 'Best-fit recommendation selected';
+      head.append(headTitle, headHint);
+      hfResults.appendChild(head);
+
+      const list = document.createElement('div');
+      list.className = 'hf-repo-list';
+      const fmtDownloads = (n) => {
+        const num = Number(n || 0);
+        if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+        if (num >= 1_000) return `${Math.round(num / 1_000)}K`;
+        return String(num);
+      };
       for (const r of rows) {
-        const tr = document.createElement('tr');
-        const tdId = document.createElement('td');
-        tdId.textContent = `${r.id}${r.gated ? ' (gated)' : ''}`;
-        const tdDl = document.createElement('td');
-        tdDl.textContent = Number(r.downloads || 0).toLocaleString();
-        const tdAct = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn btn-secondary btn-sm';
-        btn.textContent = 'Inspect Quants';
-        btn.addEventListener('click', () => void inspectHfRepo(r.id));
-        tdAct.appendChild(btn);
-        tr.append(tdId, tdDl, tdAct);
-        tbody.appendChild(tr);
+        const isBest = r === bestRepo;
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = `hf-repo-row${isBest ? ' active' : ''}`;
+
+        const left = document.createElement('span');
+        left.className = 'hf-repo-main';
+        const name = document.createElement('span');
+        name.className = 'hf-repo-id';
+        name.textContent = r.id;
+        left.appendChild(name);
+        if (isBest) {
+          const rec = document.createElement('span');
+          rec.className = 'badge badge-ok';
+          rec.textContent = 'Best fit';
+          left.appendChild(rec);
+        }
+        if (r.gated) {
+          const gated = document.createElement('span');
+          gated.className = 'badge badge-warn';
+          gated.textContent = 'Gated';
+          left.appendChild(gated);
+        }
+
+        const right = document.createElement('span');
+        right.className = 'hf-repo-meta';
+        const dl = document.createElement('span');
+        dl.className = 'subtitle';
+        dl.title = `${Number(r.downloads || 0).toLocaleString()} downloads`;
+        dl.textContent = `${fmtDownloads(r.downloads)} ↓`;
+        const action = document.createElement('span');
+        action.className = 'hf-repo-action';
+        action.textContent = 'Inspect →';
+        right.append(dl, action);
+
+        row.append(left, right);
+        row.addEventListener('click', () => {
+          for (const el of list.querySelectorAll('.hf-repo-row.active')) el.classList.remove('active');
+          row.classList.add('active');
+          void inspectHfRepo(r.id);
+        });
+        list.appendChild(row);
       }
-      table.appendChild(tbody);
-      hfResults.appendChild(table);
+      hfResults.appendChild(list);
+      void inspectHfRepo(bestRepo.id);
     } catch (err) {
       hfResults.textContent = err.message;
     }

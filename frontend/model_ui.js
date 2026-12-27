@@ -546,71 +546,266 @@ export function createModelUi(context) {
   }
 
   async function inspectHfRepo(repoId) {
+    const hfInspectSummary = document.getElementById('hfInspectSummary');
     hfInspectWrap.classList.remove('hidden');
     hfInspectTitle.textContent = `Inspecting ${repoId}…`;
+    if (hfInspectSummary) hfInspectSummary.textContent = '';
     hfInspectNote.textContent = '';
     hfVariantsTable.innerHTML = '';
     try {
       const data = await apiJson(`/api/models/hf/inspect?repo=${encodeURIComponent(repoId)}`);
-      hfInspectTitle.textContent = `${data.repo}${data.isVlm ? ' (Vision-Language)' : ''}`;
+      const variants = data.variants || [];
+      const tags = [];
+      if (data.isVlm) tags.push('Vision');
+      if (data.isMoe) tags.push('MoE');
+      if (data.gated) tags.push('Gated');
+      hfInspectTitle.textContent = `${data.repo}${tags.length ? ` · ${tags.join(' · ')}` : ''}`;
+      const best = variants.find((v) => v.recommended) || variants[0] || null;
+      if (hfInspectSummary) {
+        hfInspectSummary.textContent = best
+          ? `${variants.length} quants · Best: ${best.precision} (${formatSize(best.totalBytes)})`
+          : `${variants.length} quants`;
+      }
       hfInspectNote.textContent = data.gated
-        ? 'Gated repository: ensure license is accepted on Hugging Face and credentials are configured (`hf auth login` / HF_TOKEN).'
-        : (data.runtimeAdvisorNote || 'Compatibility and conservative memory fit are shown separately below.');
+        ? 'Gated repository: accept the license on Hugging Face and configure `hf auth login` / HF_TOKEN.'
+        : '';
 
-      const table = document.createElement('table');
-      table.innerHTML = '<thead><tr><th>Quant</th><th>Files / Size</th><th>Compatibility</th><th>Memory Estimate</th><th>Coding Fit</th><th>Action</th></tr></thead>';
-      const tbody = document.createElement('tbody');
+      if (!variants.length) return;
 
-      for (const v of data.variants || []) {
-        const tr = document.createElement('tr');
-        const tdQ = document.createElement('td');
-        tdQ.textContent = v.precision;
+      let selected = best;
+      const availableDrafters = data.drafters || [];
+      let selectedDrafter = availableDrafters[0] || null;
+      const isPrimaryQuant = (v) => v === best || !/^(?:UD-)?(?:I?Q[1-3]_|BF16$|F16$|F32$)/i.test(v.precision);
+      const primaryVariants = variants.filter(isPrimaryQuant);
+      let showAllQuants = primaryVariants.length === 0 || variants.length <= 6;
 
-        const tdS = document.createElement('td');
-        const extra = [];
-        if (v.isSplit) extra.push(`${v.splitCount} split shards`);
-        if (v.projectorBytes > 0) extra.push('+ projector');
-        tdS.textContent = `${formatSize(v.totalBytes)}${extra.length ? ` (${extra.join(', ')})` : ''}`;
+      const listCol = document.createElement('div');
+      listCol.className = 'hf-quant-col';
+      const listEl = document.createElement('div');
+      listEl.className = 'hf-quant-list';
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'btn btn-secondary btn-sm hf-quant-more';
+      const detailEl = document.createElement('div');
+      detailEl.className = 'hf-quant-detail';
 
-        const tdC = document.createElement('td');
-        const cb = document.createElement('span');
-        cb.className = badgeClass(v.compatibility?.status);
-        cb.textContent = v.compatibility?.label || '';
-        if (v.recommended) cb.textContent = `Suggested · ${cb.textContent}`;
-        tdC.appendChild(cb);
+      const fmtCtx = (ctx) => {
+        if (!ctx) return 'Auto';
+        if (ctx >= 1024) return `${Math.round(ctx / 1024)}K`;
+        return `${ctx}`;
+      };
 
-        const tdM = document.createElement('td');
-        const mb = document.createElement('span');
-        mb.className = badgeClass(v.memoryFit?.tier);
-        mb.textContent = v.memoryFit?.label || '';
-        tdM.appendChild(mb);
+      const renderDetail = () => {
+        detailEl.innerHTML = '';
+        if (!selected) return;
+        const mf = selected.memoryFit || {};
+        const mb = mf.memoryBreakdown || {};
+        const drafterMem = selectedDrafter ? Number(selectedDrafter.memoryBytes || 0) : 0;
+        const vramUsed = Number(mb.vramBytes || 0) + (data.runtime === 'llama-cuda' ? drafterMem : 0);
+        const ramUsed = Number(mb.ramBytes || 0) + (data.runtime !== 'llama-cuda' ? drafterMem : 0);
+        const vramBudget = Number(mb.vramBudgetBytes || mf.availVramBytes || 0);
+        const totalScale = Math.max(vramBudget, vramUsed + ramUsed, 1);
+        const vramPct = Math.min(100, Math.round((vramUsed / totalScale) * 100));
+        const ramPct = Math.min(100 - vramPct, Math.round((ramUsed / totalScale) * 100));
 
-        const tdCF = document.createElement('td');
-        const cfb = document.createElement('span');
-        cfb.className = badgeClass(v.codingFit?.tier);
-        cfb.textContent = v.codingFit?.label || '';
-        tdCF.appendChild(cfb);
+        const top = document.createElement('div');
+        top.className = 'hf-detail-head';
+        const title = document.createElement('strong');
+        title.textContent = `How ${selected.precision} runs on your machine`;
+        const fitPill = document.createElement('span');
+        fitPill.className = badgeClass(mf.tier);
+        fitPill.textContent = mf.label || 'Unknown';
+        top.append(title, fitPill);
+        detailEl.appendChild(top);
 
-        const tdA = document.createElement('td');
+        const barTrack = document.createElement('div');
+        barTrack.className = 'hf-mem-track';
+        if (vramPct > 0) {
+          const vramSeg = document.createElement('div');
+          vramSeg.className = 'hf-mem-vram';
+          vramSeg.style.width = `${vramPct}%`;
+          barTrack.appendChild(vramSeg);
+        }
+        if (ramPct > 0) {
+          const ramSeg = document.createElement('div');
+          ramSeg.className = 'hf-mem-ram';
+          ramSeg.style.width = `${ramPct}%`;
+          barTrack.appendChild(ramSeg);
+        }
+        detailEl.appendChild(barTrack);
+
+        const legend = document.createElement('div');
+        legend.className = 'hf-mem-legend';
+        const parts = [];
+        if (vramUsed > 0) {
+          const dNote = drafterMem > 0 && data.runtime === 'llama-cuda' ? ` (incl. ${formatSize(drafterMem)} drafter)` : '';
+          parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(vramUsed)} GPU VRAM${dNote}`);
+        }
+        if (ramUsed > 0) parts.push(`<span class="hf-dot hf-dot-ram"></span>${formatSize(ramUsed)} System RAM${mb.isMoe ? ' (MoE experts)' : ''}`);
+        if (vramBudget > vramUsed) parts.push(`${formatSize(vramBudget - vramUsed)} free VRAM margin`);
+        legend.innerHTML = parts.join(' · ');
+        detailEl.appendChild(legend);
+
+        const metaRow = document.createElement('div');
+        metaRow.className = 'hf-detail-meta';
+        const ctxChip = document.createElement('span');
+        ctxChip.className = 'badge';
+        ctxChip.textContent = `Context: Auto (${fmtCtx(mf.recommendedContext)})`;
+        const codeChip = document.createElement('span');
+        codeChip.className = badgeClass(selected.codingFit?.tier);
+        codeChip.textContent = `Coding: ${selected.codingFit?.label || 'Unknown'}`;
+        const compChip = document.createElement('span');
+        compChip.className = badgeClass(selected.compatibility?.status);
+        compChip.textContent = selected.compatibility?.label || '';
+        metaRow.append(ctxChip, codeChip, compChip);
+        if (selected.measured) {
+          const meas = document.createElement('span');
+          meas.className = 'badge badge-ok';
+          meas.textContent = 'Measured';
+          metaRow.appendChild(meas);
+        }
+        detailEl.appendChild(metaRow);
+
+        if (availableDrafters.length) {
+          const dWrap = document.createElement('div');
+          dWrap.className = 'hf-drafter-box';
+          const dTitle = document.createElement('div');
+          dTitle.className = 'subtitle';
+          dTitle.textContent = 'Speculative drafter (optional speedup):';
+          dWrap.appendChild(dTitle);
+
+          const opts = [...availableDrafters, null];
+          for (const d of opts) {
+            const label = document.createElement('label');
+            label.className = `hf-drafter-opt${selectedDrafter === d ? ' active' : ''}`;
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = 'hfInspectDrafter';
+            radio.checked = selectedDrafter === d;
+            radio.addEventListener('change', () => {
+              selectedDrafter = d;
+              renderDetail();
+            });
+            const text = document.createElement('span');
+            text.textContent = d
+              ? `${d.method} · ${formatSize(d.sizeBytes)}${d.installed ? ' (Installed)' : ''} — ${d.repo}`
+              : 'No drafter (standard generation)';
+            label.append(radio, text);
+            dWrap.appendChild(label);
+          }
+          detailEl.appendChild(dWrap);
+        }
+
+        const actionRow = document.createElement('div');
+        actionRow.className = 'hf-detail-actions';
+        const info = document.createElement('span');
+        info.className = 'subtitle';
+        const infoParts = [];
+        if (selected.isSplit) infoParts.push(`${selected.splitCount} split shards`);
+        if (selected.projectorBytes > 0) infoParts.push(`Includes ${formatSize(selected.projectorBytes)} vision projector`);
+        info.textContent = infoParts.join(' · ');
+
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'btn btn-primary btn-sm';
-        btn.textContent = `Download ${v.precision}`;
+        btn.className = 'btn btn-primary';
+        const needsDrafterDl = selectedDrafter && !selectedDrafter.installed;
+        const dlBytes = Number(selected.totalBytes || 0) + (needsDrafterDl ? Number(selectedDrafter.sizeBytes || 0) : 0);
+        btn.textContent = needsDrafterDl
+          ? `Download ${selected.precision} + ${selectedDrafter.method} (${formatSize(dlBytes)})`
+          : `Download ${selected.precision} (${formatSize(dlBytes)})`;
         btn.addEventListener('click', () => {
-          void startPull({
+          const pullModel = () => startPull({
             model: data.repo,
-            precision: v.precision,
+            precision: selected.precision,
             modelHub: 'hf',
-            expectedBytes: v.totalBytes || 0,
+            expectedBytes: selected.totalBytes || 0,
           });
+          if (needsDrafterDl) {
+            void startPull(
+              { id: selectedDrafter.id },
+              '/api/drafters/download',
+              pullModel,
+            );
+          } else {
+            void pullModel();
+          }
         });
-        tdA.appendChild(btn);
+        actionRow.append(info, btn);
+        detailEl.appendChild(actionRow);
 
-        tr.append(tdQ, tdS, tdC, tdM, tdCF, tdA);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      hfVariantsTable.appendChild(table);
+        if (data.runtimeAdvisorNote) {
+          const adv = document.createElement('details');
+          adv.className = 'hf-advisor-details';
+          adv.innerHTML = `<summary>How estimates are calculated</summary><p class="subtitle"></p>`;
+          adv.querySelector('p').textContent = data.runtimeAdvisorNote;
+          detailEl.appendChild(adv);
+        }
+      };
+
+      const renderList = () => {
+        listEl.innerHTML = '';
+        const visible = showAllQuants ? variants : primaryVariants;
+        for (const v of visible) {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = `hf-quant-row${selected === v ? ' active' : ''}`;
+
+          const left = document.createElement('span');
+          left.className = 'hf-quant-left';
+          const qTag = document.createElement('strong');
+          qTag.textContent = v.precision;
+          left.appendChild(qTag);
+          if (v.recommended) {
+            const bestPill = document.createElement('span');
+            bestPill.className = 'badge badge-ok';
+            bestPill.textContent = 'Best';
+            left.appendChild(bestPill);
+          }
+          const fitPill = document.createElement('span');
+          fitPill.className = badgeClass(v.memoryFit?.tier);
+          fitPill.textContent = v.memoryFit?.offloadMode === 'full_gpu'
+            ? `GPU · ${fmtCtx(v.memoryFit?.recommendedContext)}`
+            : (v.memoryFit?.memoryBreakdown?.isMoe && v.memoryFit?.tier === 'tight'
+              ? `GPU + MoE RAM · ${fmtCtx(v.memoryFit?.recommendedContext)}`
+              : (v.memoryFit?.tier === 'exceeds' ? 'Too big' : (v.codingFit?.label || v.memoryFit?.tier || '')));
+          left.appendChild(fitPill);
+
+          const right = document.createElement('span');
+          right.className = 'hf-quant-right';
+          right.textContent = formatSize(v.totalBytes);
+
+          row.append(left, right);
+          row.addEventListener('click', () => {
+            selected = v;
+            renderList();
+            renderDetail();
+          });
+          listEl.appendChild(row);
+        }
+        const hiddenCount = variants.length - primaryVariants.length;
+        if (hiddenCount > 0) {
+          toggleBtn.classList.remove('hidden');
+          toggleBtn.textContent = showAllQuants
+            ? `Show recommended quants (${primaryVariants.length})`
+            : `Show all ${variants.length} quants (+${hiddenCount} low-bit / FP16)`;
+        } else {
+          toggleBtn.classList.add('hidden');
+        }
+      };
+
+      toggleBtn.addEventListener('click', () => {
+        showAllQuants = !showAllQuants;
+        if (!showAllQuants && !primaryVariants.includes(selected)) {
+          selected = best;
+          renderDetail();
+        }
+        renderList();
+      });
+
+      renderList();
+      renderDetail();
+      listCol.append(listEl, toggleBtn);
+      hfVariantsTable.append(listCol, detailEl);
     } catch (err) {
       hfInspectTitle.textContent = repoId;
       hfInspectNote.textContent = err.message;
