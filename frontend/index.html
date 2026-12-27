@@ -5,43 +5,40 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GenieChatX — Local AI Chat</title>
   <link rel="stylesheet" href="/styles.css" />
+  <script src="/appearance.js"></script>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <button class="btn btn-quiet icon-btn" id="toggleSidebarBtn" type="button" title="Toggle conversations sidebar" aria-label="Toggle conversations sidebar">☰</button>
+  <div class="shell" id="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Navigation">
+      <div class="sidebar-top">
+        <button class="btn btn-quiet icon-btn" id="toggleSidebarBtn" type="button" title="Collapse or expand the side panel" aria-label="Collapse or expand the side panel">☰</button>
         <h1>GenieChatX</h1>
       </div>
 
-      <nav class="nav-tabs" aria-label="Sections">
-        <button class="tab-btn active" id="tabChat" type="button" title="Chat workspace">Chat</button>
-        <button class="tab-btn" id="tabModels" type="button" title="Manage installed models, profiles, and hardware settings">Models</button>
-        <button class="tab-btn" id="tabSearch" type="button" title="Configure web search providers and result limits">Web search</button>
-      </nav>
-
-      <div class="app-actions">
-        <div class="runtime-status">
-          <span class="dot" id="statusDot"></span>
-          <span class="status-text" id="statusText">Checking runtime…</span>
-        </div>
-        <button class="btn btn-secondary hidden" id="startGeniexBtn" type="button">Start Runtime</button>
-        <button class="btn btn-quiet" id="codingAgentsBtn" type="button" title="Use this model with a coding agent in a terminal">Coding agents</button>
-        <button class="btn btn-quiet" id="quitAppBtn" type="button" title="Stop app and any owned runtime server">Quit app</button>
-      </div>
-    </header>
-
-    <section class="view-chat" id="chatView">
-      <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <div class="sidebar-pane" id="chatNav">
         <div class="sidebar-head">
-          <button class="btn btn-primary full-width" id="newChatBtn" type="button" title="Start a new conversation">+ New chat</button>
+          <button class="btn btn-primary full-width" id="newChatBtn" type="button" title="Start a new conversation"><span aria-hidden="true">+</span><span class="side-label">New chat</span></button>
           <input type="text" id="convSearchInput" class="conv-search" placeholder="Filter chats…" aria-label="Filter conversations" title="Filter saved conversations by title" />
         </div>
         <div class="conv-list" id="convList"></div>
-      </aside>
+      </div>
 
-      <div class="chat-main" id="dropTarget">
-        <div class="chat-header" role="toolbar" aria-label="Chat header">
+      <nav class="sidebar-pane settings-nav hidden" id="settingsNav" aria-label="Settings">
+        <h2 class="conv-group">Settings</h2>
+        <button class="nav-item" id="tabAppearance" type="button">Appearance</button>
+        <button class="nav-item" id="tabModels" type="button" title="Manage installed models, profiles, and hardware settings">Models</button>
+        <button class="nav-item" id="tabSearch" type="button" title="Configure web search providers and result limits">Web search</button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <button class="nav-item" id="settingsBtn" type="button" title="Settings: appearance, models, web search"><span aria-hidden="true">⚙️</span><span class="side-label">Settings</span></button>
+        <button class="nav-item hidden" id="tabChat" type="button"><span aria-hidden="true">←</span><span class="side-label">Back to chat</span></button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="chat-tools" id="chatTools">
           <div class="chat-model-row">
             <span class="model-label" aria-hidden="true">Model</span>
             <select id="runtimeSelect" class="hidden" aria-label="Select runtime" title="Inference runtime (Qualcomm NPU or llama.cpp)"></select>
@@ -52,6 +49,19 @@
           <button class="btn-copy-inline hidden" id="exportChatBtn" type="button" title="Save this chat as a Markdown (.md) file">Export chat</button>
         </div>
 
+        <div class="app-actions">
+          <div class="runtime-status">
+            <span class="dot" id="statusDot"></span>
+            <span class="status-text" id="statusText">Checking runtime…</span>
+          </div>
+          <button class="btn btn-secondary hidden" id="startGeniexBtn" type="button">Start Runtime</button>
+          <button class="btn btn-quiet" id="codingAgentsBtn" type="button" title="Use this model with a coding agent in a terminal">Coding agents</button>
+          <button class="btn btn-quiet" id="quitAppBtn" type="button" title="Stop app and any owned runtime server">Quit app</button>
+        </div>
+      </header>
+
+      <section class="view-chat" id="chatView">
+      <div class="chat-main" id="dropTarget">
         <div class="drop-overlay hidden" id="dropOverlay">
           <div class="drop-card">
             <strong>Drop files or images to attach</strong>
@@ -129,6 +139,54 @@
           <p class="privacy-line" id="privacyLine">Web search is off. This chat stays on your PC.</p>
         </footer>
       </div>
+    </section>
+
+      <section class="view-models view-narrow hidden" id="appearanceView">
+      <div class="models-header">
+        <div>
+          <h2>Appearance</h2>
+          <p class="subtitle">Changes apply right away and are remembered on this PC.</p>
+        </div>
+        <button class="btn btn-secondary" id="resetAppearanceBtn" type="button">Reset to defaults</button>
+      </div>
+
+      <form class="card pref-card" id="appearanceForm">
+        <fieldset class="pref-row">
+          <legend>Theme</legend>
+          <div class="segmented">
+            <label><input type="radio" name="theme" value="system" /><span>Match Windows</span></label>
+            <label><input type="radio" name="theme" value="light" /><span>Light</span></label>
+            <label><input type="radio" name="theme" value="dark" /><span>Dark</span></label>
+          </div>
+        </fieldset>
+        <fieldset class="pref-row">
+          <legend>Accent color</legend>
+          <div class="swatches">
+            <label title="Teal"><input type="radio" name="accent" value="teal" aria-label="Teal" /><span data-swatch="teal"></span></label>
+            <label title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue" /><span data-swatch="blue"></span></label>
+            <label title="Violet"><input type="radio" name="accent" value="violet" aria-label="Violet" /><span data-swatch="violet"></span></label>
+            <label title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose" /><span data-swatch="rose"></span></label>
+            <label title="Green"><input type="radio" name="accent" value="green" aria-label="Green" /><span data-swatch="green"></span></label>
+            <label title="Graphite"><input type="radio" name="accent" value="graphite" aria-label="Graphite" /><span data-swatch="graphite"></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="pref-row">
+          <legend>Text size</legend>
+          <div class="segmented">
+            <label><input type="radio" name="textSize" value="sm" /><span>Small</span></label>
+            <label><input type="radio" name="textSize" value="md" /><span>Medium</span></label>
+            <label><input type="radio" name="textSize" value="lg" /><span>Large</span></label>
+          </div>
+        </fieldset>
+        <fieldset class="pref-row">
+          <legend>Chat width</legend>
+          <div class="segmented">
+            <label><input type="radio" name="chatWidth" value="standard" /><span>Standard</span></label>
+            <label><input type="radio" name="chatWidth" value="wide" /><span>Wide</span></label>
+            <label><input type="radio" name="chatWidth" value="full" /><span>Full</span></label>
+          </div>
+        </fieldset>
+      </form>
     </section>
 
     <section class="view-models hidden" id="modelsView">
@@ -464,6 +522,7 @@
         <div id="searchTestOutput" class="table-wrap"></div>
       </div>
     </section>
+    </div>
   </div>
 
   <dialog class="agents-dialog" id="codingAgentsDialog" aria-labelledby="codingAgentsTitle">

@@ -41,7 +41,7 @@ export function createLaunchUi({ apiJson, modelSelect, copyTextWithFeedback, sho
     rememberModel();
     try {
       const data = await apiJson(`/api/launch/commands?model=${encodeURIComponent(model)}`);
-      modelText.textContent = model || 'No model is installed yet. Add one in the Models tab first.';
+      modelText.textContent = model || 'No model is installed yet. Add one in Settings → Models first.';
       list.replaceChildren(...(model ? data.agents.map(agentRow) : []));
       dialog.showModal();
     } catch (err) {

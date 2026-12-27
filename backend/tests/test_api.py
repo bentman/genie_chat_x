@@ -615,7 +615,7 @@ class ServerSecurityAndRoutingTests(unittest.TestCase):
             self.assertIn("test-secret-token", html_body)
             self.assertIn('<script type="module" src="/app.js"></script>', html_body)
 
-        for asset in ("chat_ui.js", "message_rendering.js", "model_ui.js", "search_ui.js"):
+        for asset in ("appearance.js", "chat_ui.js", "message_rendering.js", "model_ui.js", "search_ui.js"):
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{asset}") as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertIn("javascript", resp.headers["Content-Type"])

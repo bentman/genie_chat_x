@@ -39,7 +39,7 @@ export function createChatUi(context) {
 
     const model = modelSelect.value;
     if (!model) {
-      showNotice('No installed model selected. Open the Models tab to pull one.');
+      showNotice('No installed model selected. Open Settings → Models to download one.');
       return;
     }
 

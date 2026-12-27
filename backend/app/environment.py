@@ -416,7 +416,7 @@ def _build_recommendations(
             )
             notes.append(f"Fits this GPU well: {_nvidia_fit_hint(nvidia_gpu.get('totalVramBytes'))}.")
             notes.append(
-                "Pick the largest quant the Models tab shows as a GPU fit; Q4_K_M is the smallest worth using."
+                "Pick the largest quant Settings > Models shows as a GPU fit; Q4_K_M is the smallest worth using."
             )
         elif nvidia_gpu and cuda_rt["status"] in ("missing", "incompatible"):
             warnings.append(str(cuda_rt["reason"]))

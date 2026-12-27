@@ -20,6 +20,13 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   const tabChat = document.getElementById('tabChat');
   const tabModels = document.getElementById('tabModels');
   const tabSearch = document.getElementById('tabSearch');
+  const tabAppearance = document.getElementById('tabAppearance');
+  const settingsBtn = document.getElementById('settingsBtn');
+  const shell = document.getElementById('shell');
+  const chatNav = document.getElementById('chatNav');
+  const settingsNav = document.getElementById('settingsNav');
+  const chatTools = document.getElementById('chatTools');
+  const appearanceView = document.getElementById('appearanceView');
   const chatView = document.getElementById('chatView');
   const modelsView = document.getElementById('modelsView');
   const searchView = document.getElementById('searchView');
@@ -821,7 +828,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
           false,
           null,
           {
-            label: 'Open Models Tab',
+            label: 'Open model settings',
             onClick: () => switchTab('models'),
           },
         );
@@ -1056,10 +1063,10 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
           statusText.textContent = `CUDA ${ver} detected · llama binary not found`;
           if (noticeBanner.classList.contains('hidden')) {
             showNotice(
-              `CUDA Toolkit v${ver} is detected, but llama.exe was not found. Install via \`irm https://llama.app/install.ps1 | iex\` or set Custom llama.exe Path in Models.`,
+              `CUDA Toolkit v${ver} is detected, but llama.exe was not found. Install via \`irm https://llama.app/install.ps1 | iex\` or set Custom llama.exe Path in Settings → Models.`,
               false,
               null,
-              { label: 'Open Models & Setup', onClick: () => switchTab('models') },
+              { label: 'Open model settings', onClick: () => switchTab('models') },
             );
           }
         } else {
@@ -1070,6 +1077,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       }
 
       statusText.title = statusText.textContent;
+      statusDot.title = statusText.textContent; // narrow windows show only the dot
 
       const statParts = [];
       if (status.gpu && status.activeRuntime === 'llama-cuda') {
@@ -1119,7 +1127,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       if (choices.length === 0) {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = 'No installed models (open Models tab)';
+        opt.textContent = 'No installed models (see Settings → Models)';
         modelSelect.appendChild(opt);
         modelSelect.disabled = true;
       } else {
@@ -1235,17 +1243,29 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   });
   const { loadSearchConfig } = searchUi;
 
+  let lastSettingsTab = 'appearance';
+
   function switchTab(tab) {
     const isChat = tab === 'chat';
     const isModels = tab === 'models';
     const isSearch = tab === 'search';
-    tabChat.classList.toggle('active', isChat);
-    tabModels.classList.toggle('active', isModels);
-    tabSearch.classList.toggle('active', isSearch);
-    toggleSidebarBtn.classList.toggle('hidden', !isChat);
+    if (!isChat) lastSettingsTab = tab;
+    for (const [btn, view, name] of [
+      [tabAppearance, appearanceView, 'appearance'],
+      [tabModels, modelsView, 'models'],
+      [tabSearch, searchView, 'search'],
+    ]) {
+      btn.classList.toggle('active', tab === name);
+      btn.toggleAttribute('aria-current', tab === name);
+      view.classList.toggle('hidden', tab !== name);
+    }
+    shell.classList.toggle('in-settings', !isChat);
     chatView.classList.toggle('hidden', !isChat);
-    modelsView.classList.toggle('hidden', !isModels);
-    searchView.classList.toggle('hidden', !isSearch);
+    chatNav.classList.toggle('hidden', !isChat);
+    chatTools.classList.toggle('hidden', !isChat);
+    settingsNav.classList.toggle('hidden', isChat);
+    settingsBtn.classList.toggle('hidden', !isChat);
+    tabChat.classList.toggle('hidden', isChat);
     if (isModels) {
       void refreshStatusAndInstalled().then(() => {
         void loadEnvironment();
@@ -1271,6 +1291,8 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   tabChat.addEventListener('click', () => switchTab('chat'));
   tabModels.addEventListener('click', () => switchTab('models'));
   tabSearch.addEventListener('click', () => switchTab('search'));
+  tabAppearance.addEventListener('click', () => switchTab('appearance'));
+  settingsBtn.addEventListener('click', () => switchTab(lastSettingsTab));
   hubAihubBtn.addEventListener('click', () => switchHubTab('aihub'));
   hubHfBtn.addEventListener('click', () => switchHubTab('hf'));
   hubLocalBtn.addEventListener('click', () => switchHubTab('local'));

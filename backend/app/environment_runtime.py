@@ -362,7 +362,7 @@ def detect_llama_runtimes(
         )
         cuda_reason = (
             f"{tk_prefix}{cuda_compat['reason']} Install llama.exe via `irm https://llama.app/install.ps1 | iex` "
-            "(or set Custom llama.exe Path in Models)."
+            "(or set Custom llama.exe Path in Settings > Models)."
         )
     else:
         # Prefer first x64 CUDA binary that matches GPU+driver; otherwise surface mismatch clearly.
@@ -412,7 +412,7 @@ def detect_llama_runtimes(
             cpu_status = "missing"
             cpu_reason = (
                 "No Windows x64 llama.exe found. Install llama.exe via `irm https://llama.app/install.ps1 | iex` "
-                "or set Custom llama.exe Path in Models."
+                "or set Custom llama.exe Path in Settings > Models."
             )
 
     # Vulkan GPU acceleration for non-NVIDIA GPUs

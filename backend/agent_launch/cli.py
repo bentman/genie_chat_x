@@ -87,7 +87,7 @@ def match_model(wanted: str, choices: list[Choice]) -> Choice:
         if found:
             raise LaunchError(f"'{wanted}' matches several models: {', '.join(c.id for c in found)}. Please be more specific.")
     installed = ", ".join(c.id for c in choices) or "none"
-    raise LaunchError(f"'{wanted}' is not installed. Installed models: {installed}. Add models in GenieChatX's Models tab.")
+    raise LaunchError(f"'{wanted}' is not installed. Installed models: {installed}. Add models in GenieChatX under Settings > Models.")
 
 
 def choose_model(wanted: str | None, remembered: str | None, choices: list[Choice]) -> Choice:
