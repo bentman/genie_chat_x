@@ -156,6 +156,52 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertLess(partial["recommendedGpuLayers"], 40)
         self.assertIn("slower", str(partial["label"]).lower())
 
+        # 20 GiB MoE model on 12 GiB VRAM + 48 GiB free RAM -> MoE CPU-expert offload keeps context on GPU
+        moe = estimate_llama_fit(
+            20 * 1024**3,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=48 * 1024**3,
+            total_phys_bytes=64 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=11 * 1024**3,
+            context_length=32768,
+            model_name="unsloth/Qwen3.6-35B-A3B-GGUF",
+            quant="UD-Q4_K_M",
+            architecture="qwen35",
+            is_moe=True,
+        )
+        self.assertEqual(moe["offloadMode"], "partial_offload")
+        self.assertEqual(moe["recommendedContext"], 32768)
+        self.assertIn("MoE experts", str(moe["label"]))
+
+        # Extra drafter VRAM + q8_0 KV scaling with model_shape
+        shape = {"kvPerToken": 16384, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 0, "isMoe": 0}
+        f16_kv = estimate_llama_fit(
+            6 * 1024**3,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=20 * 1024**3,
+            total_phys_bytes=32 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=11 * 1024**3,
+            context_length=16384,
+            model_shape=shape,
+        )
+        q8_with_draft = estimate_llama_fit(
+            6 * 1024**3,
+            runtime_id="llama-cuda",
+            avail_phys_bytes=20 * 1024**3,
+            total_phys_bytes=32 * 1024**3,
+            total_vram_bytes=12 * 1024**3,
+            free_vram_bytes=11 * 1024**3,
+            context_length=16384,
+            model_shape=shape,
+            kv_type_k="q8_0",
+            kv_type_v="q8_0",
+            extra_vram_bytes=1024**3,
+        )
+        self.assertLess(int(q8_with_draft["estimatedKvBytes"]), int(f16_kv["estimatedKvBytes"]))
+        self.assertGreater(int(q8_with_draft["estimatedNeedBytes"]), int(f16_kv["estimatedNeedBytes"]))
+
         # 35 GiB model on 8 GiB VRAM + 16 GiB RAM -> exceeds
         exceeds = estimate_llama_fit(
             35_000_000_000,
@@ -583,9 +629,18 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
                 moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3,
             )
-            for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 4096"):
+            for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 3071"):
                 self.assertIn(f"\n{line}\n", preset_draft)
             self.assertNotIn("moe-cache-fit", preset_draft)
+
+            # Tight VRAM + drafter lowers fit-ctx instead of forcing 32K layer offload.
+            tight_env = {
+                "memory": {"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3},
+                "gpus": [{"vendor": "nvidia", "totalVramBytes": 8 * 1024**3, "freeVramBytes": 7 * 1024**3}],
+            }
+            tight_entry = {**entry, "sizeBytes": int(5.2 * 1024**3), "ggufMeta": {"contextLength": 65536, "blockCount": 32, "architecture": "qwen35", "headCountKv": 4, "headDimK": 256, "headDimV": 256}}
+            fitted = adapter._drafter_fit_ctx(tight_entry, tight_env, None, drafter)
+            self.assertLess(fitted, 32768)
 
             # A drafter that fails to load is dropped and the model is loaded without it.
             adapter.binary_path = str(q8_file)

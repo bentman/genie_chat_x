@@ -454,6 +454,7 @@ def model_shape_from_config(cfg: dict[str, object], *, slots: int = 4, ubatch: i
         "fixedKvBytes": fixed,
         "vocabSize": vocab,
         "embeddingParams": 0 if c.get("tie_word_embeddings") else vocab * hidden,
+        "isMoe": int(any(int(c.get(k) or 0) > 1 for k in ("num_local_experts", "num_experts", "n_routed_experts"))),
     }
 
 def fetch_model_shape(repo_id: str, card_data: object) -> dict[str, int] | None:
@@ -549,6 +550,8 @@ def estimate_llama_fit(
     model_shape: dict[str, int] | None = None,
     param_count: int | None = None,
     measured_need_bytes: int | None = None,
+    extra_vram_bytes: int = 0,
+    is_moe: bool = False,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
 
@@ -574,23 +577,24 @@ def estimate_llama_fit(
         else _infer_param_billions(model_name, estimated_model_bytes, quant)
     )
     shape = model_shape or {}
-    kv_bytes = (
-        int(shape["fixedKvBytes"] + shape["kvPerToken"] * max(1024, int(context_length or 4096)))
-        if shape.get("kvPerToken")
-        else _estimate_kv_cache_bytes(
-        param_b,
-        context_length,
-        architecture=architecture,
-        layer_count=layer_count,
-        head_count_kv=head_count_kv,
-        head_dim_k=head_dim_k,
-        head_dim_v=head_dim_v,
-        kv_type_k=kv_type_k,
-        kv_type_v=kv_type_v,
-        model_name=model_name,
-        attention_layers=attention_layers,
+    if shape.get("kvPerToken"):
+        k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
+        v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
+        kv_bytes = int(shape["fixedKvBytes"] + shape["kvPerToken"] * ((k_bpe + v_bpe) / 4.0) * max(1024, int(context_length or 4096)))
+    else:
+        kv_bytes = _estimate_kv_cache_bytes(
+            param_b,
+            context_length,
+            architecture=architecture,
+            layer_count=layer_count,
+            head_count_kv=head_count_kv,
+            head_dim_k=head_dim_k,
+            head_dim_v=head_dim_v,
+            kv_type_k=kv_type_k,
+            kv_type_v=kv_type_v,
+            model_name=model_name,
+            attention_layers=attention_layers,
         )
-    )
     weight_bytes = int(estimated_model_bytes)
     if runtime_id == "llama-cuda":
         # llama.cpp keeps an untied input embedding in system RAM; its share of the file is the share of parameters.
@@ -603,8 +607,9 @@ def estimate_llama_fit(
         runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
+    extra_vram = max(0, int(extra_vram_bytes or 0))
     # llama's own figure for a downloaded model replaces the estimate.
-    estimated_need = measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead
+    estimated_need = (measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead) + extra_vram
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
 
     if runtime_id == "llama-cpu":
@@ -678,6 +683,24 @@ def estimate_llama_fit(
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
         }
+
+    # MoE CPU-expert offload (--moe-cache-fit / --cpu-moe): attention, KV, and hot weights stay on GPU.
+    if is_moe or bool(shape.get("isMoe")):
+        non_expert = max(int(weight_bytes * 0.25), min(weight_bytes, 1_500_000_000))
+        moe_vram = non_expert + kv_bytes + runtime_overhead + extra_vram
+        moe_ram = max(0, weight_bytes - non_expert)
+        if moe_vram <= vram_budget and moe_ram <= ram_headroom:
+            return {
+                "tier": "tight",
+                "offloadMode": "partial_offload",
+                "label": f"MoE experts in system RAM ({ctx_text} context on GPU): slower than full GPU",
+                "estimatedNeedBytes": estimated_need,
+                "estimatedKvBytes": kv_bytes,
+                "recommendedContext": context_length,
+                "recommendedGpuLayers": 99,
+                "availBytes": avail_phys_bytes,
+                "availVramBytes": usable_vram,
+            }
 
     # Partial GPU offload: spill remainder to available system RAM only if system RAM can hold it.
     spill_bytes = max(0, estimated_need - vram_budget)

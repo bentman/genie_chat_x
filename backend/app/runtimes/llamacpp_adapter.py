@@ -22,7 +22,7 @@ from app.api.models import (
     ModelActionError,
     estimate_llama_fit,
 )
-from app.api.model_catalog import chat_context_for_memory
+from app.api.model_catalog import chat_context_for_memory, largest_fitting_context
 from app.environment import (
     build_cuda_subprocess_env,
     find_llama_binary,
@@ -455,6 +455,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         moe_cache_fit: bool = False,
         drafter: dict[str, Any] | None = None,
         gpu_total_bytes: int = 0,
+        fit_ctx: int | None = None,
     ) -> tuple[list[str], str, str | None]:
         """Return (command, preset file text, folder the preset's file names are relative to).
 
@@ -493,15 +494,18 @@ class LlamaCppAdapter(RuntimeAdapter):
                 options["spec-draft-model"] = Path(drafter["path"]).as_posix()
                 options["spec-draft-ngl"] = "all" if self.mode == "cuda" else 0
             # llama cannot measure a drafter when it fits a model: set its memory aside, and keep it from
-            # shrinking the conversation to its 4K minimum.
+            # shrinking the conversation below what fits on GPU.
             if not ctx_len:
-                options["fit-ctx"] = min(32768, self._flags_context(entry, 0))
+                target_fit_ctx = min(32768, self._flags_context(entry, 0)) if fit_ctx is None else fit_ctx
+                if target_fit_ctx > 0:
+                    options["fit-ctx"] = target_fit_ctx
             if self.mode == "cuda":
                 options["fit-target"] = 1024 + drafter["memoryBytes"] // 1024**2
             if moe_cache_fit:
-                # llama ignores moe-cache-fit beside a drafter, so the expert cache is sized here.
+                # llama ignores moe-cache-fit beside a drafter, so size the expert cache from remaining VRAM.
                 options["cpu-moe"] = "true"
-                options["moe-cache-mib"] = gpu_total_bytes // 3 // 1024**2
+                avail_mib = max(0, (gpu_total_bytes - drafter["memoryBytes"]) // 1024**2 - 2048)
+                options["moe-cache-mib"] = max(256, avail_mib // 3) if avail_mib >= 768 else avail_mib // 2
         extra, _, _ = self._resolve_launch_flags(binary, self._flags_context(entry, ctx_len), profile)
         flags = iter(extra)
         for flag in flags:
@@ -597,7 +601,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         max_model_ctx = int(meta["contextLength"]) if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
         llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
 
-        def fit_at(context: int) -> dict[str, Any]:
+        def fit_at(context: int, *, extra_vram_bytes: int = 0) -> dict[str, Any]:
             return estimate_llama_fit(
                 int(entry.get("sizeBytes") or 0),
                 runtime_id=self.runtime_id,
@@ -616,6 +620,8 @@ class LlamaCppAdapter(RuntimeAdapter):
                 kv_type_k=llama_cfg.get("kvCacheTypeK"),
                 kv_type_v=llama_cfg.get("kvCacheTypeV"),
                 attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
+                extra_vram_bytes=extra_vram_bytes,
+                is_moe=bool(meta.get("expertCount")),
             )
 
         if has_prof_ctx or self.context_override:
@@ -651,6 +657,52 @@ class LlamaCppAdapter(RuntimeAdapter):
         logical = int(cpu_info.get("logicalCores") or os.cpu_count() or 4)
         threads = int(physical) if isinstance(physical, int) and physical > 0 else max(2, min(16, logical // 2 or 2))
         return ctx_len, gpu_layers, threads, disclosures
+
+    def _drafter_fit_ctx(
+        self,
+        entry: dict[str, Any],
+        env_report: dict[str, Any] | None,
+        profile: dict[str, Any] | None,
+        drafter: dict[str, Any],
+    ) -> int:
+        """Largest GPU-fitting context (up to 32K) alongside a drafter, or 0 to use llama.cpp's 4K floor."""
+        cap = min(32768, self._flags_context(entry, 0))
+        if self.mode != "cuda":
+            return cap
+        mem = (env_report or {}).get("memory") or get_memory_info()
+        gpus = (env_report or {}).get("gpus") or []
+        nv_gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+        if not nv_gpu:
+            return cap
+        meta = entry.get("ggufMeta") or {}
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+        return (
+            largest_fitting_context(
+                cap,
+                lambda ctx: estimate_llama_fit(
+                    int(entry.get("sizeBytes") or 0),
+                    runtime_id=self.runtime_id,
+                    avail_phys_bytes=int(mem["availBytes"]),
+                    total_phys_bytes=int(mem["totalBytes"]),
+                    total_vram_bytes=nv_gpu.get("totalVramBytes"),
+                    free_vram_bytes=nv_gpu.get("freeVramBytes"),
+                    context_length=ctx,
+                    model_name=str(entry.get("name") or ""),
+                    quant=str(entry.get("precision") or ""),
+                    layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
+                    architecture=str(meta.get("architecture") or ""),
+                    head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
+                    head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
+                    head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
+                    kv_type_k=llama_cfg.get("kvCacheTypeK"),
+                    kv_type_v=llama_cfg.get("kvCacheTypeV"),
+                    attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
+                    extra_vram_bytes=int(drafter.get("memoryBytes") or 0),
+                    is_moe=bool(meta.get("expertCount")),
+                ),
+            )
+            or 0
+        )
 
     def _format_launch_error(self, code: int | None) -> str:
         lines = list(self._stderr_tail)
@@ -867,6 +919,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 18182
 
+        fit_ctx = self._drafter_fit_ctx(entry, env_report, profile, drafter) if (drafter and not ctx_len) else None
         cmd, _, preset_folder = self._build_launch_command(
             binary=binary,
             entry=entry,
@@ -880,6 +933,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             moe_cache_fit=moe_cache_fit,
             drafter=drafter,
             gpu_total_bytes=gpu_total_bytes,
+            fit_ctx=fit_ctx,
         )
 
         self._stderr_tail.clear()

@@ -2,8 +2,6 @@
 
 Runs a terminal coding agent on a local GenieChatX model. Supported agents: Claude Code (`claude`), Codex CLI (`codex`), Copilot CLI (`copilot`), and Antigravity CLI (`agy`).
 
-Current status and open items: [HANDOFF.md](HANDOFF.md).
-
 ## Usage
 
 ```powershell
@@ -70,10 +68,10 @@ Agents typed without `genie` use their usual cloud models.
 
 ## Context and limits
 
-- x64 (`llama serve`): no `-c` or `-ngl` is passed. `llama serve` uses the model's own context and fits it and the GPU layers to free memory (its `--fit` default). The launcher reads the result from `/props`. A saved chat context size does not apply.
+- x64 (`llama serve`): when `--context` is omitted, `llama serve` starts with the model's own context and fits it and the GPU layers to free memory (`--fit`). On CUDA, if that lands below 32,768 tokens (without a saved KV-cache override), the launcher retries with `Q8_0` KV cache and then with GPU weights + system-RAM KV (`-nkvo`) at the target context. Saved chat context sizes do not apply.
 - ARM64 (`geniex serve`): starts at the model's reported maximum and steps down to the largest comfortable fit in free system memory. Tight fits are accepted only up to 32,768 tokens. A model with no reported maximum starts at 65,536, or its saved profile size if larger.
 - Below 32,768 tokens, the user is warned.
-- Models with less than 16,384 tokens are refused.
+- Models with less than 16,384 tokens are refused (`agy` requires at least 24,576 tokens).
 - Reply size: a quarter of the context, at most 32,000 tokens.
 - Below 100,000 tokens: Claude's per-file read size is reduced and Codex plugins are off.
 - Tool descriptions are shortened only when tools exceed 35% of the context.

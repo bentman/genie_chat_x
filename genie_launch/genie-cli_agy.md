@@ -16,14 +16,14 @@
             "modelName": "gemini-api://127.0.0.1:<gateway-port>/models/genie-local",
             "label": "<model id> (local)",
             "maxTokens": 32768,
-            "maxOutputTokens": 8192
+            "maxOutputTokens": 4096
           }
         }
       }
     }
     ```
 
-  - `maxTokens` is the session context and `maxOutputTokens` a quarter of it (at most 32,000), so agy compacts before the context is full.
+  - `maxTokens` is the session context (values between `32,768` and `65,535` are clamped to `32,768`). `maxOutputTokens` is capped at `4,096` below `65,536` tokens, and otherwise a quarter of `maxTokens` (at most `32,000`), so agy compacts before the context is full.
 - **Implementation Guardrails for `agy`:**
   - `~/.gemini/antigravity-cli/settings.json` is not edited. `GOOGLE_GEMINI_BASE_URL` and `GEMINI_API_KEY` are set only in the agent process environment.
   - `agy` is given the custom model `genie-local`; the gateway answers for it with the active model, whose server alias is the installed model id.
