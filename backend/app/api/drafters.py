@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,10 @@ _REVIEWED = {
 }
 _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
 _FILE_RE = re.compile(r"^(?:[\w.+-]+/)*[\w.+-]+\.gguf$", re.IGNORECASE)
+_SEARCH_CACHE_SECONDS = 600.0
+_SEARCH_CACHE_MAX = 64
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE: dict[str, tuple[float, list[tuple[str, str, int, str]]]] = {}
 
 
 def parse_id(drafter_id: str) -> tuple[str, str]:
@@ -183,29 +189,82 @@ def _gguf_sizes(repo: str) -> tuple[dict[str, int], dict[str, Any]]:
     return sizes, info
 
 
-def search(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
+def _canonical_repo_id(target: str) -> str:
+    """Resolve canonical Hugging Face repo casing (base_model:drafter filters are case-sensitive)."""
+    try:
+        meta = _hf_get_json(f"https://huggingface.co/api/models/{urllib.parse.quote(target)}")
+    except ModelActionError:
+        return target
+    return str(meta.get("id") or target) if isinstance(meta, dict) else target
+
+
+def _published_for(repo: str, info: dict[str, Any]) -> list[tuple[str, str, int, str]]:
+    """Fetch (repo, file, size, source) tuples published with `repo` or declaring it as base_model:drafter."""
+    items: list[tuple[str, str, int, str]] = []
+    siblings = info.get("siblings") or []
+    for s in siblings:
+        if not isinstance(s, dict):
+            continue
+        file = str(s.get("rfilename") or "")
+        if not file.lower().endswith(".gguf") or not _is_drafter_name(file):
+            continue
+        lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else {}
+        items.append((repo, file, int(s.get("size") or lfs.get("size") or 0), "model"))
+
+    base = (info.get("cardData") or {}).get("base_model")
+    raw_target = str((base[0] if isinstance(base, list) and base else base) or "") or re.sub(r"-gguf$", "", repo, flags=re.I)
+    exact = _stem(repo) in {_stem(raw_target), raw_target.replace("/", "_").casefold()}
+    target = _canonical_repo_id(raw_target)
+    query = urllib.parse.urlencode(
+        [("filter", f"base_model:drafter:{target}"), ("filter", "gguf"), ("sort", "downloads"),
+         ("expand[]", "tags"), ("limit", "6")]
+    )
+    try:
+        declared = _hf_get_json(f"https://huggingface.co/api/models?{query}")
+    except ModelActionError:
+        return items
+    for item in declared if isinstance(declared, list) else []:
+        other = str(item.get("id") or "")
+        if not _REPO_RE.match(other) or "superseded" in (item.get("tags") or []):
+            continue
+        try:
+            files, _ = _gguf_sizes(other)
+        except ModelActionError:
+            continue
+        source = "declared" if exact else "base"
+        items.extend((other, f, n, source) for f, n in files.items())
+    return items
+
+
+def search(
+    entry: dict[str, Any],
+    cache_dir: Path,
+    *,
+    repo_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Ask Hugging Face for drafters as well. Only repository names are sent."""
     repo = str(entry.get("name") or "").split(":")[0]
     found: list[dict[str, Any] | None] = list(known(entry, cache_dir))
     if entry.get("source") != "hf_cache" or not _REPO_RE.match(repo):
         return ranked(found)
-    sizes, info = _gguf_sizes(repo)
-    found += [make(cache_dir, repo, f, n, "model") for f, n in sizes.items() if _is_drafter_name(f)]
-
-    base = (info.get("cardData") or {}).get("base_model")
-    target = str((base[0] if isinstance(base, list) and base else base) or "") or re.sub(r"-gguf$", "", repo, flags=re.I)
-    exact = _stem(repo) in {_stem(target), target.replace("/", "_").casefold()}
-    query = urllib.parse.urlencode(
-        [("filter", f"base_model:drafter:{target}"), ("filter", "gguf"), ("sort", "downloads"),
-         ("expand[]", "tags"), ("limit", "6")]
-    )
-    declared = _hf_get_json(f"https://huggingface.co/api/models?{query}")
-    for item in declared if isinstance(declared, list) else []:
-        other = str(item.get("id") or "")
-        if not _REPO_RE.match(other) or "superseded" in (item.get("tags") or []):
-            continue
-        files, _ = _gguf_sizes(other)
-        found += [make(cache_dir, other, f, n, "declared" if exact else "base") for f, n in files.items()]
+    cache_key = repo.casefold()
+    now = time.monotonic()
+    with _SEARCH_CACHE_LOCK:
+        cached_entry = _SEARCH_CACHE.get(cache_key)
+    if cached_entry and now - cached_entry[0] <= _SEARCH_CACHE_SECONDS:
+        remote_items = cached_entry[1]
+    else:
+        if repo_info is not None:
+            info = repo_info
+        else:
+            _, info = _gguf_sizes(repo)
+        remote_items = _published_for(repo, info)
+        with _SEARCH_CACHE_LOCK:
+            if len(_SEARCH_CACHE) >= _SEARCH_CACHE_MAX and cache_key not in _SEARCH_CACHE:
+                oldest = min(_SEARCH_CACHE, key=lambda key: _SEARCH_CACHE[key][0])
+                _SEARCH_CACHE.pop(oldest, None)
+            _SEARCH_CACHE[cache_key] = (time.monotonic(), remote_items)
+    found += [make(cache_dir, r, f, n, src) for r, f, n, src in remote_items]
     # What is on this computer keeps its place; the same file found again is not listed twice.
     unique: dict[str, dict[str, Any]] = {}
     for drafter in sorted((d for d in found if d), key=lambda d: _SOURCES.index(d["source"])):

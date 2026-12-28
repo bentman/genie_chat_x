@@ -198,7 +198,13 @@
         <button class="btn btn-secondary" id="refreshModelsBtn" type="button" title="Re-check installed models and server status">Refresh</button>
       </div>
 
-      <div class="pull-banner hidden" id="pullBanner">
+      <div class="panel-tabs" id="modelsTabs" role="tablist" aria-label="Models views">
+        <button class="subtab-btn active" id="modelsTabLibrary" type="button" role="tab" aria-selected="true" aria-controls="modelsLibraryPane">Your models</button>
+        <button class="subtab-btn" id="modelsTabExplore" type="button" role="tab" aria-selected="false" aria-controls="modelsExplorePane">Explore</button>
+        <button class="subtab-btn" id="modelsTabSetup" type="button" role="tab" aria-selected="false" aria-controls="modelsSetupPane">Hardware &amp; setup</button>
+      </div>
+
+      <div class="pull-banner hidden" id="pullBanner" aria-live="polite">
         <div class="pull-top">
           <strong id="pullTitle">Downloading…</strong>
           <span id="pullPct">0%</span>
@@ -207,166 +213,241 @@
         <div class="subtitle" id="pullMsg"></div>
       </div>
 
-      <div class="card">
+      <div class="models-pane" id="modelsLibraryPane" role="tabpanel" aria-labelledby="modelsTabLibrary">
         <div class="toolbar-row" style="justify-content:space-between">
-          <h3 id="installedHeading">Installed models</h3>
+          <span class="subtitle" id="installedHeading">Installed models</span>
           <label class="toggle" title="Apply built-in publisher-documented family presets">
             <input type="checkbox" id="useBuiltinPresetsToggle" checked />
             <span>Use built-in presets</span>
           </label>
         </div>
-        <div id="installedList" class="table-wrap"></div>
-        <div id="drafterList" class="table-wrap"></div>
-        <details class="profile-advanced" id="serverLogDetails">
-          <summary>Server log</summary>
-          <button class="btn btn-secondary btn-sm" id="refreshServerLogBtn" type="button">Refresh</button>
-          <pre id="serverLog" style="max-height:320px;overflow:auto;white-space:pre-wrap"></pre>
+
+        <div class="panel-split" id="librarySplit">
+          <div class="panel-split-list">
+            <div id="installedList" class="panel-list"></div>
+          </div>
+          <div class="panel-split-detail" id="libraryDetail">
+            <div id="libraryEmpty" class="panel-empty hidden">
+              <p>No models were found on this computer.</p>
+              <button class="btn btn-primary btn-sm" id="libraryExploreBtn" type="button">Explore models</button>
+            </div>
+            <div id="profileEditorCard" class="model-detail hidden">
+              <div class="model-heading">
+                <div>
+                  <h3 id="profileEditorTitle">Model</h3>
+                  <p class="subtitle" id="profileEditorMeta"></p>
+                </div>
+                <div class="inline-row" id="modelDetailActions">
+                  <button class="btn btn-primary btn-sm" id="modelUseBtn" type="button">Use this model</button>
+                  <button class="btn btn-danger btn-sm" id="modelDeleteBtn" type="button">Delete</button>
+                  <button class="btn btn-secondary btn-sm hidden" id="closeProfileBtn" type="button">Close</button>
+                </div>
+              </div>
+              <dl class="panel-facts" id="modelFacts"></dl>
+              <form class="runtime-config-form model-settings-box" id="profileEditorForm">
+                <h4>Settings</h4>
+                <div class="form-grid">
+                  <label class="field">
+                    <span>Edit Scope</span>
+                    <select id="profScopeSelect"></select>
+                  </label>
+                  <div class="field">
+                    <span>Matched Preset &amp; Source</span>
+                    <div class="subtitle" id="profPresetInfo">None</div>
+                  </div>
+                </div>
+                <label class="field">
+                  <span>Temperature</span>
+                  <div class="model-temperature">
+                    <span class="subtitle">Precise</span>
+                    <input type="range" id="profTemperatureSlider" min="0" max="2" step="0.05" value="0.8" aria-label="Temperature slider" />
+                    <span class="subtitle">Creative</span>
+                    <input type="number" id="profTemperature" min="0" max="2" step="0.05" placeholder="Inherit" class="temp-num" />
+                  </div>
+                </label>
+                <div class="form-grid">
+                  <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" step="1024" placeholder="Inherit" /></label>
+                  <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" step="128" placeholder="Inherit" /></label>
+                  <label class="field"><span>Think Support</span>
+                    <select id="profThinkSupported">
+                      <option value="">Inherit / Unknown</option>
+                      <option value="true">Supported</option>
+                      <option value="false">Unsupported</option>
+                    </select>
+                  </label>
+                  <label class="field"><span>Default Think State</span>
+                    <select id="profThinkDefault">
+                      <option value="">Inherit</option>
+                      <option value="false">Off</option>
+                      <option value="true">On</option>
+                    </select>
+                  </label>
+                  <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
+                  <label class="field hidden" id="profMoeModeField"><span>Model split (MoE)</span>
+                    <select id="profMoeMode">
+                      <option value="">Automatic (recommended)</option>
+                      <option value="cpu_experts">Experts in RAM + GPU cache</option>
+                      <option value="gpu">Whole model on GPU</option>
+                    </select>
+                  </label>
+                </div>
+                <div id="profDrafterField" class="model-drafter-box">
+                  <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap">
+                    <span class="field-label">Drafter (helper model for faster replies)</span>
+                    <div class="inline-row" style="flex-wrap:wrap">
+                      <button class="btn btn-secondary btn-sm" id="findDraftersBtn" type="button" title="Sends the model's name to Hugging Face">Find drafters on Hugging Face</button>
+                      <button class="btn btn-secondary btn-sm hidden" id="getDrafterBtn" type="button">Download drafter</button>
+                    </div>
+                  </div>
+                  <select id="profDrafter" class="hidden" aria-hidden="true"></select>
+                  <div id="profDrafterList" class="model-drafter-list" role="radiogroup" aria-label="Drafter"></div>
+                  <span class="subtitle" id="drafterStatus" aria-live="polite"></span>
+                </div>
+                <div class="form-grid hidden" id="profGeniexFields">
+                  <label class="field"><span>Run on</span>
+                    <select id="profCompute">
+                      <option value="">Auto (NPU)</option>
+                      <option value="npu">NPU</option>
+                      <option value="gpu">Graphics (GPU)</option>
+                      <option value="cpu">Processor (CPU)</option>
+                      <option value="hybrid">Mixed (GenieX shares the work out)</option>
+                    </select>
+                  </label>
+                  <label class="field"><span>NPU power</span>
+                    <select id="profPowerMode">
+                      <option value="">Auto (fastest)</option>
+                      <option value="burst">Burst (fastest)</option>
+                      <option value="sustained_high_performance">Sustained high performance</option>
+                      <option value="high_performance">High performance</option>
+                      <option value="balanced">Balanced</option>
+                      <option value="low_balanced">Low balanced</option>
+                      <option value="high_power_saver">High power saver</option>
+                      <option value="power_saver">Power saver</option>
+                      <option value="low_power_saver">Low power saver</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Custom System Prompt (optional; search &amp; attachment instructions preserved)</span>
+                  <textarea id="profSystemPrompt" rows="2" placeholder="Inherit default local assistant prompt"></textarea>
+                </label>
+                <details class="profile-advanced" id="profileAdvancedDetails">
+                  <summary>Advanced — Sampling &amp; GPU/KV Memory</summary>
+                  <div class="form-grid">
+                    <label class="field"><span>Top P</span><input type="number" id="profTopP" min="0" max="1" step="0.05" placeholder="Inherit" /></label>
+                    <label class="field"><span>Top K</span><input type="number" id="profTopK" min="0" max="500" step="1" placeholder="Inherit" /></label>
+                    <label class="field"><span>Min P</span><input type="number" id="profMinP" min="0" max="1" step="0.01" placeholder="Inherit" /></label>
+                    <label class="field"><span>Repeat Penalty</span><input type="number" id="profRepeatPenalty" min="0.5" max="2" step="0.05" placeholder="Inherit" /></label>
+                    <label class="field"><span>Presence Penalty</span><input type="number" id="profPresencePenalty" min="-2" max="2" step="0.1" placeholder="Inherit" /></label>
+                    <label class="field" id="profGpuLayersField"><span>GPU Layers (-ngl)</span><input type="number" id="profGpuLayers" min="0" max="999" step="1" placeholder="Inherit auto-fit" /></label>
+                    <label class="field" id="profFlashAttnField"><span>Flash Attention (-fa)</span>
+                      <select id="profFlashAttn">
+                        <option value="">Inherit</option>
+                        <option value="auto">auto</option>
+                        <option value="on">on</option>
+                        <option value="off">off</option>
+                      </select>
+                    </label>
+                    <label class="field" id="profKvKField"><span>KV Cache Type K (-ctk)</span>
+                      <select id="profKvK">
+                        <option value="">Inherit (f16)</option>
+                        <option value="f16">f16</option>
+                        <option value="q8_0">q8_0</option>
+                      </select>
+                    </label>
+                    <label class="field" id="profKvVField"><span>KV Cache Type V (-ctv)</span>
+                      <select id="profKvV">
+                        <option value="">Inherit (f16)</option>
+                        <option value="f16">f16</option>
+                        <option value="q8_0">q8_0 (requires Flash Attn)</option>
+                      </select>
+                    </label>
+                  </div>
+                </details>
+                <details class="profile-advanced" id="profServerFields">
+                  <summary>Advanced — Server settings &amp; extra llama options</summary>
+                  <div class="form-grid">
+                    <label class="field"><span>Replies at once</span><input type="number" id="profParallel" min="1" max="64" step="1" placeholder="Auto" /></label>
+                    <label class="field"><span>Memory for remembering chats (MiB)</span><input type="number" id="profCacheRam" min="-1" step="1" placeholder="Auto (8192; 0 = off, -1 = no limit)" /></label>
+                    <label class="field"><span>Unload when idle for (seconds)</span><input type="number" id="profIdleSleep" min="1" max="86400" step="1" placeholder="Never" /></label>
+                  </div>
+                  <div class="form-grid hidden" id="profMoeAdvancedFields">
+                    <label class="field"><span>Expert cache on GPU (MiB)</span><input type="number" id="profMoeCacheMib" min="0" max="65536" step="256" placeholder="Automatic" /></label>
+                    <label class="field"><span>Expert layers in RAM</span><input type="number" id="profNCpuMoe" min="0" max="512" step="1" placeholder="All when split" /></label>
+                    <label class="field"><span>CPU share of cache misses (0 to 1)</span><input type="number" id="profCpuShare" min="0" max="1" step="0.05" placeholder="Auto (0)" /></label>
+                  </div>
+                  <label class="field">
+                    <span>Extra llama options, one per line (the app keeps the address, port and model)</span>
+                    <textarea id="profExtraOptions" rows="3" maxlength="2000" placeholder="--threads-batch 8"></textarea>
+                  </label>
+                  <p class="subtitle">Options such as --tools, --agent or --mcp-servers-config let the model run commands and change files on this PC.</p>
+                </details>
+                <div class="inline-row" style="flex-wrap:wrap">
+                  <button class="btn btn-primary btn-sm" id="saveProfileBtn" type="submit">Save settings</button>
+                  <button class="btn btn-secondary btn-sm" id="resetVariantProfileBtn" type="button">Reset variant</button>
+                  <button class="btn btn-danger btn-sm" id="resetModelProfileBtn" type="button">Reset whole model</button>
+                  <span class="subtitle" id="profileSaveStatus" aria-live="polite"></span>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <details class="profile-advanced" id="drafterListDetails">
+          <summary>Downloaded drafters</summary>
+          <div id="drafterList" class="table-wrap"></div>
         </details>
       </div>
 
-      <div class="card hidden" id="profileEditorCard">
-        <div class="models-header">
-          <div>
-            <h3 id="profileEditorTitle">Model Profile</h3>
-            <p class="subtitle" id="profileEditorMeta"></p>
-          </div>
-          <button class="btn btn-secondary btn-sm" id="closeProfileBtn" type="button">Close</button>
-        </div>
-        <form class="runtime-config-form" id="profileEditorForm">
-          <div class="form-grid">
-            <label class="field">
-              <span>Edit Scope</span>
-              <select id="profScopeSelect"></select>
-            </label>
-            <div class="field">
-              <span>Matched Preset &amp; Source</span>
-              <div class="subtitle" id="profPresetInfo">None</div>
-            </div>
-          </div>
-          <label class="field">
-            <span>Custom System Prompt (optional; search &amp; attachment instructions preserved)</span>
-            <textarea id="profSystemPrompt" rows="2" placeholder="Inherit default local assistant prompt"></textarea>
-          </label>
-          <div class="form-grid">
-            <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" step="1024" placeholder="Inherit" /></label>
-            <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" step="128" placeholder="Inherit" /></label>
-            <label class="field"><span>Think Support</span>
-              <select id="profThinkSupported">
-                <option value="">Inherit / Unknown</option>
-                <option value="true">Supported</option>
-                <option value="false">Unsupported</option>
-              </select>
-            </label>
-            <label class="field"><span>Default Think State</span>
-              <select id="profThinkDefault">
-                <option value="">Inherit</option>
-                <option value="false">Off</option>
-                <option value="true">On</option>
-              </select>
-            </label>
-            <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
-          </div>
-          <div id="profDrafterField">
-            <label class="field">
-              <span>Drafter (a small helper model for faster replies)</span>
-              <select id="profDrafter"></select>
-            </label>
-            <div class="inline-row" style="flex-wrap:wrap">
-              <button class="btn btn-secondary btn-sm" id="findDraftersBtn" type="button" title="Sends the model's name to Hugging Face">Find drafters on Hugging Face</button>
-              <button class="btn btn-secondary btn-sm hidden" id="getDrafterBtn" type="button">Download drafter</button>
-              <span class="subtitle" id="drafterStatus"></span>
-            </div>
-          </div>
-          <div class="form-grid hidden" id="profGeniexFields">
-            <label class="field"><span>Run on</span>
-              <select id="profCompute">
-                <option value="">Auto (NPU)</option>
-                <option value="npu">NPU</option>
-                <option value="gpu">Graphics (GPU)</option>
-                <option value="cpu">Processor (CPU)</option>
-                <option value="hybrid">Mixed (GenieX shares the work out)</option>
-              </select>
-            </label>
-            <label class="field"><span>NPU power</span>
-              <select id="profPowerMode">
-                <option value="">Auto (fastest)</option>
-                <option value="burst">Burst (fastest)</option>
-                <option value="sustained_high_performance">Sustained high performance</option>
-                <option value="high_performance">High performance</option>
-                <option value="balanced">Balanced</option>
-                <option value="low_balanced">Low balanced</option>
-                <option value="high_power_saver">High power saver</option>
-                <option value="power_saver">Power saver</option>
-                <option value="low_power_saver">Low power saver</option>
-              </select>
-            </label>
-          </div>
-          <details class="profile-advanced" id="profileAdvancedDetails">
-            <summary>Advanced — Sampling &amp; GPU/KV Memory</summary>
-            <div class="form-grid">
-              <label class="field"><span>Temperature</span><input type="number" id="profTemperature" min="0" max="2" step="0.05" placeholder="Inherit" /></label>
-              <label class="field"><span>Top P</span><input type="number" id="profTopP" min="0" max="1" step="0.05" placeholder="Inherit" /></label>
-              <label class="field"><span>Top K</span><input type="number" id="profTopK" min="0" max="500" step="1" placeholder="Inherit" /></label>
-              <label class="field"><span>Min P</span><input type="number" id="profMinP" min="0" max="1" step="0.01" placeholder="Inherit" /></label>
-              <label class="field"><span>Repeat Penalty</span><input type="number" id="profRepeatPenalty" min="0.5" max="2" step="0.05" placeholder="Inherit" /></label>
-              <label class="field"><span>Presence Penalty</span><input type="number" id="profPresencePenalty" min="-2" max="2" step="0.1" placeholder="Inherit" /></label>
-              <label class="field" id="profGpuLayersField"><span>GPU Layers (-ngl)</span><input type="number" id="profGpuLayers" min="0" max="999" step="1" placeholder="Inherit auto-fit" /></label>
-              <label class="field" id="profFlashAttnField"><span>Flash Attention (-fa)</span>
-                <select id="profFlashAttn">
-                  <option value="">Inherit</option>
-                  <option value="auto">auto</option>
-                  <option value="on">on</option>
-                  <option value="off">off</option>
-                </select>
-              </label>
-              <label class="field" id="profKvKField"><span>KV Cache Type K (-ctk)</span>
-                <select id="profKvK">
-                  <option value="">Inherit (f16)</option>
-                  <option value="f16">f16</option>
-                  <option value="q8_0">q8_0</option>
-                </select>
-              </label>
-              <label class="field" id="profKvVField"><span>KV Cache Type V (-ctv)</span>
-                <select id="profKvV">
-                  <option value="">Inherit (f16)</option>
-                  <option value="f16">f16</option>
-                  <option value="q8_0">q8_0 (requires Flash Attn)</option>
-                </select>
-              </label>
-            </div>
-          </details>
-          <details class="profile-advanced" id="profServerFields">
-            <summary>Advanced — Server settings &amp; extra llama options</summary>
-            <div class="form-grid">
-              <label class="field"><span>Replies at once</span><input type="number" id="profParallel" min="1" max="64" step="1" placeholder="Auto" /></label>
-              <label class="field"><span>Memory for remembering chats (MiB)</span><input type="number" id="profCacheRam" min="-1" step="1" placeholder="Auto (8192; 0 = off, -1 = no limit)" /></label>
-              <label class="field"><span>Processor share, large MoE models (0 to 1)</span><input type="number" id="profCpuShare" min="0" max="1" step="0.05" placeholder="Auto (0)" /></label>
-              <label class="field"><span>Unload when idle for (seconds)</span><input type="number" id="profIdleSleep" min="1" max="86400" step="1" placeholder="Never" /></label>
-            </div>
-            <label class="field">
-              <span>Extra llama options, one per line (the app keeps the address, port and model)</span>
-              <textarea id="profExtraOptions" rows="3" maxlength="2000" placeholder="--threads-batch 8"></textarea>
-            </label>
-            <p class="subtitle">Options such as --tools, --agent or --mcp-servers-config let the model run commands and change files on this PC.</p>
-          </details>
-          <div class="inline-row" style="flex-wrap:wrap">
-            <button class="btn btn-primary btn-sm" id="saveProfileBtn" type="submit">Save Profile</button>
-            <button class="btn btn-secondary btn-sm" id="resetVariantProfileBtn" type="button">Reset Variant</button>
-            <button class="btn btn-danger btn-sm" id="resetModelProfileBtn" type="button">Reset Whole Model</button>
-            <span class="subtitle" id="profileSaveStatus"></span>
-          </div>
-        </form>
-      </div>
-
-      <div class="card">
-        <h3>Get a model</h3>
-        <div class="subtabs">
-          <button class="subtab-btn active" id="hubAihubBtn" type="button">Qualcomm AI Hub (NPU)</button>
-          <button class="subtab-btn" id="hubHfBtn" type="button">Hugging Face (GGUF)</button>
-          <button class="subtab-btn" id="hubLocalBtn" type="button">Local Models</button>
+      <div class="models-pane hidden" id="modelsExplorePane" role="tabpanel" aria-labelledby="modelsTabExplore">
+        <div class="subtabs" id="exploreSourceTabs">
+          <button class="subtab-btn active" id="hubHfBtn" type="button">Hugging Face (GGUF)</button>
+          <button class="subtab-btn hidden" id="hubAihubBtn" type="button">Qualcomm AI Hub (NPU)</button>
+          <button class="subtab-btn" id="hubLocalBtn" type="button">Local file or folder</button>
         </div>
 
-        <div id="panelAihub">
+        <div id="panelHf" class="explore-hf">
+          <form class="model-search-bar" id="hfSearchForm">
+            <label class="field search-field">
+              <span>Search Hugging Face</span>
+              <input type="search" id="hfQueryInput" placeholder="Name of a model, such as qwen3 or gemma" />
+            </label>
+            <label class="field sort-field">
+              <span>Sort by</span>
+              <select id="hfSortSelect">
+                <option value="trending_score">Trending</option>
+                <option value="downloads">Most downloaded</option>
+                <option value="likes">Most liked</option>
+                <option value="last_modified">Newest</option>
+              </select>
+            </label>
+            <button class="btn btn-primary" type="submit">Search</button>
+          </form>
+          <div class="model-families" id="hfFamiliesBar" role="group" aria-label="Supported model families"></div>
+          <p class="subtitle" id="hfSearchStatus" aria-live="polite"></p>
+          <div class="panel-split hidden" id="hfExploreSplit">
+            <div class="panel-split-list">
+              <div id="hfResults" class="panel-list"></div>
+            </div>
+            <div class="panel-split-detail">
+              <div id="hfInspectWrap" class="hf-inspect-wrap hidden">
+                <div class="model-heading">
+                  <div>
+                    <h3 id="hfInspectTitle"></h3>
+                    <p class="subtitle" id="hfInspectSummary"></p>
+                  </div>
+                  <a class="btn btn-quiet btn-sm hidden" id="hfOpenPageLink" href="#" target="_blank" rel="noopener noreferrer">Open on Hugging Face</a>
+                </div>
+                <p class="subtitle hf-inspect-note" id="hfInspectNote"></p>
+                <dl class="panel-facts" id="hfInspectFacts"></dl>
+                <p class="subtitle hidden" id="hfInspectMoeNote"></p>
+                <div id="hfVariantsTable" class="hf-inspect-body"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="panelAihub" class="card hidden">
           <div class="toolbar-row">
             <span class="subtitle">Shows models compatible with your chipset by default.</span>
             <label class="toggle">
@@ -377,23 +458,7 @@
           <div id="aihubList" class="table-wrap"></div>
         </div>
 
-        <div id="panelHf" class="hidden">
-          <form class="search-row" id="hfSearchForm">
-            <input type="text" id="hfQueryInput" placeholder="Search Hugging Face GGUF models (e.g., Qwen3 4B, Llama 3.2 3B, Gemma)…" />
-            <button class="btn btn-primary" type="submit">Search HF</button>
-          </form>
-          <div id="hfResults" class="hf-results"></div>
-          <div id="hfInspectWrap" class="hf-inspect-wrap hidden">
-            <div class="hf-inspect-head">
-              <h4 id="hfInspectTitle"></h4>
-              <span class="subtitle" id="hfInspectSummary"></span>
-            </div>
-            <p class="subtitle hf-inspect-note" id="hfInspectNote"></p>
-            <div id="hfVariantsTable" class="hf-inspect-body"></div>
-          </div>
-        </div>
-
-        <div id="panelLocal" class="hidden">
+        <div id="panelLocal" class="card hidden">
           <p class="subtitle" id="localImportHint">Copy a local model folder or <code>.zip</code> into GenieX.</p>
           <form class="local-form" id="localImportForm">
             <input type="text" id="localNameInput" placeholder="Model name (e.g., my-qwen-4b)" required />
@@ -407,40 +472,47 @@
         </div>
       </div>
 
+      <div class="models-pane hidden" id="modelsSetupPane" role="tabpanel" aria-labelledby="modelsTabSetup">
+        <details class="card env-card" id="envDetails" open>
+          <summary>
+            <span>Hardware &amp; setup</span>
+            <span class="badge" id="envSummaryBadge">Checking…</span>
+          </summary>
+          <div id="envContent" class="env-content"></div>
+          <form class="runtime-config-form" id="runtimeConfigForm">
+            <hr class="divider" />
+            <div class="form-grid">
+              <label class="field" id="cfgLlamaPathField">
+                <span>Custom llama.exe Path (optional)</span>
+                <input type="text" id="cfgLlamaPath" placeholder="Auto-detected from PATH (install via: irm https://llama.app/install.ps1 | iex)" />
+              </label>
+              <label class="field" id="cfgContextSizeField">
+                <span>Context Length (optional GGUF override, e.g. 4096 / 8192)</span>
+                <input type="number" id="cfgContextSize" min="1024" step="1024" placeholder="Auto (GGUF: 8192)" />
+              </label>
+              <label class="field" id="cfgKeepAliveField">
+                <span>Keep Model Warm (GenieX idle seconds, takes effect on start)</span>
+                <input type="number" id="cfgKeepAlive" min="60" max="86400" step="60" placeholder="900" />
+              </label>
+            </div>
+            <label class="field hidden" id="cfgGeniexOptionsField">
+              <span>Extra GenieX options, one per line (used the next time GenieX starts)</span>
+              <textarea id="cfgGeniexOptions" rows="2" maxlength="2000" placeholder="--load-mode mmap"></textarea>
+            </label>
+            <div class="inline-row">
+              <button class="btn btn-secondary btn-sm" id="saveRuntimeCfgBtn" type="submit">Save Runtime Settings</button>
+              <button class="btn btn-secondary btn-sm" id="rescanEnvBtn" type="button">Re-scan Hardware</button>
+              <span class="subtitle" id="runtimeCfgStatus"></span>
+            </div>
+          </form>
+        </details>
 
-      <details class="card env-card" id="envDetails">
-        <summary>
-          <span>Hardware &amp; setup</span>
-          <span class="badge" id="envSummaryBadge">Checking…</span>
-        </summary>
-        <div id="envContent" class="env-content"></div>
-        <form class="runtime-config-form" id="runtimeConfigForm">
-          <hr class="divider" />
-          <div class="form-grid">
-            <label class="field" id="cfgLlamaPathField">
-              <span>Custom llama.exe Path (optional)</span>
-              <input type="text" id="cfgLlamaPath" placeholder="Auto-detected from PATH (install via: irm https://llama.app/install.ps1 | iex)" />
-            </label>
-            <label class="field" id="cfgContextSizeField">
-              <span>Context Length (optional GGUF override, e.g. 4096 / 8192)</span>
-              <input type="number" id="cfgContextSize" min="1024" step="1024" placeholder="Auto (GGUF: 8192)" />
-            </label>
-            <label class="field" id="cfgKeepAliveField">
-              <span>Keep Model Warm (GenieX idle seconds, takes effect on start)</span>
-              <input type="number" id="cfgKeepAlive" min="60" max="86400" step="60" placeholder="900" />
-            </label>
-          </div>
-          <label class="field hidden" id="cfgGeniexOptionsField">
-            <span>Extra GenieX options, one per line (used the next time GenieX starts)</span>
-            <textarea id="cfgGeniexOptions" rows="2" maxlength="2000" placeholder="--load-mode mmap"></textarea>
-          </label>
-          <div class="inline-row">
-            <button class="btn btn-secondary btn-sm" id="saveRuntimeCfgBtn" type="submit">Save Runtime Settings</button>
-            <button class="btn btn-secondary btn-sm" id="rescanEnvBtn" type="button">Re-scan Hardware</button>
-            <span class="subtitle" id="runtimeCfgStatus"></span>
-          </div>
-        </form>
-      </details>
+        <details class="card profile-advanced" id="serverLogDetails">
+          <summary>Server log</summary>
+          <button class="btn btn-secondary btn-sm" id="refreshServerLogBtn" type="button" style="align-self:flex-start">Refresh</button>
+          <pre id="serverLog" style="max-height:320px;overflow:auto;white-space:pre-wrap"></pre>
+        </details>
+      </div>
     </section>
 
     <section class="view-models view-narrow hidden" id="searchView">

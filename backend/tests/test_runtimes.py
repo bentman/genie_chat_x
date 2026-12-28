@@ -596,8 +596,33 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             gpu = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
             adapter._supports_moe_cache_fit = True
             self.assertTrue(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None))
+            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="gpu"))
+            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="cpu_experts"))
             self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, 20))
             self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", {**moe, "sizeBytes": 4 * 1024**3}, gpu, None))
+
+            # Explicit cpu_experts mode emits cpu-moe and computed moe-cache-mib without moe-cache-fit.
+            _, preset_moe, _ = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
+                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+                profile={"llama": {"moeMode": "cpu_experts"}},
+                moe_cache_mib=1536,
+            )
+            self.assertIn("\ncpu-moe = true\n", preset_moe)
+            self.assertIn("\nmoe-cache-mib = 1536\n", preset_moe)
+            self.assertNotIn("moe-cache-fit", preset_moe)
+
+            # Explicit nCpuMoe keeps cpu-moe and moe-cache-fit out of the preset.
+            _, preset_ncpu, _ = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
+                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+                profile={"llama": {"moeMode": "cpu_experts", "nCpuMoe": 12}},
+                moe_cache_mib=1024,
+            )
+            self.assertIn("\nn-cpu-moe = 12\n", preset_ncpu)
+            self.assertIn("\nmoe-cache-mib = 1024\n", preset_ncpu)
+            self.assertNotIn("cpu-moe = true", preset_ncpu)
+            self.assertNotIn("moe-cache-fit", preset_ncpu)
 
             # A drafter from the checked list is picked by itself; one declared on Hugging Face is not.
             checked_repo = "magnitudedev/Qwen3.5-4B-DFlash-GGUF"
@@ -632,6 +657,23 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 3071"):
                 self.assertIn(f"\n{line}\n", preset_draft)
             self.assertNotIn("moe-cache-fit", preset_draft)
+
+            _, preset_draft_measured, _ = adapter._build_launch_command(
+                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+                moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3, moe_cache_mib=1792,
+            )
+            self.assertIn("\ncpu-moe = true\n", preset_draft_measured)
+            self.assertIn("\nmoe-cache-mib = 1792\n", preset_draft_measured)
+            self.assertNotIn("moe-cache-fit", preset_draft_measured)
+
+            with patch.object(adapter, "_fitted_gpu_bytes", return_value=(4 * 1024**3, 12 * 1024**3)):
+                sized = adapter._resolve_moe_cache_mib(
+                    r"C:\Apps\llama.exe", entry, None,
+                    ctx_len=8192, gpu_total_bytes=12 * 1024**3, drafter=drafter, explicit_moe=True,
+                )
+            self.assertGreater(sized or 0, 1024)
+            self.assertLess(sized or 0, 4096)
 
             # Tight VRAM + drafter lowers fit-ctx instead of forcing 32K layer offload.
             tight_env = {

@@ -20,15 +20,19 @@ SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "pre
 THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
 LLAMA_KEYS = (
     "gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter",
+    "moeMode", "moeCacheMib", "nCpuMoe",
     "parallel", "cacheRam", "cpuShare", "idleSleep", "extraOptions",
 )
 # Profile key -> (llama option, whole number, lowest, highest).
 LLAMA_SERVER_KEYS = {
     "parallel": ("parallel", True, 1, 64),
     "cacheRam": ("cache-ram", True, -1, 1_048_576),
+    "moeCacheMib": ("moe-cache-mib", True, 0, 65_536),
+    "nCpuMoe": ("n-cpu-moe", True, 0, 512),
     "cpuShare": ("moe-cache-cpu-share", False, 0.0, 1.0),
     "idleSleep": ("sleep-idle-seconds", True, 1, 86_400),
 }
+_MOE_MODE_VALUES = {"auto", "gpu", "cpu_experts"}
 # GenieX settings sent with each request; the names are GenieX's own.
 GENIEX_CHOICES = {
     "compute": ("npu", "gpu", "cpu", "hybrid"),
@@ -254,6 +258,15 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                             except ModelActionError as exc:
                                 raise ValueError(str(exc)) from exc
                         l_clean["drafter"] = None if lval == "auto" else lval
+                        continue
+                    if lkey == "moeMode":
+                        if lval is None or lval == "":
+                            l_clean["moeMode"] = None
+                        elif str(lval).lower() in _MOE_MODE_VALUES:
+                            mode = str(lval).lower()
+                            l_clean["moeMode"] = None if mode == "auto" else mode
+                        else:
+                            raise ValueError("llama.moeMode must be 'auto', 'gpu', or 'cpu_experts'.")
                         continue
                     if lkey in LLAMA_SERVER_KEYS:
                         _, whole, low, high = LLAMA_SERVER_KEYS[lkey]

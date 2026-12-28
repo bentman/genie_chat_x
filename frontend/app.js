@@ -130,11 +130,22 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   const aihubList = document.getElementById('aihubList');
   const hfSearchForm = document.getElementById('hfSearchForm');
   const hfQueryInput = document.getElementById('hfQueryInput');
+  const hfSortSelect = document.getElementById('hfSortSelect');
+  const hfFamiliesBar = document.getElementById('hfFamiliesBar');
+  const hfSearchStatus = document.getElementById('hfSearchStatus');
+  const hfExploreSplit = document.getElementById('hfExploreSplit');
   const hfResults = document.getElementById('hfResults');
   const hfInspectWrap = document.getElementById('hfInspectWrap');
   const hfInspectTitle = document.getElementById('hfInspectTitle');
   const hfInspectNote = document.getElementById('hfInspectNote');
   const hfVariantsTable = document.getElementById('hfVariantsTable');
+  const modelsTabLibrary = document.getElementById('modelsTabLibrary');
+  const modelsTabExplore = document.getElementById('modelsTabExplore');
+  const modelsTabSetup = document.getElementById('modelsTabSetup');
+  const modelsLibraryPane = document.getElementById('modelsLibraryPane');
+  const modelsExplorePane = document.getElementById('modelsExplorePane');
+  const modelsSetupPane = document.getElementById('modelsSetupPane');
+  const libraryExploreBtn = document.getElementById('libraryExploreBtn');
   const localImportHint = document.getElementById('localImportHint');
   const localImportForm = document.getElementById('localImportForm');
   const localNameInput = document.getElementById('localNameInput');
@@ -165,12 +176,17 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   let pendingRetryPrompt = null;
   let pendingNoticeAction = null;
   let currentStatus = null;
-  let currentHubTab = 'aihub';
+  let currentHubTab = 'hf';
+  let currentModelsView = 'library';
+  let hfLoadedOnce = false;
+  let hfSelectedFamily = '';
+  let hfSearchRequest = 0;
   const sessionThinkManualByModel = {};
   const modelUiState = {
     activePullTimer: null,
     installedSummaryById: {},
     editingProfileTarget: null,
+    selectedModelTarget: null,
     editingResolved: null,
   };
   const modelUi = createModelUi({
@@ -233,6 +249,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     applyModelThinkState,
     openProfileEditor,
     populateProfileFormFromResolved,
+    renderProfileInputsForScope,
     renderInstalledTable,
     loadAihubList,
     inspectHfRepo,
@@ -1032,8 +1049,14 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         if (status.loadState === 'loading') {
           statusText.textContent = `${status.runtimeLabel} Loading model…`;
         } else {
+          const loadedExtra = [
+            status.moeSplit
+              ? (status.moeCacheMib > 0 ? `MoE ${(status.moeCacheMib / 1024).toFixed(1)}G cache` : 'MoE split')
+              : '',
+            status.loadedDrafter ? `+${String(status.loadedDrafter).split('/').pop()}` : '',
+          ].filter(Boolean).join(', ');
           const loadedDesc = status.loadedModel
-            ? `loaded: ${status.loadedModel}${status.loadedDevice ? ` (${status.loadedDevice})` : ''}`
+            ? `loaded: ${status.loadedModel}${status.loadedDevice ? ` (${status.loadedDevice}${loadedExtra ? `, ${loadedExtra}` : ''})` : ''}`
             : null;
           const detail = loadedDesc || (isGeniex ? (status.cliVersion || 'ready') : 'ready');
           statusText.textContent = `${status.runtimeLabel} Connected (${detail})`;
@@ -1269,12 +1292,35 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     if (isModels) {
       void refreshStatusAndInstalled().then(() => {
         void loadEnvironment();
-        if (currentStatus?.capabilities?.supportsAihub) {
-          void loadAihubList();
+        if (currentModelsView === 'explore') {
+          if (currentHubTab === 'hf' && !hfLoadedOnce) void runHfSearch();
+          if (currentHubTab === 'aihub' && currentStatus?.capabilities?.supportsAihub) void loadAihubList();
         }
       });
     } else if (isSearch) {
       void loadSearchConfig();
+    }
+  }
+
+  function switchModelsView(view) {
+    currentModelsView = view;
+    const views = [
+      ['library', modelsTabLibrary, modelsLibraryPane],
+      ['explore', modelsTabExplore, modelsExplorePane],
+      ['setup', modelsTabSetup, modelsSetupPane],
+    ];
+    for (const [id, tabBtn, pane] of views) {
+      const selected = id === view;
+      tabBtn.classList.toggle('active', selected);
+      tabBtn.setAttribute('aria-selected', String(selected));
+      tabBtn.tabIndex = selected ? 0 : -1;
+      pane.classList.toggle('hidden', !selected);
+    }
+    if (view === 'explore') {
+      if (currentHubTab === 'hf' && !hfLoadedOnce) void runHfSearch();
+      if (currentHubTab === 'aihub' && currentStatus?.capabilities?.supportsAihub) void loadAihubList();
+    } else if (view === 'setup') {
+      void loadEnvironment();
     }
   }
 
@@ -1286,7 +1332,22 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     panelAihub.classList.toggle('hidden', hub !== 'aihub');
     panelHf.classList.toggle('hidden', hub !== 'hf');
     panelLocal.classList.toggle('hidden', hub !== 'local');
+    if (hub === 'aihub' && currentStatus?.capabilities?.supportsAihub) void loadAihubList();
+    if (hub === 'hf' && !hfLoadedOnce) void runHfSearch();
   }
+
+  const modelsTabButtons = [modelsTabLibrary, modelsTabExplore, modelsTabSetup];
+  modelsTabButtons.forEach((btn, idx) => {
+    const viewId = ['library', 'explore', 'setup'][idx];
+    btn.addEventListener('click', () => switchModelsView(viewId));
+    btn.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      const next = (idx + (ev.key === 'ArrowRight' ? 1 : -1) + modelsTabButtons.length) % modelsTabButtons.length;
+      switchModelsView(['library', 'explore', 'setup'][next]);
+      modelsTabButtons[next].focus();
+    });
+  });
+  libraryExploreBtn?.addEventListener('click', () => switchModelsView('explore'));
 
   tabChat.addEventListener('click', () => switchTab('chat'));
   tabModels.addEventListener('click', () => switchTab('models'));
@@ -1376,89 +1437,135 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     window.close();
   });
 
-  hfSearchForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const q = hfQueryInput.value.trim();
-    if (!q) return;
-    hfResults.textContent = 'Searching Hugging Face…';
-    hfInspectWrap.classList.add('hidden');
+  const HF_FAMILIES = [
+    ['', 'All'],
+    ['qwen', 'Qwen'],
+    ['deepseek', 'DeepSeek'],
+    ['gemma', 'Gemma'],
+    ['llama', 'Llama'],
+    ['mistral', 'Mistral'],
+    ['glm', 'GLM'],
+    ['nemotron', 'Nemotron'],
+    ['lfm', 'LFM'],
+    ['muse', 'Muse'],
+    ['granite', 'Granite'],
+    ['minicpm', 'MiniCPM'],
+  ];
+  const hfCompactFmt = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+
+  function updateFamilyChips() {
+    if (!hfFamiliesBar) return;
+    for (const btn of hfFamiliesBar.querySelectorAll('button')) {
+      btn.setAttribute('aria-pressed', String((btn.dataset.family || '') === hfSelectedFamily));
+    }
+  }
+
+  if (hfFamiliesBar) {
+    for (const [value, label] of HF_FAMILIES) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'btn btn-quiet';
+      chip.dataset.family = value;
+      chip.textContent = label;
+      chip.setAttribute('aria-pressed', String(value === hfSelectedFamily));
+      chip.addEventListener('click', () => {
+        hfSelectedFamily = value;
+        updateFamilyChips();
+        void runHfSearch();
+      });
+      hfFamiliesBar.appendChild(chip);
+    }
+  }
+
+  async function runHfSearch() {
+    const req = ++hfSearchRequest;
+    hfLoadedOnce = true;
+    const typed = hfQueryInput.value.trim();
+    const effectiveQuery = !hfSelectedFamily
+      ? typed
+      : (!typed ? hfSelectedFamily : (typed.toLowerCase().includes(hfSelectedFamily) ? typed : `${hfSelectedFamily} ${typed}`));
+    const sort = hfSortSelect ? hfSortSelect.value : 'trending_score';
+    if (hfSearchStatus) {
+      hfSearchStatus.className = 'subtitle';
+      hfSearchStatus.textContent = 'Searching Hugging Face…';
+    }
     try {
-      const data = await apiJson(`/api/models/hf/search?q=${encodeURIComponent(q)}`);
+      const data = await apiJson(`/api/models/hf/search?q=${encodeURIComponent(effectiveQuery)}&sort=${encodeURIComponent(sort)}`);
+      if (req !== hfSearchRequest) return;
       const rows = data.results || [];
       hfResults.innerHTML = '';
       if (!rows.length) {
-        hfResults.textContent = 'No GGUF repositories matched.';
+        hfExploreSplit?.classList.add('hidden');
+        hfInspectWrap.classList.add('hidden');
+        const familyLabel = HF_FAMILIES.find(([v]) => v === hfSelectedFamily)?.[1] || '';
+        if (hfSearchStatus) {
+          hfSearchStatus.textContent = `No ${familyLabel ? `${familyLabel} ` : ''}models match "${typed || familyLabel}". Try a shorter name.`;
+        }
         return;
       }
-      const bestRepo = rows.find((r) => !r.gated) || rows[0];
-      const head = document.createElement('div');
-      head.className = 'hf-results-head';
-      const headTitle = document.createElement('strong');
-      headTitle.textContent = `Search results (${rows.length})`;
-      const headHint = document.createElement('span');
-      headHint.className = 'subtitle';
-      headHint.textContent = 'Best-fit recommendation selected';
-      head.append(headTitle, headHint);
-      hfResults.appendChild(head);
-
-      const list = document.createElement('div');
-      list.className = 'hf-repo-list';
-      const fmtDownloads = (n) => {
-        const num = Number(n || 0);
-        if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
-        if (num >= 1_000) return `${Math.round(num / 1_000)}K`;
-        return String(num);
-      };
+      const familyLabel = HF_FAMILIES.find(([v]) => v === hfSelectedFamily)?.[1] || '';
+      if (hfSearchStatus) {
+        hfSearchStatus.textContent = `${rows.length} ${familyLabel ? `${familyLabel} ` : ''}model${rows.length === 1 ? '' : 's'} found.`;
+      }
+      hfExploreSplit?.classList.remove('hidden');
+      const firstRepo = rows.find((r) => !r.gated) || rows[0];
       for (const r of rows) {
-        const isBest = r === bestRepo;
+        const isSelected = r === firstRepo;
+        const shortName = r.id.split('/').pop();
+        const owner = r.id.split('/')[0];
         const row = document.createElement('button');
         row.type = 'button';
-        row.className = `hf-repo-row${isBest ? ' active' : ''}`;
+        row.className = 'panel-row';
+        row.setAttribute('aria-pressed', String(isSelected));
 
-        const left = document.createElement('span');
-        left.className = 'hf-repo-main';
-        const name = document.createElement('span');
-        name.className = 'hf-repo-id';
-        name.textContent = r.id;
-        left.appendChild(name);
-        if (isBest) {
-          const rec = document.createElement('span');
-          rec.className = 'badge badge-ok';
-          rec.textContent = 'Best fit';
-          left.appendChild(rec);
-        }
+        const head = document.createElement('span');
+        head.className = 'panel-row-head';
+        const name = document.createElement('strong');
+        name.textContent = shortName;
+        head.appendChild(name);
         if (r.gated) {
           const gated = document.createElement('span');
-          gated.className = 'badge badge-warn';
-          gated.textContent = 'Gated';
-          left.appendChild(gated);
+          gated.className = 'status-badge';
+          gated.textContent = 'Needs sign-in';
+          head.appendChild(gated);
         }
 
-        const right = document.createElement('span');
-        right.className = 'hf-repo-meta';
-        const dl = document.createElement('span');
-        dl.className = 'subtitle';
-        dl.title = `${Number(r.downloads || 0).toLocaleString()} downloads`;
-        dl.textContent = `${fmtDownloads(r.downloads)} ↓`;
-        const action = document.createElement('span');
-        action.className = 'hf-repo-action';
-        action.textContent = 'Inspect →';
-        right.append(dl, action);
+        const meta = document.createElement('span');
+        meta.className = 'subtitle';
+        meta.textContent = [
+          owner,
+          r.isMoe ? 'MoE' : '',
+          r.parameters ? `${hfCompactFmt.format(r.parameters)} params` : '',
+          `${hfCompactFmt.format(r.downloads || 0)} downloads`,
+        ].filter(Boolean).join(' · ');
 
-        row.append(left, right);
+        row.append(head, meta);
         row.addEventListener('click', () => {
-          for (const el of list.querySelectorAll('.hf-repo-row.active')) el.classList.remove('active');
-          row.classList.add('active');
+          for (const el of hfResults.querySelectorAll('.panel-row[aria-pressed="true"]')) {
+            el.setAttribute('aria-pressed', 'false');
+          }
+          row.setAttribute('aria-pressed', 'true');
           void inspectHfRepo(r.id);
+          row.focus({ preventScroll: true });
         });
-        list.appendChild(row);
+        hfResults.appendChild(row);
       }
-      hfResults.appendChild(list);
-      void inspectHfRepo(bestRepo.id);
+      void inspectHfRepo(firstRepo.id);
     } catch (err) {
-      hfResults.textContent = err.message;
+      if (req !== hfSearchRequest) return;
+      hfExploreSplit?.classList.add('hidden');
+      if (hfSearchStatus) {
+        hfSearchStatus.className = 'subtitle badge-err';
+        hfSearchStatus.textContent = `Hugging Face could not be searched: ${err.message}`;
+      }
     }
+  }
+
+  hfSearchForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void runHfSearch();
   });
+  hfSortSelect?.addEventListener('change', () => void runHfSearch());
 
   localImportForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1537,6 +1644,9 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
             kvCacheTypeK: strOrNull(profKvK),
             kvCacheTypeV: strOrNull(profKvV),
             drafter: strOrNull(document.getElementById('profDrafter')),
+            moeMode: strOrNull(document.getElementById('profMoeMode')),
+            moeCacheMib: numOrNull(document.getElementById('profMoeCacheMib')),
+            nCpuMoe: numOrNull(document.getElementById('profNCpuMoe')),
             parallel: numOrNull(document.getElementById('profParallel')),
             cacheRam: numOrNull(document.getElementById('profCacheRam')),
             cpuShare: numOrNull(document.getElementById('profCpuShare')),
@@ -1768,7 +1878,6 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       if (abortController) return 'a reply is still being written.';
       if (promptInput.value.trim() || attachments.length) return 'there is a message you have not sent.';
       if (document.querySelector('.edit-prompt-wrap')) return 'a message is being edited.';
-      if (!profileEditorCard.classList.contains('hidden')) return 'model settings are open for editing.';
       return '';
     },
   });

@@ -413,8 +413,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
 
             if path == "/api/models/hf/search":
                 q = (qs.get("q") or [""])[0]
+                sort = (qs.get("sort") or ["trending_score"])[0]
                 try:
-                    self._send_json(HTTPStatus.OK, {"results": search_hf_gguf(q)})
+                    self._send_json(HTTPStatus.OK, {"results": search_hf_gguf(q, sort=sort)})
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -429,6 +430,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             repo,
                             runtime_id=active.runtime_id,
                             env_report=services.environment,
+                            hf_cache_dir=getattr(active, "hf_cache_dir", None),
                         ),
                     )
                 except ModelActionError as exc:

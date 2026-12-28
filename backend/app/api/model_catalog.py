@@ -162,21 +162,69 @@ def list_aihub_models(
         )
     return {"includeAll": include_all, "models": models}
 
-def search_hf_gguf(query: str, *, limit: int = 12) -> list[dict[str, object]]:
-    """Search Hugging Face for GGUF repositories."""
+_HF_SORT_MAP = {
+    "trending_score": "trendingScore",
+    "downloads": "downloads",
+    "likes": "likes",
+    "last_modified": "lastModified",
+}
+_SEARCH_FETCH_LIMIT = 100
+_SEARCH_RESULT_MAX = 60
+_COMPANION_ARCHES = frozenset({"dflash", "eagle3", "clip"})
+_MOE_NAME_RE = re.compile(r"-A\d+B\b|moe", re.IGNORECASE)
+
+
+def _is_chat_hf_item(item: dict[str, object]) -> bool:
+    gguf = item.get("gguf") if isinstance(item.get("gguf"), dict) else {}
+    arch = str(gguf.get("architecture") or "").strip().lower()
+    if arch in _COMPANION_ARCHES:
+        return False
+    siblings = item.get("siblings")
+    if isinstance(siblings, list) and siblings:
+        has_weights = False
+        for sib in siblings:
+            if not isinstance(sib, dict):
+                continue
+            rfilename = str(sib.get("rfilename") or "")
+            name_l = Path(rfilename).name.lower()
+            if not name_l.endswith(".gguf"):
+                continue
+            if "mmproj" in name_l or "imatrix" in name_l or is_draft_gguf(rfilename):
+                continue
+            has_weights = True
+            break
+        if not has_weights:
+            return False
+    return True
+
+
+def search_hf_gguf(
+    query: str = "",
+    *,
+    sort: str = "trending_score",
+    limit: int = _SEARCH_RESULT_MAX,
+) -> list[dict[str, object]]:
+    """Search Hugging Face for chat-capable GGUF repositories."""
     clean = (query or "").strip()
-    if not clean:
-        raise ModelActionError("Search query cannot be empty.")
-    params = urllib.parse.urlencode(
-        {
-            "search": clean,
-            "filter": "gguf",
-            "sort": "downloads",
-            "direction": "-1",
-            "limit": str(limit),
-        }
-    )
-    data = _hf_get_json(f"{_HF_API_BASE}/models?{params}")
+    sort_key = (sort or "trending_score").strip().lower()
+    api_sort = _HF_SORT_MAP.get(sort_key)
+    if not api_sort:
+        raise ModelActionError(f"Unsupported sort order: {sort_key}")
+    params: list[tuple[str, str]] = [
+        ("filter", "gguf"),
+        ("sort", api_sort),
+        ("direction", "-1"),
+        ("limit", str(_SEARCH_FETCH_LIMIT)),
+        ("expand", "downloads"),
+        ("expand", "likes"),
+        ("expand", "gated"),
+        ("expand", "gguf"),
+        ("expand", "lastModified"),
+        ("expand", "siblings"),
+    ]
+    if clean:
+        params.append(("search", clean))
+    data = _hf_get_json(f"{_HF_API_BASE}/models?{urllib.parse.urlencode(params)}")
     if not isinstance(data, list):
         return []
 
@@ -184,15 +232,29 @@ def search_hf_gguf(query: str, *, limit: int = 12) -> list[dict[str, object]]:
     for item in data:
         if not isinstance(item, dict) or not item.get("id"):
             continue
+        if not _is_chat_hf_item(item):
+            continue
+        repo_id = str(item["id"])
+        gguf = item.get("gguf") if isinstance(item.get("gguf"), dict) else {}
+        arch = str(gguf.get("architecture") or "").strip()
+        total_params = gguf.get("total")
+        ctx_len = gguf.get("context_length")
         out.append(
             {
-                "id": str(item["id"]),
+                "id": repo_id,
                 "downloads": int(item.get("downloads") or 0),
                 "likes": int(item.get("likes") or 0),
                 "gated": bool(item.get("gated", False)),
                 "private": bool(item.get("private", False)),
+                "updatedAt": str(item.get("lastModified") or "") or None,
+                "architecture": arch or None,
+                "parameters": int(total_params) if isinstance(total_params, (int, float)) and total_params > 0 else None,
+                "contextLength": int(ctx_len) if isinstance(ctx_len, int) and ctx_len > 0 else None,
+                "isMoe": bool(_MOE_NAME_RE.search(repo_id)),
             }
         )
+        if len(out) >= limit:
+            break
     return out
 
 def _detect_quant_tag(filename: str) -> str:
@@ -1110,6 +1172,7 @@ def inspect_hf_repo(
     *,
     runtime_id: str = "geniex",
     env_report: dict[str, object] | None = None,
+    hf_cache_dir: Path | None = None,
 ) -> dict[str, object]:
     """Inspect a Hugging Face GGUF repository and annotate quant recommendations."""
     clean_repo = (repo_id or "").strip().strip("/")
@@ -1179,17 +1242,33 @@ def inspect_hf_repo(
         from app.api import drafters as drafters_api
         from app.runtimes.llamacpp_store import llama_hf_cache_dir
 
-        repo_drafters = [
-            d for d in drafters_api.known({"name": clean_repo}, llama_hf_cache_dir())
-            if d.get("repo") and d.get("file")
-        ]
+        cache_dir = hf_cache_dir or llama_hf_cache_dir()
+        hub_entry = {"name": clean_repo, "source": "hf_cache"}
+        try:
+            all_drafters = drafters_api.search(hub_entry, cache_dir, repo_info=data)
+        except ModelActionError:
+            all_drafters = drafters_api.known(hub_entry, cache_dir)
+        repo_drafters = [d for d in all_drafters if d.get("repo") and d.get("file")]
+
+    card = data.get("cardData") if isinstance(data.get("cardData"), dict) else {}
+    raw_base = card.get("base_model")
+    base_models = [raw_base] if isinstance(raw_base, str) else [str(b) for b in (raw_base or []) if isinstance(b, str)]
+    license_name = str(card.get("license_name") or card.get("license") or "").strip() or None
 
     return {
         "repo": clean_repo,
         "runtime": runtime_id,
         "gated": bool(data.get("gated", False)),
         "isVlm": len(analyzed["projectors"]) > 0,
-        "isMoe": bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", clean_repo, re.IGNORECASE)),
+        "isMoe": bool((model_shape and model_shape.get("isMoe")) or _MOE_NAME_RE.search(clean_repo)),
+        "architecture": gguf_arch or None,
+        "parameters": int(gguf_total) if isinstance(gguf_total, (int, float)) and gguf_total > 0 else None,
+        "contextLength": int(gguf_ctx) if isinstance(gguf_ctx, int) and gguf_ctx > 0 else None,
+        "license": license_name,
+        "baseModels": base_models,
+        "downloads": int(data.get("downloads") or 0),
+        "likes": int(data.get("likes") or 0),
+        "updatedAt": str(data.get("lastModified") or "") or None,
         "projectors": analyzed["projectors"],
         "bestProjector": analyzed["bestProjector"],
         "variants": analyzed["variants"],

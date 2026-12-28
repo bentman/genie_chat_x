@@ -25,7 +25,12 @@ from app.api.chat import (
     compute_max_tokens,
 )
 from app.api.files import FileExtractionError, extract_file_text
-from app.api.model_catalog import _classify_gguf_compatibility, _classify_llama_gguf_compatibility, _detect_quant_tag
+from app.api.model_catalog import (
+    _classify_gguf_compatibility,
+    _classify_llama_gguf_compatibility,
+    _detect_quant_tag,
+    search_hf_gguf,
+)
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -434,6 +439,48 @@ class ModelAdvisorTests(unittest.TestCase):
         # llama's measured memory replaces the estimate for a downloaded version.
         q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
         self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))
+
+    def test_search_hf_gguf_supports_empty_query_sort_and_filters_companions(self) -> None:
+        fake_rows = [
+            {
+                "id": "unsloth/Qwen3-30B-A3B-GGUF",
+                "downloads": 50000,
+                "likes": 420,
+                "gated": False,
+                "private": False,
+                "lastModified": "2026-04-01T00:00:00.000Z",
+                "gguf": {"architecture": "qwen3moe", "total": 30_000_000_000, "context_length": 40960},
+                "siblings": [{"rfilename": "Qwen3-30B-A3B-Q4_K_M.gguf"}],
+            },
+            {
+                "id": "someone/Qwen3-DFlash-GGUF",
+                "downloads": 1000,
+                "likes": 10,
+                "gated": False,
+                "gguf": {"architecture": "dflash"},
+                "siblings": [{"rfilename": "qwen3-dflash-Q8_0.gguf"}],
+            },
+            {
+                "id": "someone/Only-Projector-GGUF",
+                "downloads": 500,
+                "likes": 5,
+                "gated": False,
+                "gguf": {"architecture": "clip"},
+                "siblings": [{"rfilename": "mmproj-f16.gguf"}],
+            },
+        ]
+        with patch("app.api.model_catalog._hf_get_json", return_value=fake_rows) as mock_get:
+            rows = search_hf_gguf("", sort="last_modified")
+        url = mock_get.call_args.args[0]
+        self.assertIn("sort=lastModified", url)
+        self.assertNotIn("search=", url)
+        self.assertEqual([r["id"] for r in rows], ["unsloth/Qwen3-30B-A3B-GGUF"])
+        self.assertTrue(rows[0]["isMoe"])
+        self.assertEqual(rows[0]["parameters"], 30_000_000_000)
+        self.assertEqual(rows[0]["contextLength"], 40960)
+        self.assertEqual(rows[0]["architecture"], "qwen3moe")
+        with self.assertRaises(ModelActionError):
+            search_hf_gguf("qwen", sort="bogus")
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):

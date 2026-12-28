@@ -2,7 +2,7 @@
 
 1. Find your graphics card's memory: **Task Manager → Performance → GPU → Dedicated GPU memory** (on Snapdragon X, check your system **Memory** instead).
 2. Find that row in the table for what you want to do.
-3. Search for the model in the **Models** tab—check **Memory Estimate** (for chat) and **Coding Fit** (for `genie`) before downloading.
+3. Search or filter by family in **Models → Explore**—check **Memory Estimate** (for chat) and **Coding Fit** (for `genie`) before downloading.
 
 Quantization tags (`Q4_0`, `Q4_K_M`, `Q6_K`, `Q8_0`) control compression (`UD-` = Unsloth Dynamic, which keeps sensitive attention/tool-call layers at higher precision):
 - **NVIDIA GPU:** `Q4_K_M` / `UD-Q4_K_M` (or Google's `qat-q4_0`) is the best balance of speed, tool-calling accuracy, and context room.
@@ -59,28 +59,28 @@ LFM3 1.7B is text-only. LFM3-VL 2B is best for short image tasks, not long multi
 
 ## Want a stronger model?
 
-MoE models larger than your GPU can still run (slower, since part of the model stays outside graphics memory; more system RAM helps):
+MoE models larger than your GPU can still run (slower, since experts stay in system RAM with a GPU expert cache; more system RAM helps):
 
 | Graphics memory | Try |
 |---|---|
 | 8–12 GB VRAM | Gemma 4 26B-A4B · UD-Q4_K_M |
 | 16–24 GB VRAM | Qwen3.6 35B-A3B · UD-Q4_K_M |
 
-For **chat**, open **Models → Profile** and set **Context** to `32768` (or enable `Q8_0` KV cache + Flash Attention to fit more context in VRAM). For **`genie`**, context is auto-fitted—pass `--context 32768` if you want to override it.
+On **llama.cpp**, **Model split (MoE)** defaults to **Automatic**—putting experts in RAM with a GPU expert cache (sized from remaining VRAM when paired with a drafter). For **chat**, select the model in **Models → Your models** to override **Model split (MoE)**, tune **Expert cache on GPU (MiB)** / **Expert layers in RAM** under **Advanced — Server settings**, or set **Context** to `32768` (or enable `Q8_0` KV cache + Flash Attention to fit more context in VRAM). For **`genie`**, context is auto-fitted—pass `--context 32768` if you want to override it.
 
 ---
 
 ## Tips
 
 - **Thinking:** Turn it on for hard reasoning, off for quick answers or tight agent contexts.
-- **Coding Fit badge:** In the **Models** tab, look for green (**Good (32K+ on GPU)**) before downloading a model for `genie`.
+- **Coding Fit badge:** In **Models → Explore**, look for green (**Good (32K+ on GPU)**) before downloading a model for `genie`.
 - **Avoid:** Qualcomm AI Hub models (don't run on NVIDIA, fixed at 4,096 tokens, and unreliable on Snapdragon) and dense 14B+ full-attention models on 8–12 GB GPUs for coding agents.
 
 ---
 
 ## Where to download
 
-Search for these exact names in the **Models** tab:
+Search for these exact names (or pick their family chip) in **Models → Explore**:
 
 - `LiquidAI/LFM3-1.7B-GGUF`
 - `LiquidAI/LFM3-VL-2B-GGUF`

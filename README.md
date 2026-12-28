@@ -92,37 +92,39 @@ To check Python, hardware, and runtime status without changing anything:
 
 ### Add a Model
 
-Open the **Models** tab (see [MODEL_EXAMPLES.md](MODEL_EXAMPLES.md) for curated picks by GPU memory):
+Open **Models → Explore** (see [MODEL_EXAMPLES.md](MODEL_EXAMPLES.md) for curated picks by GPU memory):
 
-- **Snapdragon X:** Search Hugging Face for GGUF models (`Q4_0` runs best on the NPU), or import a local folder or `.zip`. Qualcomm AI Hub models are listed too, though they are fixed at 4,096 tokens and can be temperamental.
-- **Windows x64:** Search Hugging Face for GGUF models or link a local `.gguf` file without copying it.
+- **Hugging Face (GGUF):** Browse Trending, Most downloaded, Most liked, or Newest models, filter by family chip (`Qwen`, `DeepSeek`, `Gemma`, `Llama`, `Mistral`, and more), or search by name. Pick a compatible drafter right in **Explore** to download it with the model.
+- **Snapdragon X:** `Q4_0` runs best on the NPU. Switch to **Qualcomm AI Hub (NPU)** for Hub bundles (fixed at 4,096 tokens and often temperamental), or **Local file or folder** to import a folder or `.zip`.
+- **Windows x64:** Switch to **Local file or folder** to link a local `.gguf` file without copying it.
 
 Before downloading from Hugging Face, check both badges:
-- **Memory Estimate** shows whether the model fits your GPU/RAM for everyday chat.
+- **Memory Estimate** shows whether the model fits your GPU/RAM for everyday chat (with a VRAM/RAM breakdown bar).
 - **Coding Fit** shows whether it can hold enough context (32K+) on your GPU for coding agents.
 
-Select **Profile** beside an installed model to tune context length, GPU/KV memory settings, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings live under **Models → Hardware & setup**. Not sure what any of that means? Leave it alone. The defaults won't be offended.
+Select an installed model under **Models → Your models** to view its details and tune context length, temperature, GPU/KV memory settings, MoE split, drafter, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings and the server log live under **Models → Hardware & setup**. Not sure what any of that means? Leave it alone. The defaults won't be offended.
 
 ### Faster Replies with Drafters (Optional)
 
 A **drafter** is a small helper model that guesses the next few words so the big model only has to check them. Think of an eager intern finishing your sentences: sometimes brilliant, sometimes just in the way.
 
-Open **Profile** beside a model and look for **Drafter**:
+Open **Models → Your models**, pick a model, and look for **Drafter** (you can also pick and download one directly when downloading a model in **Explore**):
 
-- **Auto:** with llama.cpp, uses a suitable downloaded drafter if you have one. On Snapdragon (GenieX), Auto uses none, because drafters often slow things down there.
-- **Find drafters on Hugging Face:** looks for one that matches your model (this sends the model's name to Hugging Face). Pick it, click **Download drafter**, then **Save Profile**. Downloaded drafters are listed under your installed models, where you can delete them.
+- **Automatic:** with llama.cpp, uses a suitable downloaded drafter if you have one. On Snapdragon (GenieX), Automatic uses none, because drafters often slow things down there.
+- **Find drafters on Hugging Face:** compatible drafters load automatically when you open a model under **Your models** (and you can click **Find drafters on Hugging Face** to refresh). Download a drafter inline, then click its radio button to save and apply it. Downloaded drafters can also be deleted from **Downloaded drafters** below the model list.
 - **Repeat text from the chat** (Snapdragon only): nothing to download. Handy when editing text or code.
-- **Off:** no intern today.
+- **No drafter:** no intern today.
 
-Replies got slower? Switch it off. No feelings will be hurt.
+Replies got slower? Switch it to **No drafter**. No feelings will be hurt.
 
 ### Knobs for Tinkerers (Also Optional)
 
-Also in **Profile**, for those who can't see a button without pressing it:
+Also in **Models → Your models**, for those who can't see a button without pressing it:
 
+- **MoE model split (llama.cpp):** for Mixture-of-Experts models, **Model split (MoE)** defaults to **Automatic** (uses `--moe-cache-fit` on its own, or `--cpu-moe` with a GPU expert cache sized from remaining VRAM when paired with a drafter). Force **Experts in RAM + GPU cache** or **Whole model on GPU**, or fine-tune **Expert cache on GPU (MiB)**, **Expert layers in RAM**, and **CPU share of cache misses** under **Advanced — Server settings**.
 - **llama.cpp (x64):** under **Advanced — Server settings**, set how many replies run at once, or unload the model when it's been idle (your GPU enjoys a nap too).
 - **Snapdragon:** choose **Run on** (NPU, graphics, processor, or mixed) and **NPU power**.
-- **Extra options:** one per line, for llama (in **Profile**) or GenieX (under **Hardware & setup**).
+- **Extra options:** one per line, for llama (in **Your models**) or GenieX (under **Hardware & setup**).
 
 > ⚠️ Options such as `--tools`, `--agent`, or MCP let the model run commands and change files on your PC. If you wouldn't hand your keyboard to a confident stranger, skip them.
 
@@ -205,7 +207,7 @@ genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project
   .\backend\.venv\Scripts\python.exe .\backend\run.py --check
   ```
   If `backend\.venv` doesn't exist yet, `GenieChatX.cmd` runs this check automatically when setup fails.
-- **Model won't load after you changed a setting?** Open **Models → Server log** (llama.cpp) to see what it's complaining about, or use **Reset Variant** in the model's Profile to start fresh.
+- **Model won't load after you changed a setting?** Open **Models → Hardware & setup → Server log** (llama.cpp) to see what it's complaining about, or use **Reset variant** in **Models → Your models** to start fresh.
 - **Hardware or runtime looks wrong?** Open **Models → Hardware & setup** in the app (or run the `--check` command above).
 
 ---

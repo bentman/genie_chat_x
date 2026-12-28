@@ -172,6 +172,16 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
             saved = store.upsert_profile("org/server", {"llama": {
                 "parallel": 2, "cacheRam": 0, "cpuShare": 0.5, "idleSleep": 60, "extraOptions": "--threads-batch 8\n--no-warmup"}})
             self.assertEqual((saved["effective"]["llama"]["parallel"], saved["effective"]["llama"]["cacheRam"]), (2, 0))
+            saved_moe = store.upsert_profile("org/moe", {"llama": {"moeMode": "cpu_experts", "moeCacheMib": 2048, "nCpuMoe": 16}})
+            self.assertEqual(saved_moe["effective"]["llama"], {"moeMode": "cpu_experts", "moeCacheMib": 2048, "nCpuMoe": 16})
+            auto_moe = store.upsert_profile("org/moe", {"llama": {"moeMode": "auto"}})
+            self.assertNotIn("moeMode", auto_moe["effective"]["llama"])
+            with self.assertRaises(ValueError):
+                store.upsert_profile("org/moe", {"llama": {"moeMode": "invalid"}})
+            with self.assertRaises(ValueError):
+                store.upsert_profile("org/moe", {"llama": {"nCpuMoe": 999}})
+            with self.assertRaises(ValueError):
+                store.upsert_profile("org/moe", {"llama": {"moeCacheMib": -1}})
             for refused in ("--port 1", "--hf-repo a/b", "-m x.gguf", "--no-offline", "--cors-origins *", "threads 8"):
                 with self.assertRaises(ValueError, msg=refused):
                     store.upsert_profile("org/server", {"llama": {"extraOptions": refused}})

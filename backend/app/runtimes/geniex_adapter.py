@@ -218,6 +218,9 @@ class GenieXAdapter(RuntimeAdapter):
                 "externalServer": bool(status["serverRunning"] and not status["ownedByApp"]),
                 "loadedModel": loaded_model,
                 "loadedDevice": loaded_device,
+                "loadedDrafter": None,
+                "moeSplit": False,
+                "moeCacheMib": 0,
                 "loadState": load_state,
                 "keepAliveSeconds": keepalive,
                 "contextLength": self.context_override or self._fitted_ctx.get(str(loaded_model or "")) or UNREPORTED_GGUF_CONTEXT,
@@ -299,7 +302,10 @@ class GenieXAdapter(RuntimeAdapter):
         is_gguf = self._is_gguf_model(model)
         if isinstance(profile, dict):
             llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
-            ignored_llama = [k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV") if llama_cfg.get(k) is not None]
+            ignored_llama = [
+                k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "moeMode", "moeCacheMib", "nCpuMoe", "cpuShare")
+                if llama_cfg.get(k) is not None
+            ]
             if ignored_llama:
                 disclosures.append(
                     "Qualcomm GenieX does not use llama.cpp launch settings ("

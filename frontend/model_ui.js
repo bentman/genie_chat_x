@@ -59,19 +59,142 @@ export function createModelUi(context) {
 
   const drafterField = document.getElementById('profDrafterField');
   const drafterSelect = document.getElementById('profDrafter');
+  const drafterRadioList = document.getElementById('profDrafterList');
+  const profMoeModeField = document.getElementById('profMoeModeField');
+  const profMoeMode = document.getElementById('profMoeMode');
+  const profMoeAdvancedFields = document.getElementById('profMoeAdvancedFields');
   const findDraftersBtn = document.getElementById('findDraftersBtn');
   const getDrafterBtn = document.getElementById('getDrafterBtn');
   const drafterStatus = document.getElementById('drafterStatus');
   const drafterList = document.getElementById('drafterList');
+  const libraryEmpty = document.getElementById('libraryEmpty');
+  const modelFactsEl = document.getElementById('modelFacts');
+  const modelUseBtn = document.getElementById('modelUseBtn');
+  const modelDeleteBtn = document.getElementById('modelDeleteBtn');
+  const profTemperatureSlider = document.getElementById('profTemperatureSlider');
   const serverFields = document.getElementById('profServerFields');
   const geniexFields = document.getElementById('profGeniexFields');
   const GENIEX_INPUTS = { compute: 'profCompute', powerMode: 'profPowerMode' };
   const serverLogDetails = document.getElementById('serverLogDetails');
   const serverLog = document.getElementById('serverLog');
   const SERVER_INPUTS = {
-    parallel: 'profParallel', cacheRam: 'profCacheRam', cpuShare: 'profCpuShare',
+    parallel: 'profParallel', cacheRam: 'profCacheRam',
+    moeCacheMib: 'profMoeCacheMib', nCpuMoe: 'profNCpuMoe', cpuShare: 'profCpuShare',
     idleSleep: 'profIdleSleep', extraOptions: 'profExtraOptions',
   };
+  let installedItemById = {};
+  let activeDetailTarget = null;
+  let temperaturePlaceholder = 0.8;
+  const compactFmt = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+
+  if (profTemperatureSlider && profTemperature) {
+    profTemperatureSlider.addEventListener('input', () => {
+      profTemperature.value = Number(profTemperatureSlider.value).toFixed(2);
+    });
+    profTemperature.addEventListener('input', () => {
+      const val = profTemperature.value.trim();
+      const num = val === '' ? temperaturePlaceholder : Number(val);
+      if (Number.isFinite(num)) profTemperatureSlider.value = String(Math.max(0, Math.min(2, num)));
+    });
+  }
+
+  function renderFacts(container, entries) {
+    if (!container) return;
+    container.innerHTML = '';
+    for (const [label, value] of entries) {
+      if (!value) continue;
+      const row = document.createElement('div');
+      row.className = 'panel-field-row';
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      dd.textContent = String(value);
+      row.append(dt, dd);
+      container.appendChild(row);
+    }
+  }
+
+  function syncDetailActions(target) {
+    activeDetailTarget = target;
+    const item = installedItemById[target];
+    if (!item) return;
+    const isChosen = modelSelect.value === target;
+    const isLoaded = Boolean(item.isLoaded);
+    if (modelUseBtn) {
+      modelUseBtn.textContent = isLoaded && isChosen ? 'In use' : (isChosen ? 'Chosen' : 'Use this model');
+      modelUseBtn.disabled = isChosen;
+    }
+    if (modelDeleteBtn) {
+      modelDeleteBtn.classList.toggle('hidden', item.isExternal);
+      modelDeleteBtn.textContent = item.isLinked ? `Unlink ${item.precision}` : `Delete ${item.precision}`;
+    }
+    const status = getCurrentStatus() || {};
+    const liveParts = [];
+    if (isLoaded) {
+      liveParts.push(status.loadedDevice ? `Running on ${status.loadedDevice}` : 'Loaded in runtime');
+      if (status.moeSplit) {
+        liveParts.push(
+          status.moeCacheMib > 0
+            ? `experts in RAM (${(status.moeCacheMib / 1024).toFixed(1)} GB GPU cache)`
+            : 'experts in RAM',
+        );
+      }
+      if (status.loadedDrafter) {
+        liveParts.push(`with drafter ${String(status.loadedDrafter).split('/').pop()}`);
+      }
+    }
+    const statusLabel = isLoaded ? liveParts.join(', ') : (isChosen ? 'Selected for chat' : 'Installed');
+    const typeLabel = [
+      item.isMoe ? (item.expertCount ? `Mixture of experts (${item.expertCount} experts)` : 'Mixture of experts') : '',
+      item.type ? item.type.toUpperCase() : '',
+    ].filter(Boolean).join(', ');
+    const summary = item.summary || {};
+    renderFacts(modelFactsEl, [
+      ['Status', statusLabel],
+      ['File', [item.precision, item.sizeBytes ? formatSize(item.sizeBytes) : ''].filter(Boolean).join(', ')],
+      ['Context', summary.effectiveContextTokens ? `${Number(summary.effectiveContextTokens).toLocaleString()} tokens` : ''],
+      ['Runtime', item.runtimeLabel],
+      ['Type', typeLabel],
+      ['Source', item.isExternal ? 'External server' : (item.isLinked ? (item.missingOnDisk ? 'Linked (missing file)' : 'Linked local GGUF') : 'Local cache')],
+      ['Preset', summary.hasCustom ? 'Custom profile' : (summary.presetName || 'Runtime defaults')],
+    ]);
+  }
+
+  modelUseBtn?.addEventListener('click', () => {
+    if (!activeDetailTarget) return;
+    modelSelect.value = activeDetailTarget;
+    localStorage.setItem(modelStorageKey(), activeDetailTarget);
+    applyModelThinkState(activeDetailTarget);
+    syncDetailActions(activeDetailTarget);
+    void refreshInstalledListSelection();
+  });
+
+  modelDeleteBtn?.addEventListener('click', async () => {
+    const item = activeDetailTarget && installedItemById[activeDetailTarget];
+    if (!item || item.isExternal) return;
+    const promptMsg = item.isLinked
+      ? `Unlink local GGUF '${activeDetailTarget}'? Source files on disk will NOT be deleted.`
+      : `Delete '${activeDetailTarget}' from local model cache?`;
+    if (!window.confirm(promptMsg)) return;
+    try {
+      await apiJson('/api/models/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: activeDetailTarget, allowWholeModel: false }),
+      });
+      state.selectedModelTarget = null;
+      state.editingProfileTarget = null;
+      await refreshStatusAndInstalled();
+    } catch (err) {
+      window.alert(err.message);
+    }
+  });
+
+  function refreshInstalledListSelection() {
+    for (const btn of installedList.querySelectorAll('.panel-row')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.target === state.selectedModelTarget));
+    }
+  }
 
   async function loadServerLog() {
     try {
@@ -114,11 +237,11 @@ export function createModelUi(context) {
     const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
     const noAuto = isGeniex ? 'Auto (no drafter; on GenieX one can slow replies down)' : 'Auto (none downloaded)';
     const options = [
-      ['', auto ? `Auto (now: ${drafterName(auto)})` : noAuto],
-      ['off', 'Off'],
-      ...drafters.map((d) => [d.id, drafterLabel(d)]),
+      ['', auto ? `Auto (now: ${drafterName(auto)})` : noAuto, null],
+      ['off', 'Off (model answers on its own)', null],
+      ...drafters.map((d) => [d.id, drafterLabel(d), d]),
     ];
-    if (value && !options.some(([id]) => id === value)) options.push([value, value]);
+    if (value && !options.some(([id]) => id === value)) options.push([value, value, null]);
     drafterSelect.innerHTML = '';
     for (const [id, label] of options) {
       const opt = document.createElement('option');
@@ -127,7 +250,106 @@ export function createModelUi(context) {
       drafterSelect.appendChild(opt);
     }
     drafterSelect.value = value || '';
+    if (drafterRadioList) {
+      drafterRadioList.innerHTML = '';
+      for (const [id, , d] of options) {
+        const item = document.createElement('div');
+        const active = (value || '') === id;
+        item.className = `model-drafter-item${active ? ' active' : ''}`;
+        const label = document.createElement('label');
+        label.className = 'hf-drafter-label';
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'profDrafterRadio';
+        radio.value = id;
+        radio.checked = active;
+        if (d && !d.installed) radio.disabled = true;
+        radio.addEventListener('change', () => {
+          drafterSelect.value = id;
+          savedDrafter = id;
+          pickedDrafter = false;
+          fillDrafterSelect(id);
+          void applyDrafterChoice(id);
+        });
+        const copy = document.createElement('span');
+        copy.className = 'model-drafter-copy';
+        const title = document.createElement('strong');
+        title.textContent = d
+          ? (d.repo ? `${d.method} by ${d.repo.split('/')[0]}` : drafterName(d))
+          : (id === '' ? 'Automatic' : (id === 'off' ? 'No drafter' : id));
+        copy.appendChild(title);
+        const noteParts = d
+          ? [
+            d.automatic && d.source !== 'base' ? 'Suggested' : '',
+            d.repo ? DRAFTER_SOURCE[d.source] || '' : '',
+            d.sizeBytes ? formatSize(d.sizeBytes) : '',
+            d.repo && d.installed ? 'On this computer' : '',
+          ].filter(Boolean)
+          : [id === '' ? (auto ? `Uses ${drafterName(auto)}` : noAuto) : (id === 'off' ? 'The model answers on its own' : '')].filter(Boolean);
+        if (noteParts.length) {
+          const note = document.createElement('span');
+          note.className = 'subtitle';
+          note.textContent = noteParts.join(' · ');
+          copy.appendChild(note);
+        }
+        label.append(radio, copy);
+        item.appendChild(label);
+        if (d && !d.installed && d.repo) {
+          const dlBtn = document.createElement('button');
+          dlBtn.type = 'button';
+          dlBtn.className = 'btn btn-secondary btn-sm';
+          dlBtn.textContent = `Download ${formatSize(d.sizeBytes)}`;
+          dlBtn.addEventListener('click', () => {
+            drafterStatus.textContent = 'Downloading — progress is shown above.';
+            void startPull({ id: d.id, sizeBytes: d.sizeBytes, model: d.file }, '/api/drafters/download', async () => {
+              await loadDrafters(true);
+            });
+          });
+          item.appendChild(dlBtn);
+        } else if (d && d.installed && d.repo && !active) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-quiet btn-sm';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            if (!window.confirm(`Delete drafter '${d.id}'?`)) return;
+            try {
+              await apiJson('/api/drafters/remove', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: d.id }),
+              });
+              await loadDrafters(false);
+              await renderDrafterList();
+            } catch (err) {
+              drafterStatus.textContent = err.message;
+            }
+          });
+          item.appendChild(delBtn);
+        }
+        drafterRadioList.appendChild(item);
+      }
+    }
     showDrafterDownload();
+  }
+
+  async function applyDrafterChoice(id) {
+    const target = profScopeSelect.value || state.editingProfileTarget;
+    if (!target) return;
+    drafterStatus.textContent = 'Saving drafter choice…';
+    try {
+      const result = await apiJson('/api/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: target, profile: { llama: { drafter: id || null } } }),
+      });
+      if (result.resolved) state.editingResolved = result.resolved;
+      drafterStatus.textContent = id === 'off'
+        ? 'Saved: no drafter.'
+        : (id ? 'Saved. Applies on the next reply or model reload.' : 'Saved: automatic drafter.');
+    } catch (err) {
+      drafterStatus.textContent = `Could not save drafter: ${err.message}`;
+    }
   }
 
   function showDrafterDownload() {
@@ -138,14 +360,18 @@ export function createModelUi(context) {
   async function loadDrafters(search = false) {
     const target = state.editingProfileTarget;
     if (!target) return;
-    drafterStatus.textContent = search ? 'Searching Hugging Face…' : '';
+    drafterStatus.textContent = search ? 'Checking Hugging Face for compatible drafters…' : '';
     try {
       const data = await apiJson(`/api/drafters?model=${encodeURIComponent(target)}${search ? '&search=1' : ''}`);
       if (target !== state.editingProfileTarget) return;
       drafterField.classList.toggle('hidden', !data.supported);
       drafters = data.drafters || [];
       fillDrafterSelect(pickedDrafter ? drafterSelect.value : savedDrafter);
-      drafterStatus.textContent = search && !drafters.some((d) => d.repo) ? 'No drafter found for this model.' : '';
+      if (search && !drafters.some((d) => d.repo)) {
+        drafterStatus.textContent = 'No drafter is published for this model yet.';
+      } else if (search) {
+        drafterStatus.textContent = '';
+      }
     } catch (err) {
       drafterStatus.textContent = err.message;
     }
@@ -326,6 +552,11 @@ export function createModelUi(context) {
     profMaxTokens.placeholder = phVal(inherited.maxTokens);
     profTemperature.value = numVal(lSamp.temperature);
     profTemperature.placeholder = phVal(iSamp.temperature);
+    temperaturePlaceholder = typeof iSamp.temperature === 'number' ? iSamp.temperature : 0.8;
+    if (profTemperatureSlider) {
+      const tVal = typeof lSamp.temperature === 'number' ? lSamp.temperature : temperaturePlaceholder;
+      profTemperatureSlider.value = String(Math.max(0, Math.min(2, tVal)));
+    }
     profTopP.value = numVal(lSamp.top_p);
     profTopP.placeholder = phVal(iSamp.top_p);
     profTopK.value = numVal(lSamp.top_k);
@@ -352,9 +583,16 @@ export function createModelUi(context) {
       input.value = numVal(lLlama[key]);
       if (iLlama[key] != null && key !== 'extraOptions') input.placeholder = `Inherit (${iLlama[key]})`;
     }
+    const item = installedItemById[state.editingProfileTarget || ''];
+    const llamaLayer = (resolved.variantProfile && resolved.variantProfile.llama) || (resolved.baseProfile && resolved.baseProfile.llama) || {};
+    const hasSavedMoe = Boolean(llamaLayer.moeMode || llamaLayer.moeCacheMib != null || llamaLayer.nCpuMoe != null || llamaLayer.cpuShare != null);
+    const showMoe = !isGeniex && Boolean((item && item.isMoe) || hasSavedMoe);
+    profMoeModeField?.classList.toggle('hidden', !showMoe);
+    profMoeAdvancedFields?.classList.toggle('hidden', !showMoe);
     for (const [key, id] of Object.entries(GENIEX_INPUTS)) {
       document.getElementById(id).value = (layer.geniex || {})[key] || '';
     }
+    if (profMoeMode) profMoeMode.value = lLlama.moeMode || '';
     savedDrafter = lLlama.drafter || '';
     pickedDrafter = false;
     fillDrafterSelect(savedDrafter);
@@ -362,137 +600,146 @@ export function createModelUi(context) {
 
   async function openProfileEditor(target) {
     state.editingProfileTarget = target;
+    state.selectedModelTarget = target;
     profileSaveStatus.textContent = '';
     drafters = [];
     profScopeSelect.innerHTML = '';
+    refreshInstalledListSelection();
+    syncDetailActions(target);
+    profileEditorCard.classList.remove('hidden');
+    if (libraryEmpty) libraryEmpty.classList.add('hidden');
     const resolved = await apiJson(`/api/profiles/resolve?model=${encodeURIComponent(target)}`);
+    if (state.editingProfileTarget !== target) return;
     useBuiltinPresetsToggle.checked = Boolean(resolved.useBuiltinPresets);
     populateProfileFormFromResolved(resolved);
-    profileEditorCard.classList.remove('hidden');
-    profileEditorCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    await loadDrafters();
+    syncDetailActions(target);
+    await loadDrafters(false);
+    if ((getCurrentStatus() || {}).activeRuntime !== 'geniex') {
+      await loadDrafters(true);
+    }
   }
 
   function renderInstalledTable(models) {
     installedList.innerHTML = '';
     state.installedSummaryById = {};
+    installedItemById = {};
     void renderDrafterList();
-    if (!models.length) {
-      installedList.textContent = 'No models installed yet.';
-      return;
-    }
-    const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Model</th><th>Runtime</th><th>Type</th><th>Precision</th><th>Size</th><th>Actions</th></tr></thead>';
-    const tbody = document.createElement('tbody');
-    const isLlama = getCurrentStatus() && getCurrentStatus().activeRuntime !== 'geniex';
 
+    const isLlama = getCurrentStatus() && getCurrentStatus().activeRuntime !== 'geniex';
+    const items = [];
     for (const m of models) {
       const precs = m.precisions || [];
       for (const p of (precs.length ? precs : [null])) {
-        const tr = document.createElement('tr');
-        const tdName = document.createElement('td');
-        tdName.textContent = m.name;
-        const tdRt = document.createElement('td');
-        tdRt.textContent = m.runtime === 'qairt' ? 'QAIRT (NPU)' : m.runtime;
-        const tdType = document.createElement('td');
-        tdType.textContent = m.type;
-        const tdPrecs = document.createElement('td');
-        tdPrecs.textContent = p || '';
-        const variantMeta = (p && m.variants && m.variants[p]) || {};
-        const tdSize = document.createElement('td');
-        const sizeBytes = variantMeta.sizeBytes || (precs.length <= 1 ? m.sizeBytes : 0);
-        tdSize.textContent = sizeBytes ? formatSize(sizeBytes) : '';
-        const tdAct = document.createElement('td');
-        tr.append(tdName, tdRt, tdType, tdPrecs, tdSize, tdAct);
-        tbody.appendChild(tr);
         if (!p) continue;
-
+        const variantMeta = (m.variants && m.variants[p]) || {};
         const isExternal = Boolean(variantMeta.external || m.externalModelId);
         const target = isExternal ? (m.externalModelId || m.name) : `${m.name}:${p}`;
         const summary = Object.assign({}, variantMeta.profileSummary || m.profileSummary || {});
         summary.effectiveContextTokens = variantMeta.effectiveContextTokens || m.effectiveContextTokens || null;
         state.installedSummaryById[target] = summary;
-        const isLinked = isLlama && !isExternal && variantMeta.managed === false;
-        const isLoaded = isLlama && (getCurrentStatus()?.loadedModel === target || isExternal) && getCurrentStatus()?.serverRunning;
-
-        if (isExternal) {
-          const extBadge = document.createElement('span');
-          extBadge.className = 'badge';
-          extBadge.textContent = 'External';
-          extBadge.style.marginRight = '6px';
-          tdAct.appendChild(extBadge);
-        }
-        if (isLinked) {
-          const linkBadge = document.createElement('span');
-          linkBadge.className = 'badge';
-          linkBadge.textContent = variantMeta.missingOnDisk ? 'Missing file' : 'Linked';
-          linkBadge.style.marginRight = '6px';
-          tdAct.appendChild(linkBadge);
-        }
-        if (isLoaded) {
-          const loadBadge = document.createElement('span');
-          loadBadge.className = 'badge badge-ok';
-          loadBadge.textContent = 'Loaded';
-          loadBadge.style.marginRight = '6px';
-          tdAct.appendChild(loadBadge);
-        }
-        if (summary.hasCustom || summary.presetName) {
-          const profBadge = document.createElement('span');
-          profBadge.className = summary.hasCustom ? 'badge badge-ok' : 'badge';
-          profBadge.textContent = summary.hasCustom ? 'Custom Profile' : summary.presetName;
-          profBadge.style.marginRight = '6px';
-          tdAct.appendChild(profBadge);
-        }
-
-        const useBtn = document.createElement('button');
-        useBtn.type = 'button';
-        useBtn.className = 'btn btn-secondary btn-sm';
-        useBtn.textContent = isExternal ? 'Use' : `Use ${p}`;
-        useBtn.addEventListener('click', () => {
-          modelSelect.value = target;
-          localStorage.setItem(modelStorageKey(), target);
-          applyModelThinkState(target);
-          switchTab('chat');
-        });
-
-        tdAct.appendChild(useBtn);
-
-        const profBtn = document.createElement('button');
-        profBtn.type = 'button';
-        profBtn.className = 'btn btn-secondary btn-sm';
-        profBtn.textContent = 'Profile';
-        profBtn.style.marginLeft = '6px';
-        profBtn.addEventListener('click', () => void openProfileEditor(target));
-        tdAct.appendChild(profBtn);
-
-        if (!isExternal) {
-          const delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'btn btn-danger btn-sm';
-          delBtn.textContent = isLinked ? `Unlink ${p}` : `Delete ${p}`;
-          delBtn.style.marginLeft = '6px';
-          delBtn.addEventListener('click', async () => {
-            const promptMsg = isLinked
-              ? `Unlink local GGUF '${target}'? Source files on disk will NOT be deleted.`
-              : `Delete '${target}' from local model cache?`;
-            if (!window.confirm(promptMsg)) return;
-            try {
-              await apiJson('/api/models/remove', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target, allowWholeModel: false }),
-              });
-              await refreshStatusAndInstalled();
-            } catch (err) {
-              window.alert(err.message);
-            }
-          });
-          tdAct.appendChild(delBtn);
-        }
+        const sizeBytes = variantMeta.sizeBytes || (precs.length <= 1 ? m.sizeBytes : 0);
+        const isLinked = Boolean(isLlama && !isExternal && variantMeta.managed === false);
+        const isLoaded = Boolean(isLlama && (getCurrentStatus()?.loadedModel === target || isExternal) && getCurrentStatus()?.serverRunning);
+        const runtimeLabel = m.runtime === 'qairt' ? 'QAIRT (NPU)' : (m.runtime || '');
+        const ggufMeta = variantMeta.ggufMeta || {};
+        const expertCount = Number(ggufMeta.expertCount || 0);
+        const isMoe = expertCount > 0 || /-A\d+B\b|moe/i.test(String(m.name || ''));
+        const entry = {
+          target,
+          name: m.name,
+          precision: p,
+          runtimeLabel,
+          type: m.type || '',
+          expertCount,
+          isMoe,
+          sizeBytes,
+          summary,
+          isExternal,
+          isLinked,
+          isLoaded,
+          missingOnDisk: Boolean(variantMeta.missingOnDisk),
+        };
+        items.push(entry);
+        installedItemById[target] = entry;
       }
     }
-    table.appendChild(tbody);
-    installedList.appendChild(table);
+
+    if (!items.length) {
+      activeDetailTarget = null;
+      state.selectedModelTarget = null;
+      state.editingProfileTarget = null;
+      profileEditorCard.classList.add('hidden');
+      if (libraryEmpty) libraryEmpty.classList.remove('hidden');
+      return;
+    }
+
+    if (libraryEmpty) libraryEmpty.classList.add('hidden');
+    const selectedTarget = items.some((x) => x.target === state.selectedModelTarget)
+      ? state.selectedModelTarget
+      : (items.some((x) => x.target === modelSelect.value) ? modelSelect.value : items[0].target);
+    state.selectedModelTarget = selectedTarget;
+
+    for (const item of items) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'panel-row';
+      row.dataset.target = item.target;
+      row.setAttribute('aria-pressed', String(item.target === selectedTarget));
+
+      const head = document.createElement('span');
+      head.className = 'panel-row-head';
+      const title = document.createElement('strong');
+      title.textContent = item.name;
+      head.appendChild(title);
+      if (item.isLoaded) {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge';
+        badge.dataset.state = 'ready';
+        badge.textContent = 'Answering';
+        head.appendChild(badge);
+      } else if (modelSelect.value === item.target) {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge';
+        badge.dataset.state = 'running';
+        badge.textContent = 'Chosen';
+        head.appendChild(badge);
+      } else if (item.isExternal) {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge';
+        badge.textContent = 'External';
+        head.appendChild(badge);
+      } else if (item.missingOnDisk) {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge';
+        badge.dataset.state = 'failed';
+        badge.textContent = 'Missing';
+        head.appendChild(badge);
+      }
+
+      const meta = document.createElement('span');
+      meta.className = 'subtitle';
+      meta.textContent = [
+        item.isMoe ? 'MoE' : '',
+        item.precision,
+        item.sizeBytes ? formatSize(item.sizeBytes) : '',
+        item.runtimeLabel,
+        item.isLinked ? 'Linked' : '',
+        item.summary.hasCustom ? 'Custom' : (item.summary.presetName || ''),
+      ].filter(Boolean).join(' · ');
+
+      row.append(head, meta);
+      row.addEventListener('click', () => {
+        void openProfileEditor(item.target);
+        row.focus({ preventScroll: true });
+      });
+      installedList.appendChild(row);
+    }
+
+    if (state.editingProfileTarget !== selectedTarget || profileEditorCard.classList.contains('hidden')) {
+      void openProfileEditor(selectedTarget);
+    } else {
+      syncDetailActions(selectedTarget);
+    }
   }
 
   async function loadAihubList() {
@@ -545,32 +792,66 @@ export function createModelUi(context) {
     }
   }
 
+  let inspectRequest = 0;
+
   async function inspectHfRepo(repoId) {
+    const req = ++inspectRequest;
     const hfInspectSummary = document.getElementById('hfInspectSummary');
+    const hfOpenPageLink = document.getElementById('hfOpenPageLink');
+    const hfInspectFacts = document.getElementById('hfInspectFacts');
+    const hfInspectMoeNote = document.getElementById('hfInspectMoeNote');
+    const shortName = repoId.split('/').pop();
+    const owner = repoId.split('/')[0];
     hfInspectWrap.classList.remove('hidden');
-    hfInspectTitle.textContent = `Inspecting ${repoId}…`;
-    if (hfInspectSummary) hfInspectSummary.textContent = '';
+    hfInspectTitle.textContent = shortName;
+    if (hfInspectSummary) hfInspectSummary.textContent = `By ${owner} · Loading versions…`;
+    if (hfOpenPageLink) {
+      hfOpenPageLink.href = `https://huggingface.co/${repoId}`;
+      hfOpenPageLink.classList.remove('hidden');
+    }
     hfInspectNote.textContent = '';
+    if (hfInspectFacts) hfInspectFacts.innerHTML = '';
+    if (hfInspectMoeNote) hfInspectMoeNote.classList.add('hidden');
     hfVariantsTable.innerHTML = '';
     try {
       const data = await apiJson(`/api/models/hf/inspect?repo=${encodeURIComponent(repoId)}`);
+      if (req !== inspectRequest) return;
       const variants = data.variants || [];
       const tags = [];
       if (data.isVlm) tags.push('Vision');
       if (data.isMoe) tags.push('MoE');
       if (data.gated) tags.push('Gated');
-      hfInspectTitle.textContent = `${data.repo}${tags.length ? ` · ${tags.join(' · ')}` : ''}`;
+      hfInspectTitle.textContent = shortName;
       const best = variants.find((v) => v.recommended) || variants[0] || null;
       if (hfInspectSummary) {
-        hfInspectSummary.textContent = best
-          ? `${variants.length} quants · Best: ${best.precision} (${formatSize(best.totalBytes)})`
-          : `${variants.length} quants`;
+        const parts = [`By ${owner}`];
+        if (tags.length) parts.push(tags.join(' · '));
+        if (best) parts.push(`Suggested: ${best.precision} (${formatSize(best.totalBytes)})`);
+        hfInspectSummary.textContent = parts.join(' · ');
       }
       hfInspectNote.textContent = data.gated
-        ? 'Gated repository: accept the license on Hugging Face and configure `hf auth login` / HF_TOKEN.'
+        ? 'This model asks you to accept its terms on Hugging Face first. Open its page, accept them, then configure `hf auth login` / HF_TOKEN.'
         : '';
 
-      if (!variants.length) return;
+      renderFacts(hfInspectFacts, [
+        ['Type', [data.architecture, data.parameters ? `${compactFmt.format(data.parameters)} parameters` : '', data.isVlm ? 'Vision' : '', data.isMoe ? 'MoE' : ''].filter(Boolean).join(', ')],
+        ['Longest context', data.contextLength ? `${Number(data.contextLength).toLocaleString()} tokens` : ''],
+        ['Made from', Array.isArray(data.baseModels) && data.baseModels.length ? data.baseModels.join(', ') : ''],
+        ['License', data.license || ''],
+        ['Popularity', (data.downloads || data.likes) ? `${compactFmt.format(data.downloads || 0)} downloads, ${compactFmt.format(data.likes || 0)} likes` : ''],
+        ['Updated', data.updatedAt ? new Date(data.updatedAt).toLocaleDateString() : ''],
+      ]);
+      if (hfInspectMoeNote) {
+        hfInspectMoeNote.classList.toggle('hidden', !data.isMoe);
+        if (data.isMoe) {
+          hfInspectMoeNote.textContent = 'Mixture of experts: if a version is larger than your GPU, llama.cpp can keep experts in system RAM while context and a compatible drafter run on the GPU.';
+        }
+      }
+
+      if (!variants.length) {
+        hfVariantsTable.textContent = 'This model has no GGUF versions available to download.';
+        return;
+      }
 
       let selected = best;
       const availableDrafters = data.drafters || [];
@@ -628,7 +909,7 @@ export function createModelUi(context) {
         }
         if (ramPct > 0) {
           const ramSeg = document.createElement('div');
-          ramSeg.className = 'hf-mem-ram';
+          ramSeg.className = mb.isMoe ? 'hf-mem-ram hf-mem-moe' : 'hf-mem-ram';
           ramSeg.style.width = `${ramPct}%`;
           barTrack.appendChild(ramSeg);
         }
@@ -671,13 +952,15 @@ export function createModelUi(context) {
           dWrap.className = 'hf-drafter-box';
           const dTitle = document.createElement('div');
           dTitle.className = 'subtitle';
-          dTitle.textContent = 'Speculative drafter (optional speedup):';
+          dTitle.textContent = 'Compatible drafters (optional helper models for faster replies):';
           dWrap.appendChild(dTitle);
 
-          const opts = [...availableDrafters, null];
+          const opts = [null, ...availableDrafters];
           for (const d of opts) {
+            const row = document.createElement('div');
+            row.className = `hf-drafter-opt${selectedDrafter === d ? ' active' : ''}`;
             const label = document.createElement('label');
-            label.className = `hf-drafter-opt${selectedDrafter === d ? ' active' : ''}`;
+            label.className = 'hf-drafter-label';
             const radio = document.createElement('input');
             radio.type = 'radio';
             radio.name = 'hfInspectDrafter';
@@ -688,10 +971,22 @@ export function createModelUi(context) {
             });
             const text = document.createElement('span');
             text.textContent = d
-              ? `${d.method} · ${formatSize(d.sizeBytes)}${d.installed ? ' (Installed)' : ''} — ${d.repo}`
-              : 'No drafter (standard generation)';
+              ? `${d.method} by ${d.repo.split('/')[0]} · ${formatSize(d.sizeBytes)}${d.installed ? ' (On this computer)' : ''}`
+              : 'Model only (download without a drafter)';
             label.append(radio, text);
-            dWrap.appendChild(label);
+            row.appendChild(label);
+            if (d && !d.installed) {
+              const onlyBtn = document.createElement('button');
+              onlyBtn.type = 'button';
+              onlyBtn.className = 'btn btn-quiet btn-sm';
+              onlyBtn.textContent = 'Download only';
+              onlyBtn.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                void startPull({ id: d.id, sizeBytes: d.sizeBytes }, '/api/drafters/download', () => inspectHfRepo(repoId));
+              });
+              row.appendChild(onlyBtn);
+            }
+            dWrap.appendChild(row);
           }
           detailEl.appendChild(dWrap);
         }
@@ -705,32 +1000,48 @@ export function createModelUi(context) {
         if (selected.projectorBytes > 0) infoParts.push(`Includes ${formatSize(selected.projectorBytes)} vision projector`);
         info.textContent = infoParts.join(' · ');
 
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn btn-primary';
-        const needsDrafterDl = selectedDrafter && !selectedDrafter.installed;
-        const dlBytes = Number(selected.totalBytes || 0) + (needsDrafterDl ? Number(selectedDrafter.sizeBytes || 0) : 0);
-        btn.textContent = needsDrafterDl
-          ? `Download ${selected.precision} + ${selectedDrafter.method} (${formatSize(dlBytes)})`
-          : `Download ${selected.precision} (${formatSize(dlBytes)})`;
-        btn.addEventListener('click', () => {
-          const pullModel = () => startPull({
-            model: data.repo,
-            precision: selected.precision,
-            modelHub: 'hf',
-            expectedBytes: selected.totalBytes || 0,
+        const variantTarget = `${data.repo}:${selected.precision}`;
+        const installedKey = Object.keys(state.installedSummaryById || {}).find(
+          (k) => k.toLowerCase() === variantTarget.toLowerCase(),
+        );
+        if (installedKey && !(selectedDrafter && !selectedDrafter.installed)) {
+          const onPc = document.createElement('span');
+          onPc.className = 'badge badge-ok';
+          onPc.textContent = 'On this computer';
+          actionRow.append(info, onPc);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn btn-primary';
+          const needsDrafterDl = selectedDrafter && !selectedDrafter.installed;
+          const dlBytes = (installedKey ? 0 : Number(selected.totalBytes || 0))
+            + (needsDrafterDl ? Number(selectedDrafter.sizeBytes || 0) : 0);
+          btn.textContent = installedKey
+            ? `Download ${selectedDrafter.method} (${formatSize(dlBytes)})`
+            : (needsDrafterDl
+              ? `Download ${selected.precision} + drafter (${formatSize(dlBytes)})`
+              : `Download ${selected.precision} (${formatSize(dlBytes)})`);
+          btn.addEventListener('click', () => {
+            const pullModel = () => startPull({
+              model: data.repo,
+              precision: selected.precision,
+              modelHub: 'hf',
+              expectedBytes: selected.totalBytes || 0,
+            });
+            if (installedKey && needsDrafterDl) {
+              void startPull({ id: selectedDrafter.id, sizeBytes: selectedDrafter.sizeBytes }, '/api/drafters/download', () => inspectHfRepo(repoId));
+            } else if (needsDrafterDl) {
+              void startPull(
+                { id: selectedDrafter.id, sizeBytes: selectedDrafter.sizeBytes },
+                '/api/drafters/download',
+                pullModel,
+              );
+            } else {
+              void pullModel();
+            }
           });
-          if (needsDrafterDl) {
-            void startPull(
-              { id: selectedDrafter.id },
-              '/api/drafters/download',
-              pullModel,
-            );
-          } else {
-            void pullModel();
-          }
-        });
-        actionRow.append(info, btn);
+          actionRow.append(info, btn);
+        }
         detailEl.appendChild(actionRow);
 
         if (data.runtimeAdvisorNote) {
@@ -872,6 +1183,7 @@ export function createModelUi(context) {
     applyModelThinkState,
     openProfileEditor,
     populateProfileFormFromResolved,
+    renderProfileInputsForScope,
     renderInstalledTable,
     loadAihubList,
     inspectHfRepo,

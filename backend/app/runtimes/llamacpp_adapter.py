@@ -22,7 +22,7 @@ from app.api.models import (
     ModelActionError,
     estimate_llama_fit,
 )
-from app.api.model_catalog import chat_context_for_memory, largest_fitting_context
+from app.api.model_catalog import _FIT_PRINT_RE, chat_context_for_memory, largest_fitting_context
 from app.environment import (
     build_cuda_subprocess_env,
     find_llama_binary,
@@ -47,6 +47,16 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # The model's name on the app's own server. A section named after the model would be rewritten
 # by llama (UD-Q4_K_S is listed as Q4_K_S), and it refuses such a name as an alias.
 _PRESET_SECTION = "genie-chat-x"
+DRAFTER_MIN_CONTEXT = 8192
+
+
+def moe_cache_budget_mib(gpu_bytes: int, gpu_total_bytes: int, *, extra_gpu_bytes: int = 0) -> int:
+    """GPU expert-cache size in MiB that leaves room for OS, driver, and compute spikes."""
+    usable = max(0, gpu_total_bytes - 2 * 1024**3 - extra_gpu_bytes)
+    headroom_mib = max(0, (usable - gpu_bytes) // 1024**2)
+    if headroom_mib >= 512:
+        return max(256, headroom_mib // 2)
+    return headroom_mib // 2
 
 
 def _profile_options(profile: dict[str, Any] | None) -> dict[str, Any]:
@@ -109,8 +119,15 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._supports_kv_type_v: bool | None = None
         self._supports_no_kv_offload: bool | None = None
         self._supports_moe_cache_fit: bool | None = None
+        self._supports_cpu_moe: bool | None = None
+        self._supports_n_cpu_moe: bool | None = None
+        self._supports_moe_cache_mib: bool | None = None
         self._help_text = ""
         self._loaded_drafter: str | None = None
+        self._loaded_moe_split: bool = False
+        self._loaded_moe_cache_mib: int = 0
+        self._last_launch_moe_split: bool = False
+        self._last_launch_moe_cache_mib: int = 0
         self._drafter_note: str | None = None
 
     @property
@@ -265,6 +282,9 @@ class LlamaCppAdapter(RuntimeAdapter):
             "servingModels": external_models if external else ([self._loaded_model] if self._loaded_model and ready else []),
             "loadedModel": (external_models[0] if (external and external_models) else self._loaded_model),
             "loadedDevice": ("CUDA" if self.mode == "cuda" else "CPU") if (reachable and ready) else None,
+            "loadedDrafter": self._loaded_drafter if ready else None,
+            "moeSplit": bool(self._loaded_moe_split and ready),
+            "moeCacheMib": int(self._loaded_moe_cache_mib or 0) if ready else 0,
             "contextLength": self._active_ctx_len or self.context_override,
             "keepAliveSeconds": None,
             "loadState": load_state,
@@ -314,6 +334,12 @@ class LlamaCppAdapter(RuntimeAdapter):
             self._supports_no_kv_offload = "--no-kv-offload" in help_text
         if self._supports_moe_cache_fit is None:
             self._supports_moe_cache_fit = "--moe-cache-fit" in help_text
+        if self._supports_cpu_moe is None:
+            self._supports_cpu_moe = "--cpu-moe" in help_text
+        if self._supports_n_cpu_moe is None:
+            self._supports_n_cpu_moe = "--n-cpu-moe" in help_text
+        if self._supports_moe_cache_mib is None:
+            self._supports_moe_cache_mib = "--moe-cache-mib" in help_text
 
     def _supports_reasoning_format(self, binary: str) -> bool:
         self._probe_cli_flags(binary)
@@ -456,6 +482,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         drafter: dict[str, Any] | None = None,
         gpu_total_bytes: int = 0,
         fit_ctx: int | None = None,
+        moe_cache_mib: int | None = None,
     ) -> tuple[list[str], str, str | None]:
         """Return (command, preset file text, folder the preset's file names are relative to).
 
@@ -464,6 +491,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         """
         folder: str | None = None
         options: dict[str, Any] = {}
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+        explicit_n_cpu_moe = llama_cfg.get("nCpuMoe")
+        explicit_cpu_moe = llama_cfg.get("moeMode") == "cpu_experts" and explicit_n_cpu_moe is None
+        explicit_moe = explicit_cpu_moe or explicit_n_cpu_moe is not None
+        explicit_cache_mib = llama_cfg.get("moeCacheMib")
         if entry.get("source") == "hf_cache":
             options["hf-repo"] = model
         else:
@@ -485,7 +517,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         if gpu_layers is not None:
             options["gpu-layers"] = gpu_layers
         options["threads"] = threads
-        if moe_cache_fit and not drafter:
+        if explicit_cpu_moe:
+            options["cpu-moe"] = "true"
+        elif moe_cache_fit and not drafter and not explicit_moe:
             options["moe-cache-fit"] = "true"
         if drafter:
             options["spec-type"] = drafter["specType"]
@@ -501,11 +535,18 @@ class LlamaCppAdapter(RuntimeAdapter):
                     options["fit-ctx"] = target_fit_ctx
             if self.mode == "cuda":
                 options["fit-target"] = 1024 + drafter["memoryBytes"] // 1024**2
-            if moe_cache_fit:
+            if moe_cache_fit or explicit_moe:
                 # llama ignores moe-cache-fit beside a drafter, so size the expert cache from remaining VRAM.
-                options["cpu-moe"] = "true"
-                avail_mib = max(0, (gpu_total_bytes - drafter["memoryBytes"]) // 1024**2 - 2048)
-                options["moe-cache-mib"] = max(256, avail_mib // 3) if avail_mib >= 768 else avail_mib // 2
+                if explicit_n_cpu_moe is None:
+                    options["cpu-moe"] = "true"
+                if explicit_cache_mib is None:
+                    if moe_cache_mib is not None and moe_cache_mib > 0:
+                        options["moe-cache-mib"] = moe_cache_mib
+                    elif moe_cache_fit:
+                        avail_mib = max(0, (gpu_total_bytes - drafter["memoryBytes"]) // 1024**2 - 2048)
+                        options["moe-cache-mib"] = max(256, avail_mib // 3) if avail_mib >= 768 else avail_mib // 2
+        elif explicit_moe and explicit_cache_mib is None and moe_cache_mib is not None and moe_cache_mib > 0:
+            options["moe-cache-mib"] = moe_cache_mib
         extra, _, _ = self._resolve_launch_flags(binary, self._flags_context(entry, ctx_len), profile)
         flags = iter(extra)
         for flag in flags:
@@ -530,9 +571,17 @@ class LlamaCppAdapter(RuntimeAdapter):
         return cmd, "\n".join(lines) + "\n", folder
 
     def _needs_moe_cache_fit(
-        self, binary: str, entry: dict[str, Any], env_report: dict[str, Any] | None, gpu_layers: int | None
+        self,
+        binary: str,
+        entry: dict[str, Any],
+        env_report: dict[str, Any] | None,
+        gpu_layers: int | None,
+        *,
+        moe_mode: str | None = None,
     ) -> bool:
-        """True for a mixture-of-experts model too big for the GPU, unless the user placed layers themselves."""
+        """True for a mixture-of-experts model too big for the GPU, unless the user placed layers or forced GPU."""
+        if moe_mode in ("gpu", "cpu_experts"):
+            return False
         meta = entry.get("ggufMeta") or {}
         if self.mode != "cuda" or gpu_layers is not None or not meta.get("expertCount"):
             return False
@@ -541,6 +590,81 @@ class LlamaCppAdapter(RuntimeAdapter):
         total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
         # llama keeps 1 GiB free and Windows uses about another.
         return bool(self._supports_moe_cache_fit and total and int(entry.get("sizeBytes") or 0) > total - 2 * 1024**3)
+
+    def _fitted_gpu_bytes(
+        self,
+        binary: str,
+        entry: dict[str, Any],
+        ctx_len: int,
+        extra_options: list[str],
+    ) -> tuple[int, int] | None:
+        """Measure GPU and host memory bytes via `llama fit-params --fit-print on`."""
+        model_path = str(entry.get("entryPath") or "")
+        if not model_path or not Path(model_path).is_file():
+            return None
+        try:
+            proc = subprocess.run(
+                [
+                    *llama_server_command_prefix(binary)[:-1],
+                    "fit-params",
+                    "--model",
+                    model_path,
+                    "--fit-print",
+                    "on",
+                    "--ctx-size",
+                    str(max(1024, ctx_len)),
+                    *extra_options,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        gpu = ram = 0
+        for device, *amounts in _FIT_PRINT_RE.findall(proc.stdout or ""):
+            size = sum(int(amount) for amount in amounts) * 1024**2
+            if device == "Host":
+                ram += size
+            else:
+                gpu += size
+        return (gpu, ram) if gpu else None
+
+    def _resolve_moe_cache_mib(
+        self,
+        binary: str,
+        entry: dict[str, Any],
+        profile: dict[str, Any] | None,
+        *,
+        ctx_len: int,
+        gpu_total_bytes: int,
+        drafter: dict[str, Any] | None,
+        explicit_moe: bool,
+    ) -> int | None:
+        """Compute an expert-cache budget from actual fit-params GPU memory when not explicitly configured."""
+        if self.mode != "cuda" or gpu_total_bytes <= 0:
+            return None
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+        if llama_cfg.get("moeCacheMib") is not None:
+            return int(llama_cfg["moeCacheMib"])
+        fit_opts: list[str] = []
+        if llama_cfg.get("nCpuMoe") is not None:
+            fit_opts.extend(["--n-cpu-moe", str(llama_cfg["nCpuMoe"])])
+        elif explicit_moe or drafter:
+            fit_opts.append("--cpu-moe")
+        used = self._fitted_gpu_bytes(binary, entry, self._flags_context(entry, ctx_len), fit_opts)
+        if used is None:
+            return None
+        extra_gpu = int(drafter["memoryBytes"]) if drafter else 0
+        budget = moe_cache_budget_mib(used[0], gpu_total_bytes, extra_gpu_bytes=extra_gpu)
+        return budget if budget > 0 else None
 
     def server_log(self) -> list[str]:
         """The last lines the app's own server printed."""
@@ -767,7 +891,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         if think_cfg.get("reasoningBudget") is not None:
             unapplied.append("reasoningBudget")
         llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
-        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter", *LLAMA_SERVER_KEYS, "extraOptions"):
+        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter", "moeMode", *LLAMA_SERVER_KEYS, "extraOptions"):
             if llama_cfg.get(field) is not None:
                 unapplied.append(field)
         if not unapplied:
@@ -833,10 +957,22 @@ class LlamaCppAdapter(RuntimeAdapter):
             binary, self._flags_context(entry, ctx_len), profile=profile
         )
         launch_disclosures = [*param_disclosures, *flag_disclosures]
-        moe_cache_fit = self._needs_moe_cache_fit(binary, entry, env_report, gpu_layers)
-        if moe_cache_fit:
+        llama_cfg = prof.get("llama") if isinstance(prof.get("llama"), dict) else {}
+        moe_mode = llama_cfg.get("moeMode")
+        explicit_n_cpu_moe = llama_cfg.get("nCpuMoe")
+        explicit_cpu_moe = moe_mode == "cpu_experts" and explicit_n_cpu_moe is None
+        explicit_moe = explicit_cpu_moe or explicit_n_cpu_moe is not None
+        moe_cache_fit = (
+            False
+            if explicit_moe
+            else self._needs_moe_cache_fit(binary, entry, env_report, gpu_layers, moe_mode=moe_mode)
+        )
+        moe_split_active = explicit_moe or moe_cache_fit
+        if moe_split_active:
             launch_disclosures.append(
                 "This model is bigger than your graphics card, so part of it runs from system memory."
+                if moe_cache_fit
+                else "MoE experts run from system memory with a GPU expert cache."
             )
 
         drafter, drafter_note = self._select_drafter(binary, entry, profile)
@@ -845,6 +981,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             launch_disclosures.append("Extra options let this model use tools or other programs on this PC.")
         launch_sig = (
             model, ctx_len, gpu_layers, sig_part, drafter["id"] if drafter else None,
+            moe_mode, moe_cache_fit,
             tuple(sorted((k, str(v)) for k, v in server_options.items())),
         )
         if drafter_note:
@@ -857,6 +994,9 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "switched": False,
                 "contextLength": self._active_ctx_len or ctx_len,
                 "gpuLayers": gpu_layers,
+                "drafter": self._loaded_drafter,
+                "moeSplit": self._loaded_moe_split,
+                "moeCacheMib": self._loaded_moe_cache_mib,
                 "disclosures": [*launch_disclosures, *([self._drafter_note] if self._drafter_note else [])],
             }
 
@@ -866,6 +1006,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         failed_note: str | None = None
         attempts = [drafter, None] if drafter else [None]
         for attempt in attempts:
+            self._last_launch_moe_split = moe_split_active
+            self._last_launch_moe_cache_mib = int(llama_cfg.get("moeCacheMib") or 0) if moe_split_active else 0
             try:
                 used_ctx = self._launch(
                     binary, entry, env_report, model, profile,
@@ -881,6 +1023,8 @@ class LlamaCppAdapter(RuntimeAdapter):
             self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
             self._loaded_model = model
             self._loaded_drafter = attempt["id"] if attempt else None
+            self._loaded_moe_split = self._last_launch_moe_split
+            self._loaded_moe_cache_mib = self._last_launch_moe_cache_mib
             self._drafter_note = failed_note
             self._active_ctx_len = used_ctx
             self._loaded_launch_signature = launch_sig
@@ -893,6 +1037,8 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "contextLength": used_ctx,
                 "gpuLayers": gpu_layers,
                 "drafter": self._loaded_drafter,
+                "moeSplit": self._loaded_moe_split,
+                "moeCacheMib": self._loaded_moe_cache_mib,
                 "disclosures": [*launch_disclosures, *([failed_note] if failed_note else [])],
             }
         raise AssertionError("unreachable")
@@ -920,6 +1066,21 @@ class LlamaCppAdapter(RuntimeAdapter):
         port = parsed.port or 18182
 
         fit_ctx = self._drafter_fit_ctx(entry, env_report, profile, drafter) if (drafter and not ctx_len) else None
+        llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
+        explicit_moe = llama_cfg.get("moeMode") == "cpu_experts" or llama_cfg.get("nCpuMoe") is not None
+        moe_cache_mib: int | None = None
+        if (moe_cache_fit or explicit_moe) and self.mode == "cuda":
+            moe_cache_mib = self._resolve_moe_cache_mib(
+                binary,
+                entry,
+                profile,
+                ctx_len=ctx_len or (fit_ctx or 0),
+                gpu_total_bytes=gpu_total_bytes,
+                drafter=drafter,
+                explicit_moe=explicit_moe,
+            )
+        self._last_launch_moe_split = bool(moe_cache_fit or explicit_moe)
+        self._last_launch_moe_cache_mib = int(moe_cache_mib or llama_cfg.get("moeCacheMib") or 0) if self._last_launch_moe_split else 0
         cmd, _, preset_folder = self._build_launch_command(
             binary=binary,
             entry=entry,
@@ -934,6 +1095,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             drafter=drafter,
             gpu_total_bytes=gpu_total_bytes,
             fit_ctx=fit_ctx,
+            moe_cache_mib=moe_cache_mib,
         )
 
         self._stderr_tail.clear()
@@ -995,6 +1157,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._loaded_params_key = None
         self._loaded_params = None
         self._loaded_drafter = None
+        self._loaded_moe_split = False
+        self._loaded_moe_cache_mib = 0
         self._drafter_note = None
         if self._load_state != "error":
             self._load_state = "idle"
