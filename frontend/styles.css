@@ -1442,6 +1442,18 @@ input[type="checkbox"] { accent-color: var(--accent); }
   min-width: 0;
   cursor: pointer;
 }
+.hf-drafter-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hf-drafter-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .hf-inspect-body {
   grid-template-columns: 1fr;
 }

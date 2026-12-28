@@ -855,7 +855,7 @@ export function createModelUi(context) {
 
       let selected = best;
       const availableDrafters = data.drafters || [];
-      let selectedDrafter = availableDrafters[0] || null;
+      let selectedDrafter = availableDrafters.find((d) => d.recommended) || availableDrafters[0] || null;
       const isPrimaryQuant = (v) => v === best || !/^(?:UD-)?(?:I?Q[1-3]_|BF16$|F16$|F32$)/i.test(v.precision);
       const primaryVariants = variants.filter(isPrimaryQuant);
       let showAllQuants = primaryVariants.length === 0 || variants.length <= 6;
@@ -969,13 +969,41 @@ export function createModelUi(context) {
               selectedDrafter = d;
               renderDetail();
             });
-            const text = document.createElement('span');
-            text.textContent = d
-              ? `${d.method} by ${d.repo.split('/')[0]} · ${formatSize(d.sizeBytes)}${d.installed ? ' (On this computer)' : ''}`
-              : 'Model only (download without a drafter)';
-            label.append(radio, text);
+            const copy = document.createElement('span');
+            copy.className = 'hf-drafter-copy';
+            if (d) {
+              const heading = document.createElement('span');
+              heading.className = 'hf-drafter-heading';
+              const strong = document.createElement('strong');
+              strong.textContent = `${d.method} by ${d.repo.split('/')[0]}`;
+              heading.appendChild(strong);
+              if (d.recommended) {
+                const rec = document.createElement('span');
+                rec.className = 'badge badge-ok';
+                rec.textContent = 'Recommended';
+                heading.appendChild(rec);
+              }
+              copy.appendChild(heading);
+              const meta = document.createElement('span');
+              meta.className = 'subtitle';
+              meta.textContent = formatSize(d.sizeBytes);
+              copy.appendChild(meta);
+            } else {
+              const strong = document.createElement('strong');
+              strong.textContent = 'Model only';
+              const meta = document.createElement('span');
+              meta.className = 'subtitle';
+              meta.textContent = 'Download without a drafter';
+              copy.append(strong, meta);
+            }
+            label.append(radio, copy);
             row.appendChild(label);
-            if (d && !d.installed) {
+            if (d && d.installed) {
+              const dlBadge = document.createElement('span');
+              dlBadge.className = 'badge badge-ok';
+              dlBadge.textContent = 'Downloaded';
+              row.appendChild(dlBadge);
+            } else if (d && !d.installed) {
               const onlyBtn = document.createElement('button');
               onlyBtn.type = 'button';
               onlyBtn.className = 'btn btn-quiet btn-sm';

@@ -352,6 +352,9 @@ class ModelAdvisorTests(unittest.TestCase):
             {"rfilename": "MTP/mtp-model-Q8_0.gguf", "size": 440_000_000},
             {"rfilename": "model-imatrix.gguf", "size": 6_000_000},
             {"rfilename": "mtp-model.gguf", "size": 440_000_000},
+            {"rfilename": "model-Uncensored-LoRA.gguf", "size": 107_000_000},
+            {"rfilename": "model-Repair-LoRA.gguf", "size": 4_000_000},
+            {"rfilename": "recompute-20261205/gguf/model-Q8_0.gguf", "size": 9_500_000_000},
         ]
         res = analyze_hf_siblings(
             siblings,

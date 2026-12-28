@@ -189,7 +189,7 @@ def _is_chat_hf_item(item: dict[str, object]) -> bool:
             name_l = Path(rfilename).name.lower()
             if not name_l.endswith(".gguf"):
                 continue
-            if "mmproj" in name_l or "imatrix" in name_l or is_draft_gguf(rfilename):
+            if is_supplement_gguf(rfilename):
                 continue
             has_weights = True
             break
@@ -281,6 +281,41 @@ def is_draft_gguf(path: str | Path) -> bool:
     """Drafters (speculative decoding) speed up another model and are not chat models."""
     p = Path(str(path).replace("\\", "/"))
     return bool(_DRAFT_NAME_RE.search(p.stem)) or p.parent.name.lower() == "mtp"
+
+
+_SUPPLEMENT_DIRS = frozenset({
+    "lora", "loras", "qlora", "adapter", "adapters",
+    "control-vectors", "control_vectors", "cvec", "imatrix", "vocab",
+})
+_SUPPLEMENT_ALWAYS_RE = re.compile(
+    r"(?:^|[-_.])(?:control[-_.]?vector|cvec|vocab|ggml-vocab)(?=[-_.]|$)", re.IGNORECASE
+)
+_ADAPTER_NAME_RE = re.compile(
+    r"(?:^|[-_.])(?:lora|qlora|adapter)(?=[-_.]|$)", re.IGNORECASE
+)
+_NON_FLOAT_QUANT_RE = re.compile(
+    r"(?:^|[-_.])(?:UD-)?(?:IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_(?:K(?:_(?:S|M|L|XL))?|[01])|NVFP4|MXFP4)(?:[-_.]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_supplement_gguf(path: str | Path) -> bool:
+    """True for non-model repo supplements (projectors, drafters, LoRAs, adapters, imatrix, control vectors, vocab)."""
+    p = Path(str(path).replace("\\", "/"))
+    name_l = p.name.lower()
+    if "mmproj" in name_l or is_draft_gguf(p):
+        return True
+    if any(part.lower() in _SUPPLEMENT_DIRS for part in p.parts[:-1]):
+        return True
+    stem = Path(_SPLIT_RE.sub("", p.name)).stem
+    if _SUPPLEMENT_ALWAYS_RE.search(stem):
+        return True
+    if "imatrix" in name_l and not _QUANT_RE.search(stem):
+        return True
+    # LoRA/adapter GGUFs are unquantized or F16/BF16; quantized merged models mentioning LoRA are kept.
+    if _ADAPTER_NAME_RE.search(stem) and not _NON_FLOAT_QUANT_RE.search(stem):
+        return True
+    return False
 
 def _classify_gguf_compatibility(quant: str) -> dict[str, object]:
     q = quant.upper()
@@ -1008,7 +1043,7 @@ def analyze_hf_siblings(
 ) -> dict[str, object]:
     """Group GGUF files (including split shards and projectors) and score quant fit."""
     projectors: list[dict[str, object]] = []
-    grouped: dict[str, dict[str, object]] = {}
+    by_dir_quant: dict[tuple[str, str], dict[str, object]] = {}
 
     for sib in siblings:
         if not isinstance(sib, dict):
@@ -1023,15 +1058,20 @@ def analyze_hf_siblings(
         if "mmproj" in Path(rfilename).name.lower():
             projectors.append({"file": rfilename, "sizeBytes": size, "oid": oid})
             continue
-        if is_draft_gguf(rfilename) or "imatrix" in Path(rfilename).name.lower():
-            # Draft heads and importance-matrix calibration data ship beside the weights but are not models.
+        if is_supplement_gguf(rfilename):
+            # Projectors, drafters, LoRAs, adapters, imatrix, and vocab files are not standalone models.
             continue
 
-        quant = _detect_quant_tag(rfilename)
-        entry = grouped.setdefault(
-            quant,
+        rel = rfilename.replace("\\", "/")
+        parent_dir = str(Path(rel).parent).replace("\\", "/")
+        if parent_dir == ".":
+            parent_dir = ""
+        quant = _detect_quant_tag(rel)
+        entry = by_dir_quant.setdefault(
+            (parent_dir, quant),
             {
                 "precision": quant,
+                "parentDir": parent_dir,
                 "files": [],
                 "fileDetails": [],
                 "modelBytes": 0,
@@ -1042,6 +1082,14 @@ def analyze_hf_siblings(
         entry["fileDetails"].append({"file": rfilename, "sizeBytes": size, "oid": oid})
         entry["modelBytes"] = int(entry["modelBytes"]) + size
         entry["splitCount"] = len(entry["files"])
+
+    # Avoid summing duplicate copies across subfolders (e.g. recompute/archive dirs); prefer shallowest path.
+    grouped: dict[str, dict[str, object]] = {}
+    for (parent_dir, quant), entry in sorted(
+        by_dir_quant.items(),
+        key=lambda kv: (0 if not kv[0][0] else len(kv[0][0].split("/")), kv[0][0].lower(), kv[0][1]),
+    ):
+        grouped.setdefault(quant, entry)
 
     # If a VLM repo has projectors, pick the smallest/F16 projector conservatively for total RAM/disk estimate.
     best_projector = min(projectors, key=lambda p: int(p["sizeBytes"]) or 10**18) if projectors else None
@@ -1157,7 +1205,7 @@ def _measure_downloaded(
     if not binary or not isinstance(model_context, int) or model_context <= 0:
         return {}
     names = (str(s.get("rfilename") or "") for s in siblings if isinstance(s, dict))
-    quants = {_detect_quant_tag(n) for n in names if n.lower().endswith(".gguf") and not is_draft_gguf(n)}
+    quants = {_detect_quant_tag(n) for n in names if n.lower().endswith(".gguf") and not is_supplement_gguf(n)}
     measured: dict[str, Callable[[int], int]] = {}
     for quant in quants:
         entry = inspect_hf_cache_entry(f"{repo_id}:{quant}")
@@ -1248,7 +1296,8 @@ def inspect_hf_repo(
             all_drafters = drafters_api.search(hub_entry, cache_dir, repo_info=data)
         except ModelActionError:
             all_drafters = drafters_api.known(hub_entry, cache_dir)
-        repo_drafters = [d for d in all_drafters if d.get("repo") and d.get("file")]
+        filtered_drafters = [d for d in all_drafters if d.get("repo") and d.get("file")]
+        repo_drafters = [{**d, "recommended": idx == 0} for idx, d in enumerate(filtered_drafters)]
 
     card = data.get("cardData") if isinstance(data.get("cardData"), dict) else {}
     raw_base = card.get("base_model")
