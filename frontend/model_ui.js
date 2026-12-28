@@ -583,6 +583,8 @@ export function createModelUi(context) {
       input.value = numVal(lLlama[key]);
       if (iLlama[key] != null && key !== 'extraOptions') input.placeholder = `Inherit (${iLlama[key]})`;
     }
+    const resolved = state.editingResolved;
+    const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
     const item = installedItemById[state.editingProfileTarget || ''];
     const llamaLayer = (resolved.variantProfile && resolved.variantProfile.llama) || (resolved.baseProfile && resolved.baseProfile.llama) || {};
     const hasSavedMoe = Boolean(llamaLayer.moeMode || llamaLayer.moeCacheMib != null || llamaLayer.nCpuMoe != null || llamaLayer.cpuShare != null);
