@@ -133,6 +133,7 @@ def parse_sse_chat(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark cached genie_chat_x models.")
     parser.add_argument("--model", help="Optional substring filter for model IDs.")
+    parser.add_argument("--skip", help="Optional comma-separated substrings to skip.")
     parser.add_argument("--include-qairt", action="store_true", help="Include qualcomm/* AI Hub models.")
     parser.add_argument("--provider", default="searxng", help="Search provider for search-prompt (default: searxng).")
     args = parser.parse_args()
@@ -180,11 +181,24 @@ def main() -> int:
 
         try:
             rt = svc.runtimes.get_active()
-            all_models = [str(m.get("externalModelId") or m.get("name")) for m in rt.list_installed_models()]
+            all_models: list[str] = []
+            for m in rt.list_installed_models():
+                ext = m.get("externalModelId")
+                if ext:
+                    all_models.append(str(ext))
+                    continue
+                name = str(m.get("name") or "")
+                precs = m.get("precisions") or []
+                if rt.runtime_id != "geniex" and precs:
+                    all_models.extend(f"{name}:{p}" for p in precs)
+                elif name:
+                    all_models.append(name)
+            skips = [s.strip().lower() for s in str(args.skip or "").split(",") if s.strip()]
             models = [
                 m for m in all_models
                 if (args.include_qairt or not m.startswith("qualcomm/"))
                 and (not args.model or args.model.lower() in m.lower())
+                and not any(s in m.lower() for s in skips)
             ]
 
             log(f"=== genie_chat_x Model Benchmark ({stamp}) ===")
@@ -196,7 +210,10 @@ def main() -> int:
                 log("No matching cached models found.")
                 return 1
 
-            rt.ensure_started(app_origin=base_url)
+            if rt.runtime_id == "geniex":
+                rt.ensure_started(app_origin=base_url)
+            else:
+                rt.ensure_started(app_origin=base_url, model=models[0])
 
             rows: list[dict[str, object]] = []
             for model in models:
