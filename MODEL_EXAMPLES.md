@@ -20,7 +20,7 @@ Quantization tags (`Q4_0`, `Q4_K_M`, `Q6_K`, `Q8_0`) control compression (`UD-` 
 | 12 GB VRAM | Qwen3.5 9B · Q5_K_M | Gemma 4 12B QAT · Q4_0 |
 | 16 GB VRAM | Qwen3.5 9B · Q8_0 | Gemma 4 12B · Q6_K |
 | 24 GB VRAM | Qwen3.8 27B · UD-Q4_K_M | Gemma 4 26B-A4B · UD-Q4_K_M (faster) |
-| Snapdragon X (16 GB+ RAM) | Gemma 4 E4B QAT · Q4_0 | Qwen3.5 4B · Q4_0 |
+| Snapdragon X (16 GB+ RAM) | Granite 4.2 3B · Q4_0 | Ministral 3 3B · Q4_0 |
 | Snapdragon X (32 GB+ RAM) | Gemma 4 12B QAT · Q4_0 | Qwen3.5 9B · Q4_0 |
 
 ---
@@ -36,7 +36,7 @@ Coding agents (`agy`, `claude`, `codex`, `copilot`) need **32K–100K+ tokens** 
 | 12 GB VRAM | Gemma 4 12B QAT · Q4_0 | Qwen3.5 9B · Q5_K_M / Gemma 4 12B · UD-Q4_K_M |
 | 16 GB VRAM | Qwen3.5 9B · Q8_0 | Gemma 4 12B · Q6_K |
 | 24 GB VRAM | Gemma 4 26B-A4B · UD-Q4_K_M (fast MoE) | Qwen3.8 27B · UD-Q4_K_M |
-| Snapdragon X (16 GB+ RAM) | Qwen3.5 4B · Q4_0 | Gemma 4 E4B QAT · Q4_0 |
+| Snapdragon X (16 GB+ RAM) | Granite 4.2 3B · Q4_0 | Ministral 3 3B · Q4_0 |
 | Snapdragon X (32 GB+ RAM) | Gemma 4 12B QAT · Q4_0 | Qwen3.5 9B · Q4_0 |
 
 ---
@@ -51,7 +51,7 @@ Coding agents (`agy`, `claude`, `codex`, `copilot`) need **32K–100K+ tokens** 
 | 12 GB VRAM | Qwen3.5 9B · Q5_K_M | Gemma 4 12B QAT · Q4_0 |
 | 16 GB VRAM | Qwen3.5 9B · Q8_0 | Gemma 4 12B · Q6_K |
 | 24 GB VRAM | Qwen3.8 27B · UD-Q4_K_M | Gemma 4 26B-A4B · UD-Q4_K_M |
-| Snapdragon X | Gemma 4 E4B QAT · Q4_0 | Qwen3.5 4B · Q4_0 |
+| Snapdragon X | Ministral 3 3B · Q4_0 | Qwen3.5 4B · Q4_0 |
 
 LFM3 1.7B is text-only. LFM3-VL 2B is best for short image tasks, not long multi-turn chats.
 
@@ -84,6 +84,8 @@ Search for these exact names (or pick their family chip) in **Models → Explore
 
 - `LiquidAI/LFM3-1.7B-GGUF`
 - `LiquidAI/LFM3-VL-2B-GGUF`
+- `ibm-granite/granite-4.2-3b-GGUF`
+- `mistralai/Ministral-3-3B-Instruct-2512-GGUF`
 - `unsloth/Qwen3.5-2B-GGUF`, `unsloth/Qwen3.5-4B-GGUF`, `unsloth/Qwen3.5-9B-GGUF`
 - `google/gemma-4-E4B-it-qat-q4_0-gguf`
 - `google/gemma-4-12B-it-qat-q4_0-gguf`, `unsloth/gemma-4-12b-it-GGUF`
