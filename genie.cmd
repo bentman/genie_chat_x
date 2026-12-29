@@ -1,4 +1,4 @@
-## Genie-Launch for CLI agents (Work-in-Progress)
+:: Genie-Launch for CLI agents (Work-in-Progress)
 @echo off
 setlocal
 if not exist "%~dp0backend\.venv\Scripts\python.exe" (
