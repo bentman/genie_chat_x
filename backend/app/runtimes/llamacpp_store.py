@@ -159,10 +159,11 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         break
                     vtype = struct.unpack("<I", raw_type)[0]
                     is_arch_str = key == "general.architecture"
+                    is_type_str = key == "general.type"
                     # The model's description comes before the tokenizer tables, which are slow to skip.
                     if key.startswith("tokenizer.") and any(k.endswith(".context_length") for k in raw_meta):
                         break
-                    is_target = is_arch_str or key == "general.size_label" or (
+                    is_target = is_arch_str or is_type_str or key == "general.size_label" or (
                         key.endswith(".block_count")
                         or key.endswith(".nextn_predict_layers")
                         or key.endswith(".attention.head_count_kv")
@@ -170,6 +171,7 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         or key.endswith(".attention.value_length")
                         or key.endswith(".context_length")
                         or key.endswith(".expert_count")
+                        or key.endswith(".pooling_type")
                     )
                     if vtype == 9 and key.endswith(".attention.head_count_kv"):
                         # Hybrid models list KV heads per layer; layers without attention have 0.
@@ -179,7 +181,7 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                             fh,
                             vtype,
                             file_size=file_size,
-                            decode_str=is_arch_str or key == "general.size_label",
+                            decode_str=is_arch_str or is_type_str or key == "general.size_label",
                         )
                     if val is not None and is_target:
                         raw_meta[key] = val
@@ -210,6 +212,11 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                     out["attentionLayers"] = len(attention)
             elif isinstance(val, int) and val > 0:
                 out[field] = val
+        pooling_val = raw_meta.get(f"{arch}.pooling_type")
+        if isinstance(pooling_val, int):
+            out["poolingType"] = pooling_val
+    if raw_meta.get("general.type"):
+        out["generalType"] = str(raw_meta["general.type"]).strip()
     if raw_meta.get("general.size_label"):
         out["sizeLabel"] = str(raw_meta["general.size_label"])
     with _GGUF_META_LOCK:
@@ -217,6 +224,41 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
             _GGUF_META_CACHE.clear()
         _GGUF_META_CACHE[cache_key] = dict(out)
     return out
+
+_NON_CHAT_GGUF_ARCHITECTURES = frozenset({
+    "bert",
+    "nomic-bert",
+    "nomic-bert-moe",
+    "jina-bert-v2",
+    "roberta",
+    "xlm-roberta",
+    "neo-bert",
+    "modern-bert",
+    "eurobert",
+    "t5",
+    "t5encoder",
+    "clip",
+    "whisper",
+    "wav2vec2",
+    "encodec",
+    "dac",
+})
+
+
+def is_chat_compatible_gguf_meta(meta: dict[str, Any]) -> bool:
+    """Return True only for causal text/vision chat models (excluding embedding, reranker, and audio models)."""
+    if not isinstance(meta, dict):
+        return True
+    if meta.get("poolingType") is not None:
+        return False
+    general_type = str(meta.get("generalType") or "").strip().lower()
+    if general_type and general_type != "model":
+        return False
+    arch = str(meta.get("architecture") or "").strip().lower()
+    if arch in _NON_CHAT_GGUF_ARCHITECTURES:
+        return False
+    return True
+
 
 _DRAFT_ARCH_RE = re.compile(r"^(?:dflash.*|eagle3|.*-assistant)$")
 _PLAIN_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([BM])$", re.IGNORECASE)
@@ -408,6 +450,8 @@ def list_hf_cached_models(
 
         for prec, matched in by_quant.items():
             entry = _build_hf_entry(repo, prec, matched, chosen_mmproj, mmproj_size, repo_dir, snap_dir)
+            if not is_chat_compatible_gguf_meta(entry.get("ggufMeta") or {}):
+                continue
             bucket = grouped.setdefault(
                 repo,
                 {

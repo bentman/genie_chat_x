@@ -343,7 +343,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
             if path == "/api/models/installed":
                 active = services.runtimes.get_active()
                 try:
-                    installed = active.list_installed_models()
+                    installed = [
+                        item
+                        for item in active.list_installed_models()
+                        if str(item.get("type") or "llm").strip().lower() in {"llm", "vlm"}
+                    ]
                     is_llama = hasattr(active, "_probe_live_context")
                     live_ctx = active._probe_live_context() if is_llama else None  # type: ignore[attr-defined]
                     ctx_kw = {"live_ctx": live_ctx, "probe_live": False} if is_llama else {}

@@ -367,7 +367,11 @@ class GenieXAdapter(RuntimeAdapter):
     def list_installed_models(self) -> list[dict[str, Any]]:
         if not find_geniex_binary():
             return []
-        models = geniex_list_installed_models()
+        models = [
+            item
+            for item in geniex_list_installed_models()
+            if str(item.get("type") or "llm").strip().lower() in {"llm", "vlm"}
+        ]
         for item in models:
             item.setdefault("source", "geniex")
             item.setdefault("managed", True)

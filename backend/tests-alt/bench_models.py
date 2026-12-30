@@ -2,6 +2,8 @@
 
 Usage (from repo root):
     backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py
+    backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py --runtime geniex-npu,llama.cpp-gpu
+    backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py --runtime all
     backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py --model granite
     backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py --include-qairt
 
@@ -130,8 +132,55 @@ def parse_sse_chat(
     }
 
 
+def _resolve_requested_runtimes(raw: str | None, svc: object) -> list[str]:
+    """Resolve CLI --runtime / --runtimes aliases to concrete RuntimeRegistry IDs."""
+    env = getattr(svc, "environment", {}) or {}
+    native_arch = str((env.get("os") or {}).get("nativeArch") or "unknown").lower()
+    available = svc.runtimes.available_runtimes()  # type: ignore[attr-defined]
+    usable_ids = [str(r["id"]) for r in available if r.get("usable")]
+    all_arch_ids = [str(r["id"]) for r in available]
+
+    if not raw or not raw.strip():
+        return [svc.runtimes.get_active().runtime_id]  # type: ignore[attr-defined]
+
+    tokens = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    if "all" in tokens:
+        return usable_ids or [svc.runtimes.get_active().runtime_id]  # type: ignore[attr-defined]
+
+    gpu_rt = "llama-opencl" if native_arch == "arm64" else "llama-cuda"
+    aliases = {
+        "geniex-npu": "geniex",
+        "geniex": "geniex",
+        "llama.cpp-gpu": gpu_rt,
+        "llama-gpu": gpu_rt,
+        "llama-opencl": "llama-opencl",
+        "llama-cuda": "llama-cuda",
+        "llama.cpp-cpu": "llama-cpu",
+        "llama-cpu": "llama-cpu",
+    }
+    resolved: list[str] = []
+    for tok in tokens:
+        rt_id = aliases.get(tok)
+        if not rt_id:
+            raise ValueError(
+                f"Unknown runtime '{tok}'. Choose from: geniex-npu, llama.cpp-gpu, llama.cpp-cpu, "
+                "geniex, llama-opencl, llama-cuda, llama-cpu, all."
+            )
+        if rt_id not in all_arch_ids:
+            raise ValueError(f"Runtime '{rt_id}' (from '{tok}') is not applicable on {native_arch}.")
+        if rt_id not in resolved:
+            resolved.append(rt_id)
+    return resolved
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark cached genie_chat_x models.")
+    parser.add_argument(
+        "--runtime",
+        "--runtimes",
+        dest="runtime",
+        help="Comma-separated runtimes to benchmark: geniex-npu, llama.cpp-gpu, llama.cpp-cpu, or 'all'.",
+    )
     parser.add_argument("--model", help="Optional substring filter for model IDs.")
     parser.add_argument("--skip", help="Optional comma-separated substrings to skip.")
     parser.add_argument("--include-qairt", action="store_true", help="Include qualcomm/* AI Hub models.")
@@ -167,6 +216,7 @@ def main() -> int:
             port=0,
             conversations_path=tmp_dir / "conversations.json",
             search_config_path=search_cfg_path,
+            runtime_config_path=tmp_dir / "runtime_config.json",
         )
         server, svc = create_http_server(port=0, services=svc)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -180,90 +230,116 @@ def main() -> int:
         }
 
         try:
-            rt = svc.runtimes.get_active()
-            all_models: list[str] = []
-            for m in rt.list_installed_models():
-                ext = m.get("externalModelId")
-                if ext:
-                    all_models.append(str(ext))
-                    continue
-                name = str(m.get("name") or "")
-                precs = m.get("precisions") or []
-                if rt.runtime_id != "geniex" and precs:
-                    all_models.extend(f"{name}:{p}" for p in precs)
-                elif name:
-                    all_models.append(name)
+            target_runtimes = _resolve_requested_runtimes(args.runtime, svc)
+            avail_by_id = {str(r["id"]): r for r in svc.runtimes.available_runtimes()}
             skips = [s.strip().lower() for s in str(args.skip or "").split(",") if s.strip()]
-            models = [
-                m for m in all_models
-                if (args.include_qairt or not m.startswith("qualcomm/"))
-                and (not args.model or args.model.lower() in m.lower())
-                and not any(s in m.lower() for s in skips)
-            ]
 
             log(f"=== genie_chat_x Model Benchmark ({stamp}) ===")
-            log(f"Runtime: {rt.runtime_id} | Search: {args.provider} ({searxng_url})")
-            log(f"Models ({len(models)}): {', '.join(models) or 'none'}")
+            log(f"Runtimes: {', '.join(target_runtimes)} | Search: {args.provider} ({searxng_url})")
             log()
 
-            if not models:
-                log("No matching cached models found.")
-                return 1
-
-            if rt.runtime_id == "geniex":
-                rt.ensure_started(app_origin=base_url)
-            else:
-                rt.ensure_started(app_origin=base_url, model=models[0])
-
             rows: list[dict[str, object]] = []
-            for model in models:
-                log(f"--- {model} ---")
-                for test in TESTS:
-                    payload: dict[str, object] = {
-                        "model": model,
-                        "prompt": test["prompt"],
-                        "history": [],
-                        "attachments": [],
-                        "enableThink": test["enableThink"],
-                        "webSearch": test["webSearch"],
-                    }
-                    if test["webSearch"]:
-                        payload["searchProvider"] = args.provider
+            for rt_id in target_runtimes:
+                rt_meta = avail_by_id.get(rt_id) or {}
+                if not rt_meta.get("usable"):
+                    log(f"Skipping {rt_id}: [{rt_meta.get('status', 'unavailable')}] {rt_meta.get('reason', '')}")
+                    log()
+                    continue
 
-                    res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
-                    passed = (not res["error"]) and bool(test["check"](res["content"], res["tools"]))
-                    stats = res["stats"] if isinstance(res["stats"], dict) else {}
-                    tok_s = stats.get("decodeTokPerSec")
-                    rows.append({"model": model, "test": test["name"], "passed": passed, "tok_s": tok_s, **res})
+                rt = svc.runtimes.select(rt_id)
+                all_models: list[str] = []
+                for m in rt.list_installed_models():
+                    ext = m.get("externalModelId")
+                    if ext:
+                        all_models.append(str(ext))
+                        continue
+                    name = str(m.get("name") or "")
+                    precs = m.get("precisions") or []
+                    if rt.runtime_id != "geniex" and precs:
+                        all_models.extend(f"{name}:{p}" for p in precs)
+                    elif name:
+                        all_models.append(name)
+                models = [
+                    m for m in all_models
+                    if (args.include_qairt or not m.startswith("qualcomm/"))
+                    and (not args.model or args.model.lower() in m.lower())
+                    and not any(s in m.lower() for s in skips)
+                ]
 
-                    status = "PASS" if passed else "FAIL"
-                    preview = str(res["content"]).replace("\n", " ")[:140]
-                    log(
-                        f"  [{test['name']:<13}] {status} | {res['elapsed_s']:>6}s "
-                        f"(ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
-                    )
-                    if res["disclosures"]:
-                        log(f"    disclosures: {res['disclosures']}")
-                    if res["error"]:
-                        log(f"    ERROR: {res['error']}")
-                    else:
-                        log(f"    reply: {preview}")
+                log(f"=== Runtime: {rt.runtime_id} ({rt.display_name}) ===")
+                log(f"Models ({len(models)}): {', '.join(models) or 'none'}")
                 log()
 
+                if not models:
+                    log(f"No matching cached models found for {rt.runtime_id}.")
+                    log()
+                    continue
+
+                try:
+                    if rt.runtime_id == "geniex":
+                        rt.ensure_started(app_origin=base_url)
+                    else:
+                        rt.ensure_started(app_origin=base_url, model=models[0])
+                except Exception as exc:
+                    log(f"ERROR starting {rt.runtime_id}: {exc}")
+                    log()
+                    rt.stop_owned()
+                    continue
+
+                for model in models:
+                    log(f"--- [{rt.runtime_id}] {model} ---")
+                    for test in TESTS:
+                        payload: dict[str, object] = {
+                            "model": model,
+                            "prompt": test["prompt"],
+                            "history": [],
+                            "attachments": [],
+                            "enableThink": test["enableThink"],
+                            "webSearch": test["webSearch"],
+                        }
+                        if test["webSearch"]:
+                            payload["searchProvider"] = args.provider
+
+                        res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
+                        passed = (not res["error"]) and bool(test["check"](res["content"], res["tools"]))
+                        stats = res["stats"] if isinstance(res["stats"], dict) else {}
+                        tok_s = stats.get("decodeTokPerSec")
+                        rows.append({"runtime": rt.runtime_id, "model": model, "test": test["name"], "passed": passed, "tok_s": tok_s, **res})
+
+                        status = "PASS" if passed else "FAIL"
+                        preview = str(res["content"]).replace("\n", " ")[:140]
+                        log(
+                            f"  [{test['name']:<13}] {status} | {res['elapsed_s']:>6}s "
+                            f"(ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
+                        )
+                        if res["disclosures"]:
+                            log(f"    disclosures: {res['disclosures']}")
+                        if res["error"]:
+                            log(f"    ERROR: {res['error']}")
+                        else:
+                            log(f"    reply: {preview}")
+                    log()
+
+                rt.stop_owned()
+
+            if not rows:
+                log("No benchmark results collected.")
+                return 1
+
             log("=== Summary ===")
-            log(f"{'Model':<46} {'Test':<14} {'Pass':<6} {'Time':>7} {'TTFT':>7} {'Tok/s':>7}")
-            log("-" * 92)
+            log(f"{'Runtime':<14} {'Model':<44} {'Test':<14} {'Pass':<6} {'Time':>7} {'TTFT':>7} {'Tok/s':>7}")
+            log("-" * 104)
             for r in rows:
                 ttft = f"{r['ttft_s']}s" if r["ttft_s"] is not None else "-"
                 tok = f"{r['tok_s']}" if r["tok_s"] is not None else "-"
                 log(
-                    f"{str(r['model']):<46} {str(r['test']):<14} "
+                    f"{str(r['runtime']):<14} {str(r['model']):<44} {str(r['test']):<14} "
                     f"{('PASS' if r['passed'] else 'FAIL'):<6} {str(r['elapsed_s']) + 's':>7} {ttft:>7} {tok:>7}"
                 )
             log(f"\nLog written to: {log_path}")
         finally:
             try:
-                svc.runtimes.get_active().stop_owned()
+                svc.runtimes.stop_all_owned()
             except Exception as exc:
                 log(f"Warning stopping owned runtime: {exc}")
             server.shutdown()

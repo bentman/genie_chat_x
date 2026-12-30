@@ -610,6 +610,31 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             self.assertEqual(job["status"], "running")
             th.assert_called_once()
 
+    def test_filters_non_chat_models_by_type_and_architecture(self) -> None:
+        from app.runtimes.llamacpp_store import is_chat_compatible_gguf_meta
+
+        self.assertTrue(is_chat_compatible_gguf_meta({"architecture": "qwen35"}))
+        self.assertTrue(is_chat_compatible_gguf_meta({"architecture": "llama", "generalType": "model"}))
+        self.assertFalse(is_chat_compatible_gguf_meta({"architecture": "bert", "poolingType": 1}))
+        self.assertFalse(is_chat_compatible_gguf_meta({"architecture": "qwen2", "poolingType": 2}))
+        self.assertFalse(is_chat_compatible_gguf_meta({"architecture": "whisper"}))
+        self.assertFalse(is_chat_compatible_gguf_meta({"architecture": "llama", "generalType": "embedding"}))
+
+        gx = GenieXAdapter()
+        sample = [
+            {"name": "unsloth/Qwen3.5-2B-GGUF", "type": "llm", "precisions": ["Q4_K_M"]},
+            {"name": "qualcomm/Qwen2-VL", "type": "vlm", "precisions": ["W4A16"]},
+            {"name": "qualcomm/Whisper-Base", "type": "asr", "precisions": ["W8A16"]},
+            {"name": "qualcomm/Kokoro-TTS", "type": "tts", "precisions": ["FP16"]},
+            {"name": "unsloth/bge-small-en-v1.5-GGUF", "type": "embedding", "precisions": ["F16"]},
+        ]
+        with (
+            patch("app.runtimes.geniex_adapter.find_geniex_binary", return_value="geniex.exe"),
+            patch("app.runtimes.geniex_adapter.geniex_list_installed_models", return_value=sample),
+        ):
+            filtered = gx.list_installed_models()
+        self.assertEqual([m["name"] for m in filtered], ["unsloth/Qwen3.5-2B-GGUF", "qualcomm/Qwen2-VL"])
+
 
 
 class GgufStoreAndDownloadTests(unittest.TestCase):

@@ -1055,7 +1055,23 @@ class LlamaCppAdapter(RuntimeAdapter):
                     ctx_len=ctx_len, gpu_layers=gpu_layers, threads=threads, moe_cache_fit=moe_cache_fit,
                     drafter=attempt, gpu_total_bytes=int(gpu_total or 0), wait_seconds=wait_seconds,
                 )
-            except (RuntimeError, TimeoutError):
+            except RuntimeError as exc:
+                if self.mode == "opencl" and gpu_layers != 0 and "invalid device" in str(exc).lower():
+                    gpu_layers = 0
+                    launch_disclosures.append(
+                        "OpenCL device unavailable in this session; fell back to CPU (--n-gpu-layers 0)."
+                    )
+                    used_ctx = self._launch(
+                        binary, entry, env_report, model, profile,
+                        ctx_len=ctx_len, gpu_layers=0, threads=threads, moe_cache_fit=moe_cache_fit,
+                        drafter=attempt, gpu_total_bytes=0, wait_seconds=wait_seconds,
+                    )
+                elif attempt is None:
+                    raise
+                else:
+                    failed_note = "The drafter could not be loaded, so replies run without it."
+                    continue
+            except TimeoutError:
                 if attempt is None:
                     raise
                 failed_note = "The drafter could not be loaded, so replies run without it."

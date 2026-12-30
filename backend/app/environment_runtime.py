@@ -245,9 +245,9 @@ def inspect_llama_binary(
         if code_v == 0:
             lines = [ln.strip() for ln in (out_v or err_v).splitlines() if ln.strip()]
             version = lines[0] if lines else None
-        code_d, out_d, _ = _run_probe([*prefix, "--list-devices"], timeout=5.0, env=sub_env)
+        code_d, out_d, err_d = _run_probe([*prefix, "--list-devices"], timeout=5.0, env=sub_env)
         if code_d == 0:
-            devices_text = out_d.strip()
+            devices_text = (out_d or err_d).strip()
 
     cuda_device_verified = bool(_CUDA_DEVICE_RE.search(devices_text or ""))
     opencl_match = _OPENCL_DEVICE_RE.search(devices_text or "")
