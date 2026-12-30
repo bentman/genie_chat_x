@@ -101,9 +101,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         self.backend = mode
         self.runtime_id = f"llama-{mode}"
         self.display_name = {
-            "cuda": "llama.cpp (NVIDIA CUDA)",
-            "opencl": "llama.cpp (Adreno OpenCL)",
-            "cpu": "llama.cpp (CPU)",
+            "cuda": "nVidia-GPU (llama.cpp)",
+            "opencl": "Adreno-GPU (llama.cpp)",
+            "cpu": "CPU (llama.cpp)",
         }[mode]
         self.gguf_store = gguf_store
         self._custom_hf_cache_dir = hf_cache_dir

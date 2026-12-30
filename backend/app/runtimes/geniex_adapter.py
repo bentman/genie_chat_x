@@ -94,7 +94,7 @@ class GenieXAdapter(RuntimeAdapter):
     """Thin adapter wrapping GenieXManager and GenieX CLI model operations."""
 
     runtime_id = "geniex"
-    display_name = "Qualcomm GenieX (NPU / Adreno)"
+    display_name = "Qualcomm-NPU (GenieX)"
 
     def __init__(
         self,
