@@ -710,6 +710,54 @@ def estimate_llama_fit(
     estimated_need = (measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead) + extra_vram
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
 
+    if runtime_id == "llama-opencl":
+        gib = 1024 * 1024 * 1024
+        ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
+        need_text = f"~{estimated_need / gib:.1f} GiB"
+        # Adreno OpenCL on ARM64 shares system memory; never double-count VRAM + RAM.
+        if estimated_need <= int(ram_headroom * 0.85):
+            tier = "comfortable"
+            offload_mode = "full_gpu"
+            rec_ngl = 99
+            label = f"Fits in shared memory on Adreno OpenCL with {ctx_text} context ({need_text})"
+        elif estimated_need <= avail_phys_bytes:
+            tier = "tight"
+            offload_mode = "full_gpu"
+            rec_ngl = 99
+            label = f"Tight in shared memory on Adreno OpenCL with {ctx_text} context ({need_text}): close heavy apps"
+        elif int(weight_bytes * 0.5) + kv_bytes <= avail_phys_bytes:
+            tier = "tight"
+            offload_mode = "partial_gpu"
+            ratio = max(0.25, min(0.75, (avail_phys_bytes - kv_bytes) / max(1, weight_bytes)))
+            total_layers = int(layer_count) if isinstance(layer_count, int) and layer_count > 0 else 32
+            rec_ngl = max(1, int(total_layers * ratio))
+            label = f"Partial Adreno OpenCL offload (~{rec_ngl}/{total_layers} layers) in shared memory ({need_text})"
+        else:
+            tier = "exceeds"
+            offload_mode = "cpu_only"
+            rec_ngl = 0
+            label = f"Exceeds shared memory ({need_text} needed at {ctx_text} context)"
+        return {
+            "tier": tier,
+            "offloadMode": offload_mode,
+            "label": label,
+            "estimatedNeedBytes": estimated_need,
+            "estimatedKvBytes": kv_bytes,
+            "recommendedContext": context_length,
+            "recommendedGpuLayers": rec_ngl,
+            "availBytes": avail_phys_bytes,
+            "availVramBytes": None,
+            "memoryBreakdown": {
+                "vramBytes": 0,
+                "ramBytes": estimated_need,
+                "sharedBytes": estimated_need,
+                "unifiedMemory": True,
+                "vramBudgetBytes": 0,
+                "isMoe": moe_active,
+                "drafterBytes": extra_vram,
+            },
+        }
+
     if runtime_id == "llama-cpu":
         if estimated_need <= int(ram_headroom * 0.85):
             tier = "comfortable"
@@ -943,7 +991,7 @@ def recommended_precision(variants: list[dict[str, object]], *, runtime_id: str,
             return max(on_gpu, key=lambda v: v["modelBytes"])["precision"]
     names = [v["precision"] for v in usual]
     order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
-    if runtime_id == "geniex":
+    if runtime_id in {"geniex", "llama-opencl"}:
         order = ("Q4_0", *order)
     for name in order:
         if name in names:
@@ -1095,7 +1143,7 @@ def analyze_hf_siblings(
     best_projector = min(projectors, key=lambda p: int(p["sizeBytes"]) or 10**18) if projectors else None
     projector_bytes = int(best_projector["sizeBytes"]) if best_projector else 0
 
-    is_llama = runtime_id in {"llama-cuda", "llama-cpu"}
+    is_llama = runtime_id in {"llama-cuda", "llama-opencl", "llama-cpu"}
     nv_gpu = None
     if is_llama and env_report:
         gpus = env_report.get("gpus") if isinstance(env_report.get("gpus"), list) else []
@@ -1142,6 +1190,9 @@ def analyze_hf_siblings(
                 # as llama serve fits it.
                 largest = model_context_length or 262_144
                 mem_fit = fit_at(largest_fitting_context(largest, fit_at) or 4096)
+            elif runtime_id == "llama-opencl":
+                largest = model_context_length or 32_768
+                mem_fit = fit_at(chat_context_for_memory(largest, fit_at))
             else:
                 mem_fit = fit_at(4096)
             coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
@@ -1272,6 +1323,12 @@ def inspect_hf_repo(
             "up to the model's own maximum. A vision projector loads into llama serve's free 1 GiB. Other apps using GPU memory leave less; llama serve sets the "
             "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
         )
+    elif runtime_id == "llama-opencl":
+        advisor_note = (
+            "Estimates use current free shared system RAM (Adreno GPU and CPU share the 16 GB pool without double-counting) "
+            "and include weights, KV cache, and runtime overhead. Q4_0 is preferred for Adreno OpenCL performance; "
+            "Q4_K_M is preferred for quality-per-bit."
+        )
     elif runtime_id == "llama-cpu":
         advisor_note = (
             "Estimates include weights + KV cache + CPU runtime buffer against current free system RAM. "
@@ -1286,7 +1343,7 @@ def inspect_hf_repo(
         )
 
     repo_drafters: list[dict[str, object]] = []
-    if runtime_id in {"llama-cuda", "llama-cpu"}:
+    if runtime_id in {"llama-cuda", "llama-opencl", "llama-cpu"}:
         from app.api import drafters as drafters_api
         from app.runtimes.llamacpp_store import llama_hf_cache_dir
 

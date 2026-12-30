@@ -305,9 +305,17 @@ from app.environment_hardware import (  # noqa: E402
 )
 
 
+def is_standalone_llama_server(path: str | Path) -> bool:
+    """Return True when path points to standalone `llama-server.exe` rather than `llama.exe`."""
+    return Path(path).name.lower() in {"llama-server.exe", "llama-server"}
+
+
 def llama_server_command_prefix(path: str | Path) -> list[str]:
-    """Return command prefix to run server mode (`llama.exe serve`)."""
-    return [str(Path(path)), "serve"]
+    """Return command prefix to run server mode (`llama-server.exe` or `llama.exe serve`)."""
+    target = Path(path)
+    if is_standalone_llama_server(target):
+        return [str(target)]
+    return [str(target), "serve"]
 
 
 def llama_download_command_prefix(path: str | Path) -> list[str]:
@@ -371,6 +379,7 @@ def _build_recommendations(
     other_gpu = next((g for g in gpus if g.get("vendor") in ("amd", "intel")), None)
 
     cuda_rt = llama_info["llama-cuda"]
+    opencl_rt = llama_info.get("llama-opencl") or {"status": "missing", "reason": ""}
     cpu_rt = llama_info["llama-cpu"]
     vulkan_rt = llama_info["llama-vulkan"]
 
@@ -381,7 +390,7 @@ def _build_recommendations(
     notes: list[str] = []
 
     if native_arch == "arm64":
-        # Q4_0 is the Hexagon NPU starting point; GenieX GGUF chats default to 8192 (AI Hub models are fixed at 4096).
+        # Q4_0 is the Hexagon NPU and Adreno OpenCL performance starting point; Q4_K_M is best quality-per-bit.
         recommended_quant = "Q4_0"
         recommended_context = 8192
         if qualcomm.get("status") == "detected" or qualcomm.get("hardwareDetected"):
@@ -391,7 +400,23 @@ def _build_recommendations(
             )
         if qualcomm.get("status") == "detected":
             default_runtime = "geniex"
-            summary = "Qualcomm Snapdragon ARM64 detected with GenieX ready."
+            if opencl_rt["status"] == "detected":
+                summary = "Qualcomm Snapdragon ARM64 detected with GenieX and llama-server (OpenCL) ready."
+            else:
+                summary = "Qualcomm Snapdragon ARM64 detected with GenieX ready."
+        elif opencl_rt["status"] == "detected":
+            default_runtime = "llama-opencl"
+            recommended_context = 0
+            summary = "Qualcomm Snapdragon ARM64 detected with llama-server (Adreno OpenCL) ready (GenieX not installed)."
+            setup_steps.append(
+                "Optional: Install Qualcomm GenieX CLI (`winget install --id Qualcomm.GenieX.CLI --exact --source winget --architecture arm64 --scope user`) for Hexagon NPU support."
+            )
+        elif cpu_rt["status"] == "detected":
+            default_runtime = "llama-cpu"
+            summary = "Qualcomm Snapdragon ARM64 detected with llama-server (CPU) ready (GenieX not installed)."
+            setup_steps.append(
+                "Install Qualcomm GenieX CLI (`winget install --id Qualcomm.GenieX.CLI --exact --source winget --architecture arm64 --scope user`)."
+            )
         else:
             default_runtime = "geniex" if qualcomm.get("hardwareDetected") else None
             summary = str(qualcomm.get("reason") or "Qualcomm GenieX is not ready.")
@@ -499,9 +524,16 @@ def detect_environment(
         cuda_toolkit=cuda_toolkit,
     )
 
+    def _llama_runtime_kind(binary_info: dict[str, Any] | None) -> str:
+        if isinstance(binary_info, dict) and binary_info.get("binaryKind"):
+            return str(binary_info["binaryKind"])
+        return "llama-server" if os_info.get("nativeArch") == "arm64" else "llama-serve"
+
     runtimes = {
         "geniex": {
             "id": "geniex",
+            "runtimeKind": "geniex",
+            "backend": "npu",
             "label": "Qualcomm GenieX (NPU / Adreno)",
             "status": qualcomm["status"],
             "reason": qualcomm["reason"],
@@ -509,15 +541,29 @@ def detect_environment(
         },
         "llama-cuda": {
             "id": "llama-cuda",
+            "runtimeKind": _llama_runtime_kind(llama_info["llama-cuda"]["binary"]),
+            "backend": "cuda",
             "label": "llama.cpp (NVIDIA CUDA)",
             "status": llama_info["llama-cuda"]["status"],
             "reason": llama_info["llama-cuda"]["reason"],
             "binary": llama_info["llama-cuda"]["binary"],
             "serverRunning": llama_info["serverRunning"],
         },
+        "llama-opencl": {
+            "id": "llama-opencl",
+            "runtimeKind": _llama_runtime_kind(llama_info["llama-opencl"]["binary"]),
+            "backend": "opencl",
+            "label": "llama.cpp (Adreno OpenCL)",
+            "status": llama_info["llama-opencl"]["status"],
+            "reason": llama_info["llama-opencl"]["reason"],
+            "binary": llama_info["llama-opencl"]["binary"],
+            "serverRunning": llama_info["serverRunning"],
+        },
         "llama-cpu": {
             "id": "llama-cpu",
-            "label": "llama.cpp (x64 CPU)",
+            "runtimeKind": _llama_runtime_kind(llama_info["llama-cpu"]["binary"]),
+            "backend": "cpu",
+            "label": "llama.cpp (ARM64 CPU)" if os_info.get("nativeArch") == "arm64" else "llama.cpp (x64 CPU)",
             "status": llama_info["llama-cpu"]["status"],
             "reason": llama_info["llama-cpu"]["reason"],
             "binary": llama_info["llama-cpu"]["binary"],
@@ -602,7 +648,7 @@ def format_environment_report(report: dict[str, Any]) -> str:
         lines.append(f"CUDA Toolkit: [{cuda_tk.get('status', 'unknown')}] {cuda_tk.get('reason', '')}")
 
     lines.append("Runtimes:")
-    for key in ("geniex", "llama-cuda", "llama-cpu", "llama-vulkan"):
+    for key in ("geniex", "llama-cuda", "llama-opencl", "llama-cpu", "llama-vulkan"):
         rt = runtimes[key]
         lines.append(f"  - {key:12s} [{rt['status']}] {rt['reason']}")
 

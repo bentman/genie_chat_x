@@ -251,6 +251,66 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             with patch.dict("os.environ", {"USERPROFILE": str(root)}, clear=True):
                 self.assertEqual(llama_hf_cache_dir(), root / ".cache" / "huggingface" / "hub")
 
+    def test_arm64_llama_server_discovery_opencl_and_pe_validation(self) -> None:
+        from app.environment import is_standalone_llama_server
+        from app.environment_runtime import detect_llama_runtimes, inspect_llama_binary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "WinGet" / "Packages" / "ggml.llamacpp_123"
+            pkg.mkdir(parents=True)
+            srv = pkg / "llama-server.exe"
+            _write_synthetic_pe(srv, 0xAA64)
+            # Combined WinGet build with Vulkan + OpenCL, without adreno-opencl-kernels.dll
+            (pkg / "ggml-vulkan.dll").write_bytes(b"")
+            (pkg / "ggml-opencl.dll").write_bytes(b"")
+
+            self.assertTrue(is_standalone_llama_server(srv))
+            self.assertEqual(llama_server_command_prefix(srv), [str(srv)])
+
+            def fake_probe(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+                if "--version" in cmd:
+                    return 0, "version: b5000 (arm64)", ""
+                if "--list-devices" in cmd:
+                    return 0, "Available devices:\n  GPUOpenCL: Qualcomm(R) Adreno(TM) X1-85 GPU\n  Vulkan0: Qualcomm Adreno", ""
+                return 1, "", ""
+
+            with patch("app.environment._run_probe", side_effect=fake_probe):
+                info = inspect_llama_binary(srv)
+            self.assertEqual(info["arch"], "arm64")
+            self.assertEqual(info["binaryKind"], "llama-server")
+            self.assertEqual(info["kind"], "opencl")
+            self.assertIn("opencl", info["backends"])
+            self.assertTrue(info["openclDeviceVerified"])
+            self.assertEqual(info["openclDevice"], "GPUOpenCL")
+            self.assertEqual(info["serverArgs"], [])
+
+            with (
+                patch("app.environment_runtime._candidate_llama_paths", return_value=[srv]),
+                patch("app.environment._run_probe", side_effect=fake_probe),
+                patch("app.environment_hardware._probe_http_models", return_value=(False, [])),
+            ):
+                rt = detect_llama_runtimes(root, {"nativeArch": "arm64"}, [])
+            self.assertEqual(rt["llama-opencl"]["status"], "detected")
+            self.assertEqual(rt["llama-cpu"]["status"], "detected")
+            self.assertEqual(rt["llama-cuda"]["status"], "incompatible")
+
+            # Reject x64 binary on ARM64 host
+            x64_srv = root / "x64" / "llama-server.exe"
+            x64_srv.parent.mkdir(parents=True)
+            _write_synthetic_pe(x64_srv, 0x8664)
+            with (
+                patch("app.environment_runtime._candidate_llama_paths", return_value=[x64_srv]),
+                patch("app.environment._run_probe", return_value=(0, "CPU", "")),
+                patch("app.environment_hardware._probe_http_models", return_value=(False, [])),
+            ):
+                rt_bad = detect_llama_runtimes(root, {"nativeArch": "arm64"}, [])
+            self.assertEqual(rt_bad["llama-cpu"]["status"], "incompatible")
+
+        install_ps1 = (Path(__file__).resolve().parents[2] / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn("winget install --id Qualcomm.GenieX.CLI --exact --source winget --architecture arm64 --scope user", install_ps1)
+        self.assertIn("winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user", install_ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

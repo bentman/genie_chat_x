@@ -517,6 +517,100 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             bad.stop_owned.assert_called_once_with()
             good.stop_owned.assert_called_once_with()
 
+    def test_arm64_opencl_adapter_command_memory_and_registry(self) -> None:
+        from app.api.model_catalog import estimate_llama_fit, recommended_precision
+        from app.api.model_jobs import PullJobManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "llama-server.exe"
+            srv.write_bytes(b"MZ")
+            gguf = root / "model.gguf"
+            gguf.write_bytes(b"GGUF")
+
+            store = GgufModelStore(catalog_path=root / "gguf.json")
+            adapter = LlamaCppAdapter(mode="opencl", gguf_store=store, binary_path=str(srv))
+            entry = {"name": "test-model", "precision": "Q4_0", "entryPath": str(gguf), "sizeBytes": 4 * 1024**3}
+
+            # 16 GB shared memory fit: no double counting (vramBytes == 0, unifiedMemory == True)
+            fit_16g = estimate_llama_fit(
+                4 * 1024**3,
+                runtime_id="llama-opencl",
+                avail_phys_bytes=12 * 1024**3,
+                total_phys_bytes=16 * 1024**3,
+                total_vram_bytes=8 * 1024**3,
+                context_length=8192,
+            )
+            self.assertEqual(fit_16g["tier"], "comfortable")
+            self.assertEqual(fit_16g["offloadMode"], "full_gpu")
+            self.assertTrue(fit_16g["memoryBreakdown"]["unifiedMemory"])
+            self.assertEqual(fit_16g["memoryBreakdown"]["vramBytes"], 0)
+
+            # Prefer Q4_0 for Adreno OpenCL performance, then Q4_K_M
+            variants = [
+                {"precision": "Q4_K_M", "modelBytes": 4_500_000_000, "memoryFit": {"tier": "comfortable"}},
+                {"precision": "Q4_0", "modelBytes": 4_000_000_000, "memoryFit": {"tier": "comfortable"}},
+            ]
+            self.assertEqual(recommended_precision(variants, runtime_id="llama-opencl", gpu_total_bytes=None), "Q4_0")
+
+            # Command construction: standalone llama-server.exe uses --device GPUOpenCL --n-gpu-layers all, never 'serve'
+            with patch.object(adapter, "_probe_cli_flags"):
+                cmd, _, _ = adapter._build_launch_command(
+                    binary=str(srv),
+                    entry=entry,
+                    host="127.0.0.1",
+                    port=18182,
+                    ctx_len=8192,
+                    gpu_layers="all",
+                    threads=8,
+                    model="test-model:Q4_0",
+                    opencl_device="GPUOpenCL",
+                )
+            self.assertEqual(cmd[0], str(srv))
+            self.assertNotIn("serve", cmd)
+            self.assertIn("--device", cmd)
+            self.assertEqual(cmd[cmd.index("--device") + 1], "GPUOpenCL")
+            self.assertEqual(cmd[cmd.index("--n-gpu-layers") + 1], "all")
+
+            # CPU fallback when shared memory is insufficient
+            env_low = {"memory": {"availBytes": 1 * 1024**3, "totalBytes": 16 * 1024**3}, "gpus": []}
+            _, ngl_low, _, disc_low = adapter._compute_launch_params(entry, env_low, profile={})
+            self.assertEqual(ngl_low, 0)
+            self.assertTrue(any("falling back to CPU" in d for d in disc_low))
+
+            # Startup log verification
+            adapter._stderr_tail.extend(["ggml_opencl: selected platform: Qualcomm", "llm_load_tensors: offloaded 29/29 layers to GPU"])
+            adapter._verify_startup_logs(requested_opencl=True)
+            self.assertEqual(adapter._loaded_device_detail, "OpenCL (29/29 layers)")
+
+            # Registry parallel switching on ARM64 stops previous owned server
+            arm_env = {
+                "os": {"nativeArch": "arm64"},
+                "runtimes": {
+                    "geniex": {"status": "detected", "reason": "ok", "runtimeKind": "geniex", "backend": "npu"},
+                    "llama-opencl": {"status": "detected", "reason": "ok", "runtimeKind": "llama-server", "backend": "opencl"},
+                    "llama-cpu": {"status": "detected", "reason": "ok", "runtimeKind": "llama-server", "backend": "cpu"},
+                    "llama-cuda": {"status": "incompatible", "reason": "arm64"},
+                },
+                "recommendation": {"defaultRuntime": "geniex"},
+            }
+            reg = RuntimeRegistry(env_report=arm_env, config_store=RuntimeConfigStore(root / "rt.json"), gguf_store=store)
+            self.assertEqual(reg.get_active().runtime_id, "geniex")
+            avail_ids = [r["id"] for r in reg.available_runtimes()]
+            self.assertEqual(avail_ids, ["geniex", "llama-opencl", "llama-cpu"])
+            with patch.object(reg.adapters["geniex"], "stop_owned") as stop_gx:
+                reg.select("llama-opencl")
+            stop_gx.assert_called_once_with()
+            self.assertEqual(reg.get_active().runtime_id, "llama-opencl")
+
+            # Python HF downloader (no llama download subprocess)
+            pulls = PullJobManager()
+            with patch("app.api.model_jobs.threading.Thread") as th:
+                job = pulls.start_hf_download(model="unsloth/Qwen3.5-2B-GGUF", precision="Q4_0", cache_dir=root / "hf")
+            self.assertEqual(job["status"], "running")
+            th.assert_called_once()
+
+
 
 class GgufStoreAndDownloadTests(unittest.TestCase):
     def test_hf_hub_cache_list_inspect_vision_and_variant_delete(self) -> None:

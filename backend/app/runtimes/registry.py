@@ -16,7 +16,7 @@ from app.runtimes.profiles import GENIEX_APP_OPTIONS, MAX_TOKENS_SETTING, parse_
 from app.runtimes.geniex_adapter import GenieXAdapter
 from app.runtimes.llamacpp_adapter import DEFAULT_LLAMA_BASE_URL, GgufModelStore, LlamaCppAdapter
 
-SUPPORTED_RUNTIMES = ("geniex", "llama-cuda", "llama-cpu")
+SUPPORTED_RUNTIMES = ("geniex", "llama-cuda", "llama-opencl", "llama-cpu")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -180,6 +180,14 @@ class RuntimeRegistry:
                 binary_path=cfg["llamaServerPath"] or None,
                 context_override=cfg["contextSize"],
             ),
+            "llama-opencl": LlamaCppAdapter(
+                mode="opencl",
+                gguf_store=self.gguf_store,
+                hf_cache_dir=hf_cache_dir,
+                base_url=llama_base_url,
+                binary_path=cfg["llamaServerPath"] or None,
+                context_override=cfg["contextSize"],
+            ),
             "llama-cpu": LlamaCppAdapter(
                 mode="cpu",
                 gguf_store=self.gguf_store,
@@ -220,7 +228,7 @@ class RuntimeRegistry:
             geniex_adapter.context_override = cfg["contextSize"]
             geniex_adapter.keepalive_seconds = cfg["keepAliveSeconds"]
             geniex_adapter.extra_options = cfg["geniexOptions"]
-        for rid in ("llama-cuda", "llama-cpu"):
+        for rid in ("llama-cuda", "llama-opencl", "llama-cpu"):
             adapter = self.adapters[rid]
             if isinstance(adapter, LlamaCppAdapter):
                 adapter.binary_path = cfg["llamaServerPath"] or None
@@ -235,15 +243,17 @@ class RuntimeRegistry:
         for rid in SUPPORTED_RUNTIMES:
             info = rt_env.get(rid) or {}
             status = str(info.get("status") or "missing")
-            if native_arch == "x64" and rid == "geniex":
+            if native_arch == "x64" and rid in {"geniex", "llama-opencl"}:
                 continue
-            if native_arch == "arm64" and rid in {"llama-cuda", "llama-cpu"}:
+            if native_arch == "arm64" and rid == "llama-cuda":
                 continue
             adapter = self.adapters[rid]
             options.append(
                 {
                     "id": rid,
-                    "label": adapter.display_name,
+                    "runtimeKind": info.get("runtimeKind"),
+                    "backend": info.get("backend"),
+                    "label": info.get("label") or adapter.display_name,
                     "status": status,
                     "reason": info.get("reason") or "",
                     "usable": status == "detected",

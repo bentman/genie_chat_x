@@ -697,16 +697,10 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 try:
                     if isinstance(active, LlamaCppAdapter):
                         if hub == "hf":
-                            binary = active._resolve_binary(services.environment)
-                            if not binary:
-                                raise ModelActionError("llama.exe not found.")
-                            job = services.pulls.start_llama_pull(
+                            job = services.pulls.start_hf_download(
                                 model=str(body.get("model") or ""),
                                 precision=str(body.get("precision") or ""),
-                                binary=binary,
                                 cache_dir=active.hf_cache_dir,
-                                use_cache_env=active._custom_hf_cache_dir is not None,
-                                expected_bytes=int(body.get("expectedBytes") or 0),
                             )
                             self._send_json(HTTPStatus.ACCEPTED, job)
                             return
@@ -758,21 +752,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         drafters.remove(active.hf_cache_dir, drafter_id)
                         self._send_json(HTTPStatus.OK, {"removed": drafter_id})
                         return
-                    if not is_llama:
-                        job = services.pulls.start_drafter_download(repo=repo, file=file, cache_dir=active.hf_cache_dir)
-                        self._send_json(HTTPStatus.ACCEPTED, job)
-                        return
-                    binary = active._resolve_binary(services.environment)
-                    if not binary:
-                        raise ModelActionError("llama.exe not found.")
-                    job = services.pulls.start_drafter_pull(
-                        repo=repo,
-                        file=file,
-                        binary=binary,
-                        cache_dir=active.hf_cache_dir,
-                        use_cache_env=active._custom_hf_cache_dir is not None,
-                        expected_bytes=int(body.get("sizeBytes") or 0),
-                    )
+                    job = services.pulls.start_drafter_download(repo=repo, file=file, cache_dir=active.hf_cache_dir)
                     self._send_json(HTTPStatus.ACCEPTED, job)
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

@@ -963,11 +963,11 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     ]);
 
     const rtLines = [];
-    for (const key of ['geniex', 'llama-cuda', 'llama-cpu', 'llama-vulkan']) {
+    for (const key of ['geniex', 'llama-cuda', 'llama-opencl', 'llama-cpu', 'llama-vulkan']) {
       const rt = runtimes[key];
       if (!rt) continue;
-      if (os.nativeArch === 'x64' && key === 'geniex') continue;
-      if (os.nativeArch === 'arm64' && key !== 'geniex') continue;
+      if (os.nativeArch === 'x64' && (key === 'geniex' || key === 'llama-opencl')) continue;
+      if (os.nativeArch === 'arm64' && key === 'llama-cuda') continue;
       rtLines.push(`${key}: [${rt.status}] ${rt.reason || ''}`);
     }
     addBox('Runtimes', rtLines);
@@ -988,7 +988,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     }
 
     const isArm64 = os.nativeArch === 'arm64';
-    cfgLlamaPathField.classList.toggle('hidden', isArm64);
+    cfgLlamaPathField.classList.toggle('hidden', false);
     cfgKeepAliveField.classList.toggle('hidden', !isArm64);
     document.getElementById('cfgGeniexOptionsField').classList.toggle('hidden', !isArm64);
     runtimeConfigForm.classList.remove('hidden');

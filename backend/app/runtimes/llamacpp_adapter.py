@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -27,6 +28,7 @@ from app.environment import (
     build_cuda_subprocess_env,
     find_llama_binary,
     inspect_llama_binary,
+    is_standalone_llama_server,
     llama_hf_cache_dir,
     llama_server_command_prefix,
 )
@@ -76,8 +78,12 @@ def _cuts_preset_value(text: str) -> bool:
     return " #" in text or " ;" in text
 
 
+_OPENCL_INIT_RE = re.compile(r"ggml_opencl|GPUOpenCL|Adreno", re.IGNORECASE)
+_OFFLOAD_LAYERS_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers\s+to\s+GPU", re.IGNORECASE)
+
+
 class LlamaCppAdapter(RuntimeAdapter):
-    """Runtime adapter for Windows x64 llama.exe (`llama serve` / `llama download`) in CUDA or CPU mode."""
+    """Runtime adapter for llama.exe (`llama serve`) and standalone `llama-server.exe` across CUDA, OpenCL, and CPU."""
 
     def __init__(
         self,
@@ -89,11 +95,16 @@ class LlamaCppAdapter(RuntimeAdapter):
         binary_path: str | None = None,
         context_override: int | None = None,
     ) -> None:
-        if mode not in {"cuda", "cpu"}:
+        if mode not in {"cuda", "opencl", "cpu"}:
             raise ValueError(f"Unsupported LlamaCppAdapter mode: {mode}")
         self.mode = mode
+        self.backend = mode
         self.runtime_id = f"llama-{mode}"
-        self.display_name = "llama.cpp (NVIDIA CUDA)" if mode == "cuda" else "llama.cpp (x64 CPU)"
+        self.display_name = {
+            "cuda": "llama.cpp (NVIDIA CUDA)",
+            "opencl": "llama.cpp (Adreno OpenCL)",
+            "cpu": "llama.cpp (CPU)",
+        }[mode]
         self.gguf_store = gguf_store
         self._custom_hf_cache_dir = hf_cache_dir
         self.base_url = validate_loopback_base_url(base_url, f"{self.runtime_id} URL")
@@ -129,6 +140,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._last_launch_moe_split: bool = False
         self._last_launch_moe_cache_mib: int = 0
         self._drafter_note: str | None = None
+        self._loaded_device_detail: str | None = None
+        self._startup_device_note: str | None = None
 
     @property
     def hf_cache_dir(self) -> Path:
@@ -142,7 +155,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             supportsLocalLink=True,
             supportsMultiModel=False,
             supportsThink=True,
-            supportsGpuOffload=self.mode == "cuda",
+            supportsGpuOffload=self.mode in {"cuda", "opencl"},
             supportsContextOverride=True,
         )
 
@@ -281,7 +294,10 @@ class LlamaCppAdapter(RuntimeAdapter):
             "runtimeBaseUrl": self.base_url,
             "servingModels": external_models if external else ([self._loaded_model] if self._loaded_model and ready else []),
             "loadedModel": (external_models[0] if (external and external_models) else self._loaded_model),
-            "loadedDevice": ("CUDA" if self.mode == "cuda" else "CPU") if (reachable and ready) else None,
+            "loadedDevice": (
+                self._loaded_device_detail
+                or ("CUDA" if self.mode == "cuda" else ("OpenCL" if self.mode == "opencl" else "CPU"))
+            ) if (reachable and ready) else None,
             "loadedDrafter": self._loaded_drafter if ready else None,
             "moeSplit": bool(self._loaded_moe_split and ready),
             "moeCacheMib": int(self._loaded_moe_cache_mib or 0) if ready else 0,
@@ -474,7 +490,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         host: str,
         port: int,
         ctx_len: int,
-        gpu_layers: int | None,
+        gpu_layers: int | str | None,
         threads: int,
         model: str,
         profile: dict[str, Any] | None = None,
@@ -483,6 +499,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         gpu_total_bytes: int = 0,
         fit_ctx: int | None = None,
         moe_cache_mib: int | None = None,
+        opencl_device: str | None = None,
     ) -> tuple[list[str], str, str | None]:
         """Return (command, preset file text, folder the preset's file names are relative to).
 
@@ -514,7 +531,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         # Left unset, llama serve uses the model's own context and fits it and the GPU layers to free memory.
         if ctx_len:
             options["ctx-size"] = ctx_len
-        if gpu_layers is not None:
+        if gpu_layers is not None and self.mode != "opencl":
             options["gpu-layers"] = gpu_layers
         options["threads"] = threads
         if explicit_cpu_moe:
@@ -526,7 +543,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             options["spec-draft-n-max"] = drafter["draftMax"]
             if drafter["path"]:
                 options["spec-draft-model"] = Path(drafter["path"]).as_posix()
-                options["spec-draft-ngl"] = "all" if self.mode == "cuda" else 0
+                options["spec-draft-ngl"] = "all" if (self.mode in {"cuda", "opencl"} and gpu_layers != 0) else 0
             # llama cannot measure a drafter when it fits a model: set its memory aside, and keep it from
             # shrinking the conversation below what fits on GPU.
             if not ctx_len:
@@ -566,6 +583,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         preset_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         cmd = llama_server_command_prefix(binary)
         cmd.extend(["--host", host, "--port", str(port), "--models-preset", str(preset_path)])
+        if self.mode == "opencl":
+            if gpu_layers != 0:
+                cmd.extend(["--device", opencl_device or "GPUOpenCL", "--n-gpu-layers", str(gpu_layers if gpu_layers is not None else "all")])
+            else:
+                cmd.extend(["--n-gpu-layers", "0"])
         # llama accepts requests from any web page unless told otherwise.
         cmd.extend(["--models-max", "1", "--no-models-autoload", "--offline", "--cors-origins", "localhost"])
         return cmd, "\n".join(lines) + "\n", folder
@@ -600,7 +622,7 @@ class LlamaCppAdapter(RuntimeAdapter):
     ) -> tuple[int, int] | None:
         """Measure GPU and host memory bytes via `llama fit-params --fit-print on`."""
         model_path = str(entry.get("entryPath") or "")
-        if not model_path or not Path(model_path).is_file():
+        if not model_path or not Path(model_path).is_file() or is_standalone_llama_server(binary):
             return None
         try:
             proc = subprocess.run(
@@ -708,7 +730,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         profile: dict[str, Any] | None = None,
         *,
         model_context: bool = False,
-    ) -> tuple[int, int | None, int, list[str]]:
+    ) -> tuple[int, int | str | None, int, list[str]]:
         """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile.
 
         ctx_len 0 leaves the context to `llama serve` (the model's own, fitted to free memory).
@@ -764,13 +786,32 @@ class LlamaCppAdapter(RuntimeAdapter):
             ctx_len = chat_context_for_memory(self._flags_context(entry, 0), fit_at)
 
         prof_ngl = llama_cfg.get("gpuLayers")
-        gpu_layers: int | None
+        gpu_layers: int | str | None
         if self.mode == "cpu":
             gpu_layers = 0
             if isinstance(prof_ngl, int) and prof_ngl > 0:
                 disclosures.append(
                     f"Profile llama.gpuLayers ({prof_ngl}) ignored on CPU runtime (using 0 GPU layers)."
                 )
+        elif self.mode == "opencl":
+            if isinstance(prof_ngl, int):
+                gpu_layers = prof_ngl
+            else:
+                opencl_fit = fit_at(ctx_len or self._flags_context(entry, 0))
+                offload = opencl_fit.get("offloadMode")
+                rec_ngl = opencl_fit.get("recommendedGpuLayers")
+                if opencl_fit.get("tier") in ("comfortable", "tight") and offload == "full_gpu":
+                    gpu_layers = "all"
+                elif offload == "partial_gpu" and isinstance(rec_ngl, int) and rec_ngl > 0:
+                    gpu_layers = rec_ngl
+                    disclosures.append(
+                        f"Memory fits partial Adreno OpenCL offload ({rec_ngl} layers); remaining layers run on CPU."
+                    )
+                else:
+                    gpu_layers = 0
+                    disclosures.append(
+                        "Insufficient shared memory for Adreno OpenCL offload; falling back to CPU (--n-gpu-layers 0)."
+                    )
         elif isinstance(prof_ngl, int):
             gpu_layers = prof_ngl
         else:
@@ -1030,6 +1071,11 @@ class LlamaCppAdapter(RuntimeAdapter):
             self._loaded_launch_signature = launch_sig
             self._load_state = "ready"
             self._last_error = None
+            all_disclosures = [*launch_disclosures]
+            if failed_note:
+                all_disclosures.append(failed_note)
+            if self._startup_device_note:
+                all_disclosures.append(self._startup_device_note)
             return {
                 "ready": True,
                 "model": model,
@@ -1039,9 +1085,37 @@ class LlamaCppAdapter(RuntimeAdapter):
                 "drafter": self._loaded_drafter,
                 "moeSplit": self._loaded_moe_split,
                 "moeCacheMib": self._loaded_moe_cache_mib,
-                "disclosures": [*launch_disclosures, *([failed_note] if failed_note else [])],
+                "loadedDevice": self._loaded_device_detail,
+                "disclosures": all_disclosures,
             }
         raise AssertionError("unreachable")
+
+    def _verify_startup_logs(self, *, requested_opencl: bool) -> None:
+        """Verify OpenCL device initialization and layer offload from llama-server startup logs."""
+        lines = list(self._stderr_tail)
+        joined = "\n".join(lines)
+        offload_match = _OFFLOAD_LAYERS_RE.search(joined)
+        opencl_seen = bool(_OPENCL_INIT_RE.search(joined))
+        self._startup_device_note = None
+        if offload_match:
+            offloaded, total = int(offload_match.group(1)), int(offload_match.group(2))
+            if requested_opencl and offloaded > 0:
+                self._loaded_device_detail = f"OpenCL ({offloaded}/{total} layers)"
+                return
+            if requested_opencl and offloaded == 0:
+                self._loaded_device_detail = "CPU fallback (0 layers offloaded)"
+                self._startup_device_note = "OpenCL offload did not place layers on GPU; running on CPU."
+                return
+            if offloaded > 0:
+                self._loaded_device_detail = f"{self.mode.upper()} ({offloaded}/{total} layers)"
+                return
+        if requested_opencl:
+            if opencl_seen:
+                self._loaded_device_detail = "OpenCL"
+            else:
+                self._loaded_device_detail = "OpenCL (unverified in logs)"
+        else:
+            self._loaded_device_detail = "CUDA" if self.mode == "cuda" else "CPU"
 
     def _launch(
         self,
@@ -1052,7 +1126,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         profile: dict[str, Any] | None,
         *,
         ctx_len: int,
-        gpu_layers: int | None,
+        gpu_layers: int | str | None,
         threads: int,
         moe_cache_fit: bool,
         drafter: dict[str, Any] | None,
@@ -1081,6 +1155,10 @@ class LlamaCppAdapter(RuntimeAdapter):
             )
         self._last_launch_moe_split = bool(moe_cache_fit or explicit_moe)
         self._last_launch_moe_cache_mib = int(moe_cache_mib or llama_cfg.get("moeCacheMib") or 0) if self._last_launch_moe_split else 0
+        opencl_device = None
+        if self.mode == "opencl" and env_report:
+            rt_bin = ((env_report.get("runtimes") or {}).get("llama-opencl") or {}).get("binary") or {}
+            opencl_device = rt_bin.get("openclDevice") or "GPUOpenCL"
         cmd, _, preset_folder = self._build_launch_command(
             binary=binary,
             entry=entry,
@@ -1096,10 +1174,13 @@ class LlamaCppAdapter(RuntimeAdapter):
             gpu_total_bytes=gpu_total_bytes,
             fit_ctx=fit_ctx,
             moe_cache_mib=moe_cache_mib,
+            opencl_device=opencl_device,
         )
 
         self._stderr_tail.clear()
         self._last_error = None
+        self._loaded_device_detail = None
+        self._startup_device_note = None
         self._load_state = "loading"
 
         sub_env, proc_cwd = self._llama_process_env(binary, env_report)
@@ -1122,6 +1203,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         while time.monotonic() < deadline:
             state, failed = self._model_state()
             if state == "loaded":
+                self._verify_startup_logs(requested_opencl=(self.mode == "opencl" and gpu_layers != 0))
                 # Report what llama actually allocated.
                 return self._probe_live_context(timeout=2.0) or ctx_len or self._flags_context(entry, 0)
             if failed or proc.poll() is not None:
@@ -1158,6 +1240,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._loaded_params = None
         self._loaded_drafter = None
         self._loaded_moe_split = False
+        self._loaded_device_detail = None
+        self._startup_device_note = None
         self._loaded_moe_cache_mib = 0
         self._drafter_note = None
         if self._load_state != "error":

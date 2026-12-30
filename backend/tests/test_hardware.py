@@ -105,12 +105,30 @@ class HostHardwareTests(unittest.TestCase):
     @unittest.skipUnless(_IS_ARM64 and bool(_GENIEX_BIN), "Requires Windows ARM64 with Qualcomm GenieX installed")
     def test_real_arm64_geniex_cli_and_server(self) -> None:
         adapter = GenieXAdapter()
-        installed = adapter.list_installed_models()
+        try:
+            installed = adapter.list_installed_models()
+        except Exception as exc:
+            if "Access is denied" in str(exc) or "WinError 5" in str(exc):
+                self.skipTest(f"GenieX CLI blocked by sandbox/permissions: {exc}")
+            raise
         self.assertIsInstance(installed, list)
         if not adapter.manager.health_check()[0]:
             self.skipTest("GenieX CLI verified; local GenieX server is not currently running")
         samplers = adapter._probe_supported_samplers()
         self.assertTrue(samplers)
+
+    @unittest.skipUnless(_IS_ARM64, "Requires Windows ARM64 host")
+    def test_real_arm64_llama_server_opencl(self) -> None:
+        from app.environment_runtime import find_llama_binary, inspect_llama_binary
+
+        binary = find_llama_binary()
+        if not binary:
+            self.skipTest("No ARM64 llama-server.exe / llama.exe installed on this host")
+        info = inspect_llama_binary(binary)
+        self.assertEqual(info["arch"], "arm64")
+        if "opencl" not in (info.get("backends") or []):
+            self.skipTest("Installed ARM64 llama binary does not report OpenCL backend")
+        self.assertTrue(info["openclDeviceVerified"])
 
 
 if __name__ == "__main__":

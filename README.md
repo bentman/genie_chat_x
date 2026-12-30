@@ -44,9 +44,13 @@ For a custom install folder, pass the same `-GenieHome` when updating or uninsta
 
    - **Snapdragon X (ARM64):**
      1. Update graphics and NPU drivers via **[Snapdragon Control Panel](https://apps.microsoft.com/detail/9nf8h0h7wmlt?hl=en-US&gl=US)** → **Software Update**.
-     2. Install Qualcomm GenieX CLI:
+     2. Install Qualcomm GenieX CLI (default NPU runtime):
         ```powershell
-        winget install Qualcomm.GenieX.CLI
+        winget install --id Qualcomm.GenieX.CLI --exact --source winget --architecture arm64 --scope user
+        ```
+     3. *(Optional, parallel)* Install native ARM64 `llama.cpp` (`llama-server.exe`) for Adreno OpenCL GPU / CPU:
+        ```powershell
+        winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user
         ```
 
    - **Windows x64 — NVIDIA GPU:**

@@ -13,6 +13,8 @@ _NVCC_RELEASE_RE = re.compile(r"release\s+(\d+\.\d+)", re.IGNORECASE)
 _CUDART_DLL_RE = re.compile(r"cudart64_(\d+)(?:_(\d+))?\.dll", re.IGNORECASE)
 _CUBLAS_DLL_RE = re.compile(r"cublas64_(\d+)\.dll", re.IGNORECASE)
 _CUDA_DEVICE_RE = re.compile(r"\bCUDA\d*\s*:", re.IGNORECASE)
+_OPENCL_DEVICE_RE = re.compile(r"\b(GPUOpenCL|OpenCL\d*)\s*:", re.IGNORECASE)
+_VULKAN_DEVICE_RE = re.compile(r"\bVulkan\d*\s*:", re.IGNORECASE)
 
 def _inspect_cuda_root(root: Path) -> dict[str, Any] | None:
     from app import environment
@@ -199,15 +201,17 @@ def inspect_llama_binary(
     *,
     cuda_toolkit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect a llama.exe binary's architecture, backend, and devices."""
+    """Inspect a llama.exe or llama-server.exe binary's architecture, binaryKind, backends, and devices."""
     from app import environment
 
     read_pe_machine = environment.read_pe_machine
+    is_standalone_llama_server = environment.is_standalone_llama_server
     llama_server_command_prefix = environment.llama_server_command_prefix
     build_cuda_subprocess_env = environment.build_cuda_subprocess_env
     _run_probe = environment._run_probe
     exe = Path(path)
     arch = read_pe_machine(exe) or "unknown"
+    binary_kind = "llama-server" if is_standalone_llama_server(exe) else "llama-serve"
     parent = exe.parent
     dll_names = {p.name.lower() for p in parent.glob("*.dll")} if parent.is_dir() else set()
 
@@ -228,20 +232,15 @@ def inspect_llama_binary(
                 break
 
     has_cuda_dll = ("ggml-cuda.dll" in dll_names) or (cuda_major is not None)
+    # Note: adreno-opencl-kernels.dll is optional and never required for OpenCL eligibility.
+    has_opencl_dll = "ggml-opencl.dll" in dll_names
     has_vulkan_dll = "ggml-vulkan.dll" in dll_names
 
-    if has_cuda_dll:
-        kind = "cuda"
-    elif has_vulkan_dll:
-        kind = "vulkan"
-    else:
-        kind = "cpu"
-
     prefix = llama_server_command_prefix(exe)
-    sub_env = build_cuda_subprocess_env(cuda_toolkit)
+    sub_env = build_cuda_subprocess_env(cuda_toolkit) if arch == "x64" else None
     version = None
     devices_text = ""
-    if arch == "x64":
+    if arch in ("x64", "arm64"):
         code_v, out_v, err_v = _run_probe([*prefix, "--version"], timeout=4.0, env=sub_env)
         if code_v == 0:
             lines = [ln.strip() for ln in (out_v or err_v).splitlines() if ln.strip()]
@@ -251,10 +250,29 @@ def inspect_llama_binary(
             devices_text = out_d.strip()
 
     cuda_device_verified = bool(_CUDA_DEVICE_RE.search(devices_text or ""))
-    if cuda_device_verified:
+    opencl_match = _OPENCL_DEVICE_RE.search(devices_text or "")
+    opencl_device_verified = bool(opencl_match or "opencl" in (devices_text or "").lower())
+    opencl_device = opencl_match.group(1) if opencl_match else ("GPUOpenCL" if opencl_device_verified else None)
+    vulkan_device_verified = bool(_VULKAN_DEVICE_RE.search(devices_text or "") or "vulkan" in (devices_text or "").lower())
+
+    backends: list[str] = []
+    if cuda_device_verified or has_cuda_dll:
+        backends.append("cuda")
+    if opencl_device_verified or has_opencl_dll:
+        backends.append("opencl")
+    if vulkan_device_verified or has_vulkan_dll:
+        backends.append("vulkan")
+    backends.append("cpu")
+
+    # Prefer CUDA on x64, OpenCL on combined ARM64 builds (even when Vulkan is also present).
+    if "cuda" in backends:
         kind = "cuda"
-    elif kind == "cpu" and "vulkan" in (devices_text or "").lower():
+    elif "opencl" in backends:
+        kind = "opencl"
+    elif "vulkan" in backends:
         kind = "vulkan"
+    else:
+        kind = "cpu"
 
     if kind == "cuda" and cuda_major is None and isinstance(cuda_toolkit, dict):
         active_tk = cuda_toolkit.get("active")
@@ -265,9 +283,13 @@ def inspect_llama_binary(
     return {
         "path": str(exe),
         "arch": arch,
+        "binaryKind": binary_kind,
         "kind": kind,
+        "backends": backends,
         "serverArgs": prefix[1:],
         "cudaDeviceVerified": cuda_device_verified,
+        "openclDeviceVerified": opencl_device_verified,
+        "openclDevice": opencl_device,
         "cudaMajor": cuda_major,
         "cudaMinor": cuda_minor,
         "version": version,
@@ -286,17 +308,26 @@ def _candidate_llama_paths(repo_root: Path, custom_path: str | None = None) -> l
         if raw and str(raw).strip():
             candidates.append(Path(str(raw).strip()))
 
-    for name in ("llama", "llama.exe"):
+    for name in ("llama-server", "llama-server.exe", "llama", "llama.exe"):
         found = shutil.which(name)
         if found:
             candidates.append(Path(found))
 
+    candidates.append(base_local / "Microsoft" / "WinGet" / "Links" / "llama-server.exe")
+    winget_pkgs = base_local / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.is_dir():
+        for pkg in sorted(winget_pkgs.glob("ggml.llamacpp*")):
+            if pkg.is_dir():
+                candidates.extend(sorted(pkg.rglob("llama-server.exe")))
+
+    candidates.append(base_local / "Microsoft" / "WindowsApps" / "llama-server.exe")
     candidates.append(base_local / "Microsoft" / "WindowsApps" / "llama.exe")
 
-    for sub in ("llama-cuda", "llama-cpu", ""):
-        p_local = local_app / "runtimes" / sub / "llama.exe" if sub else local_app / "runtimes" / "llama.exe"
-        p_repo = repo_root / "runtimes" / sub / "llama.exe" if sub else repo_root / "runtimes" / "llama.exe"
-        candidates.extend([p_local, p_repo])
+    for sub in ("llama-cuda", "llama-opencl", "llama-cpu", ""):
+        for exe_name in ("llama-server.exe", "llama.exe"):
+            p_local = local_app / "runtimes" / sub / exe_name if sub else local_app / "runtimes" / exe_name
+            p_repo = repo_root / "runtimes" / sub / exe_name if sub else repo_root / "runtimes" / exe_name
+            candidates.extend([p_local, p_repo])
 
     unique: list[Path] = []
     seen: set[str] = set()
@@ -336,6 +367,7 @@ def detect_llama_runtimes(
     other_gpu = next((g for g in gpus if g.get("vendor") in ("amd", "intel")), None)
 
     cuda_bins = [b for b in inspected if b["kind"] == "cuda"]
+    opencl_bins = [b for b in inspected if "opencl" in (b.get("backends") or []) or b["kind"] == "opencl"]
     cpu_bins = [b for b in inspected if b["kind"] == "cpu"]
     vulkan_bins = [b for b in inspected if b["kind"] == "vulkan"]
 
@@ -387,11 +419,61 @@ def detect_llama_runtimes(
         cuda_status = str(best_compat["status"])
         cuda_reason = str(best_compat["reason"])
 
+    # Evaluate llama-opencl (ARM64 Adreno OpenCL)
+    if native_arch != "arm64":
+        opencl_status = "incompatible"
+        opencl_reason = "Windows ARM64 OpenCL runtime is only applicable on ARM64 hosts."
+        opencl_bin = None
+    else:
+        arm64_opencl = [b for b in opencl_bins if b["arch"] == "arm64"]
+        if arm64_opencl:
+            opencl_bin = arm64_opencl[0]
+            opencl_status = "detected"
+            dev_label = opencl_bin.get("openclDevice") or "OpenCL"
+            opencl_reason = f"ARM64 OpenCL {opencl_bin.get('binaryKind', 'llama-server')} detected ({dev_label}; {opencl_bin['version'] or opencl_bin['path']})."
+        elif opencl_bins:
+            opencl_bin = opencl_bins[0]
+            opencl_status = "incompatible"
+            opencl_reason = f"Found {opencl_bin['path']} ({opencl_bin['arch']}), expected arm64."
+        elif any(b["arch"] == "arm64" for b in inspected):
+            opencl_bin = None
+            opencl_status = "missing"
+            opencl_reason = (
+                "Found ARM64 llama.cpp without OpenCL support. Install WinGet ggml.llamacpp: "
+                "`winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user`."
+            )
+        else:
+            opencl_bin = None
+            opencl_status = "missing"
+            opencl_reason = (
+                "No ARM64 llama-server.exe found. Install via "
+                "`winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user` "
+                "(or set Custom llama Path in Settings > Models)."
+            )
+
     # Evaluate llama-cpu
     if native_arch == "arm64":
-        cpu_status = "incompatible"
-        cpu_reason = "On Qualcomm ARM64 Windows, use GenieX instead of the x64 CPU llama.cpp runtime."
-        cpu_bin = None
+        arm64_cpu = next((b for b in inspected if b["arch"] == "arm64" and b["kind"] == "cpu"), None)
+        arm64_any = next((b for b in inspected if b["arch"] == "arm64"), None)
+        if arm64_cpu:
+            cpu_bin = arm64_cpu
+            cpu_status = "detected"
+            cpu_reason = f"ARM64 CPU {arm64_cpu.get('binaryKind', 'llama-server')} detected ({arm64_cpu['version'] or arm64_cpu['path']})."
+        elif arm64_any:
+            cpu_bin = arm64_any
+            cpu_status = "detected"
+            cpu_reason = f"ARM64 CPU mode (-ngl 0) available via {arm64_any['path']}."
+        elif inspected:
+            cpu_bin = inspected[0]
+            cpu_status = "incompatible"
+            cpu_reason = f"Found {cpu_bin['path']} ({cpu_bin['arch']}), expected arm64."
+        else:
+            cpu_bin = None
+            cpu_status = "missing"
+            cpu_reason = (
+                "No ARM64 llama-server.exe found. Install via "
+                "`winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user`."
+            )
     else:
         chosen_cpu = next((b for b in cpu_bins if b["arch"] == "x64"), None)
         # Note: a compatible CUDA llama.exe can also run in CPU-only mode (-ngl 0) if no separate CPU binary exists.
@@ -439,6 +521,12 @@ def detect_llama_runtimes(
             "binary": cuda_bin,
             "gpuCompatibility": cuda_compat,
             "recommendedFolder": str(app_data_dir() / "runtimes" / "llama-cuda"),
+        },
+        "llama-opencl": {
+            "status": opencl_status,
+            "reason": opencl_reason,
+            "binary": opencl_bin,
+            "recommendedFolder": str(app_data_dir() / "runtimes" / "llama-opencl"),
         },
         "llama-cpu": {
             "status": cpu_status,

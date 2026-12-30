@@ -257,24 +257,40 @@ function Find-Geniex {
     }
 }
 
-# Same search order as backend/app/environment_runtime.py; a hit must be x64 and pass `llama serve --version`.
-function Find-Llama {
+# Same search order as backend/app/environment_runtime.py; validates PE machine (0xAA64 arm64, 0x8664 x64).
+function Find-Llama([string]$Arch = 'x64') {
+    $wantMachine = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
     $cfg = Join-Path $DataDir 'runtime_config.json'
     $c = @()
     if (Test-Path -LiteralPath $cfg) { try { $c += (Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json).llamaServerPath } catch { } }
     $c += $env:LLAMA_PATH, $env:LLAMA_SERVER_PATH
-    $c += Get-Command llama.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    foreach ($cmdName in 'llama-server.exe', 'llama.exe') {
+        $c += Get-Command $cmdName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    }
+    $c += Join-Path $LocalApp 'Microsoft\WinGet\Links\llama-server.exe'
+    $wgPkgs = Join-Path $LocalApp 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $wgPkgs) {
+        $c += Get-ChildItem -LiteralPath $wgPkgs -Directory -Filter 'ggml.llamacpp*' -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter 'llama-server.exe' -ErrorAction SilentlyContinue } |
+              Select-Object -ExpandProperty FullName
+    }
+    $c += Join-Path $LocalApp 'Microsoft\WindowsApps\llama-server.exe'
     $c += Join-Path $LocalApp 'Microsoft\WindowsApps\llama.exe'
-    foreach ($sub in 'runtimes\llama-cuda', 'runtimes\llama-cpu', 'runtimes') { foreach ($b in $DataDir, $GenieHome) { $c += Join-Path $b "$sub\llama.exe" } }
+    foreach ($sub in 'runtimes\llama-cuda', 'runtimes\llama-opencl', 'runtimes\llama-cpu', 'runtimes') {
+        foreach ($b in $DataDir, $GenieHome) {
+            $c += Join-Path $b "$sub\llama-server.exe"
+            $c += Join-Path $b "$sub\llama.exe"
+        }
+    }
     foreach ($p in $c | Where-Object { $_ } | ForEach-Object { "$_".Trim() } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -Unique) {
-        # PE header: machine type 0x8664 means x64.
         $fs = [IO.File]::OpenRead($p)
         try { $br = New-Object IO.BinaryReader($fs); $fs.Position = 0x3C; $fs.Position = $br.ReadInt32() + 4; $machine = $br.ReadUInt16() } catch { $machine = 0 } finally { $fs.Dispose() }
-        if ($machine -ne 0x8664) { Write-Warning "Ignoring $p (not an x64 program)."; continue }
+        if ($machine -ne $wantMachine) { Write-Warning "Ignoring $p (not an $Arch program)."; continue }
+        $isServer = ([IO.Path]::GetFileName($p)).ToLowerInvariant() -eq 'llama-server.exe'
         # Windows PowerShell 5.1 treats llama's version on stderr as an error.
-        $exitCode = & { $ErrorActionPreference = 'Continue'; & $p serve --version *> $null; $LASTEXITCODE }
+        $exitCode = & { $ErrorActionPreference = 'Continue'; if ($isServer) { & $p --version *> $null } else { & $p serve --version *> $null }; $LASTEXITCODE }
         if ($exitCode -eq 0) { return $p }
-        Write-Warning "Ignoring $p ('llama serve --version' failed)."
+        Write-Warning "Ignoring $p ('--version' failed)."
     }
 }
 
@@ -307,12 +323,17 @@ function Test-Prereqs {
 
     if ($arch -eq 'arm64') {
         if ($gx = Find-Geniex) { Write-Host "GenieX: $gx" }
-        elseif (Request-Prereq 'Qualcomm GenieX CLI' 'Runs models on the Snapdragon X NPU. Needs current Qualcomm drivers (not installed here).' `
+        elseif (Request-Prereq 'Qualcomm GenieX CLI' 'Runs models on the Snapdragon X NPU (default ARM64 runtime). Needs current Qualcomm drivers (not installed here).' `
                 'winget install --id Qualcomm.GenieX.CLI --exact --source winget --architecture arm64 --scope user' { & $winget 'Qualcomm.GenieX.CLI' }) {
             if ($gx = Find-Geniex) { Write-Host "GenieX: $gx" } else { Write-Warning 'geniex.exe still does not run. Check the Qualcomm drivers and README.md.' }
         }
+        if ($ll = Find-Llama 'arm64') { Write-Host "llama-server.exe (ARM64): $ll" }
+        elseif (Request-Prereq 'llama.cpp (ggml.llamacpp ARM64)' 'Optional parallel ARM64 runtime for Adreno OpenCL GPU / CPU via standalone llama-server.exe.' `
+                'winget install --id ggml.llamacpp --exact --source winget --architecture arm64 --scope user' { & $winget 'ggml.llamacpp' }) {
+            if ($ll = Find-Llama 'arm64') { Write-Host "llama-server.exe (ARM64): $ll" } else { Write-Warning 'llama-server.exe is still not found. Open a new terminal or check README.md.' }
+        }
     } else {
-        if ($ll = Find-Llama) { Write-Host "llama.exe: $ll" }
+        if ($ll = Find-Llama 'x64') { Write-Host "llama.exe: $ll" }
         elseif (Request-Prereq 'llama.exe (llama.app)' ('Runs models on an NVIDIA GPU (CUDA) or the CPU. It stages files in %LOCALAPPDATA%\llama-app and installs ' +
                 '%LOCALAPPDATA%\Microsoft\WindowsApps\llama.exe. For CUDA, update the NVIDIA driver and CUDA Toolkit first; otherwise it uses Vulkan or CPU.') `
                 'irm https://llama.app/install.ps1 | iex' {

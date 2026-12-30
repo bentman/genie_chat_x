@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from app.api.geniex import find_geniex_binary, get_disk_info
+from app.api.geniex import find_geniex_binary, get_disk_info, get_memory_info
 from app.api.model_support import (
     ModelActionError,
     _ANSI_RE,
@@ -264,30 +264,75 @@ class PullJobManager:
             _LOGGER.exception("Unexpected failure in model pull job %s", job_id)
             self._update(job_id, status="failed", error=str(exc), message=str(exc))
 
-    def start_llama_pull(
+    def _download_hf_file(
+        self,
+        *,
+        job_id: str,
+        repo: str,
+        revision: str,
+        file_name: str,
+        size: int,
+        expected_sha256: str,
+        dest_dir: Path,
+        done_before: int = 0,
+        total_bytes: int = 0,
+    ) -> int:
+        """Stream one Hugging Face file into dest_dir atomically and verify size/SHA-256."""
+        from app.api.model_catalog import _USER_AGENT
+
+        target = dest_dir / file_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and size and target.stat().st_size == size:
+            return done_before + size
+        part = target.with_name(f"{target.name}.{job_id}.part")
+        request = urllib.request.Request(
+            f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(file_name)}",
+            headers={"User-Agent": _USER_AGENT},
+        )
+        token = _resolve_hf_token()
+        if token:
+            # Not passed on when Hugging Face redirects to its file host.
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        digest, done = hashlib.sha256(), 0
+        overall = total_bytes or size
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response, part.open("wb") as out:
+                while chunk := response.read(1024 * 1024):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if overall:
+                        cur = done_before + done
+                        self._update(
+                            job_id,
+                            percent=min(99, cur * 100 // overall),
+                            message=f"Downloading {file_name} ({cur / 1024**2:.0f} / {overall / 1024**2:.0f} MiB)",
+                        )
+            if (size and done != size) or (expected_sha256 and digest.hexdigest() != expected_sha256):
+                raise ModelActionError("The download was incomplete or damaged. Please try again.")
+            part.replace(target)
+            return done_before + done
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+
+    def start_hf_download(
         self,
         *,
         model: str,
         precision: str,
-        binary: str,
         cache_dir: Path | None = None,
-        use_cache_env: bool = False,
-        expected_bytes: int = 0,
     ) -> dict[str, object]:
-        """Pull a Hugging Face GGUF model (+ optional mmproj) using `llama download -hf`."""
+        """Download a Hugging Face GGUF quant (+ optional mmproj) directly via Python into the shared HF cache."""
         clean_repo = (model or "").strip().strip("/")
         clean_prec = (precision or "").strip()
         if "/" not in clean_repo:
             raise ModelActionError("Repository must be in '<owner>/<repo>' format.")
         if not clean_prec:
-            raise ModelActionError(
-                "Hugging Face downloads require an explicit quant/precision selection."
-            )
-        if not binary:
-            raise ModelActionError("llama.exe not found.")
+            raise ModelActionError("Hugging Face downloads require an explicit quant/precision selection.")
 
         target = f"{clean_repo}:{clean_prec}"
-        cmd = [*llama_download_command_prefix(binary), "-hf", target]
+        root = (cache_dir or llama_hf_cache_dir()).expanduser().resolve()
         job_id = uuid.uuid4().hex[:12]
         job = {
             "id": job_id,
@@ -296,20 +341,87 @@ class PullJobManager:
             "expectedPrecision": clean_prec,
             "status": "running",
             "percent": 0,
-            "message": f"Starting `llama download -hf` for {target}…",
+            "message": f"Preparing Hugging Face download for {target}…",
             "error": None,
             "createdAt": time.time(),
         }
         with self._lock:
             self._jobs[job_id] = job
-
-        thread = threading.Thread(
-            target=self._run_llama_job,
-            args=(job_id, cmd, clean_repo, clean_prec, binary, cache_dir, use_cache_env, int(expected_bytes or 0)),
+        threading.Thread(
+            target=self._run_hf_model_download,
+            args=(job_id, clean_repo, clean_prec, root),
             daemon=True,
-        )
-        thread.start()
+        ).start()
         return dict(job)
+
+    def _run_hf_model_download(self, job_id: str, repo: str, precision: str, cache_dir: Path) -> None:
+        from app.api.model_catalog import _hf_get_json, analyze_hf_siblings
+
+        try:
+            info = _hf_get_json(f"https://huggingface.co/api/models/{repo}?blobs=true")
+            info = info if isinstance(info, dict) else {}
+            siblings = info.get("siblings") or []
+            revision = str(info.get("sha") or "")
+            if not siblings or not re.fullmatch(r"[0-9a-f]{7,64}", revision):
+                raise ModelActionError(f"Repository '{repo}' is unavailable on Hugging Face.")
+            analyzed = analyze_hf_siblings(siblings, avail_bytes=get_memory_info()["availBytes"], total_bytes=get_memory_info()["totalBytes"])
+            variant = next(
+                (v for v in analyzed["variants"] if str(v["precision"]).upper() == precision.upper()),
+                None,
+            )
+            if not variant:
+                raise ModelActionError(f"Precision '{precision}' was not found in '{repo}'.")
+
+            by_name = {str(s.get("rfilename") or ""): s for s in siblings if isinstance(s, dict)}
+            wanted_files = list(variant["files"])
+            best_proj = analyzed.get("bestProjector")
+            if isinstance(best_proj, dict) and best_proj.get("file"):
+                wanted_files.append(str(best_proj["file"]))
+
+            total_bytes = sum(int((by_name.get(f) or {}).get("size") or 0) for f in wanted_files)
+            if total_bytes and total_bytes >= get_disk_info(cache_dir)["freeBytes"]:
+                raise ModelActionError("Not enough free disk space for this model.")
+
+            owner, repo_slug = repo.split("/", 1)
+            repo_dir = cache_dir / f"models--{owner}--{repo_slug}"
+            snap_dir = repo_dir / "snapshots" / revision
+            done_so_far = 0
+            for fname in wanted_files:
+                meta = by_name.get(fname) or {}
+                size = int(meta.get("size") or 0)
+                sha = str((meta.get("lfs") or {}).get("sha256") or "")
+                done_so_far = self._download_hf_file(
+                    job_id=job_id,
+                    repo=repo,
+                    revision=revision,
+                    file_name=fname,
+                    size=size,
+                    expected_sha256=sha,
+                    dest_dir=snap_dir,
+                    done_before=done_so_far,
+                    total_bytes=total_bytes,
+                )
+
+            ref_file = repo_dir / "refs" / "main"
+            ref_file.parent.mkdir(parents=True, exist_ok=True)
+            ref_file.write_text(revision, encoding="utf-8")
+            self._update(job_id, status="completed", percent=100, message=f"Ready: {repo} ({precision})")
+        except (ModelActionError, urllib.error.URLError, OSError, ValueError) as exc:
+            _LOGGER.warning("HF model download %s failed: %s", job_id, exc)
+            self._update(job_id, status="failed", error=f"Download failed: {exc}", message=str(exc))
+
+    def start_llama_pull(
+        self,
+        *,
+        model: str,
+        precision: str,
+        binary: str | None = None,
+        cache_dir: Path | None = None,
+        use_cache_env: bool = False,
+        expected_bytes: int = 0,
+    ) -> dict[str, object]:
+        """Compatibility wrapper: download Hugging Face GGUF models via Python HF downloader."""
+        return self.start_hf_download(model=model, precision=precision, cache_dir=cache_dir)
 
     def start_drafter_pull(
         self,
@@ -356,9 +468,8 @@ class PullJobManager:
         return dict(job)
 
     def _run_drafter_download(self, job_id: str, repo: str, file: str, cache_dir: Path) -> None:
-        from app.api.model_catalog import _USER_AGENT, _hf_get_json
+        from app.api.model_catalog import _hf_get_json
 
-        part: Path | None = None
         try:
             info = _hf_get_json(f"https://huggingface.co/api/models/{repo}?blobs=true")
             info = info if isinstance(info, dict) else {}
@@ -367,40 +478,23 @@ class PullJobManager:
             if not found or not re.fullmatch(r"[0-9a-f]{7,64}", revision):
                 raise ModelActionError("The drafter file is no longer on Hugging Face.")
             size = int(found.get("size") or 0)
-            if size >= get_disk_info()["freeBytes"]:
+            if size >= get_disk_info(cache_dir)["freeBytes"]:
                 raise ModelActionError("Not enough free disk space for this drafter.")
-            target = cache_dir / f"models--{repo.replace('/', '--')}" / "snapshots" / revision / file
-            target.parent.mkdir(parents=True, exist_ok=True)
-            part = target.with_name(f"{target.name}.{job_id}.part")
-            request = urllib.request.Request(
-                f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(file)}",
-                headers={"User-Agent": _USER_AGENT},
-            )
-            token = _resolve_hf_token()
-            if token:
-                # Not passed on when Hugging Face redirects to its file host.
-                request.add_unredirected_header("Authorization", f"Bearer {token}")
-            digest, done = hashlib.sha256(), 0
-            with urllib.request.urlopen(request, timeout=30) as response, part.open("wb") as out:
-                while chunk := response.read(1024 * 1024):
-                    out.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    if size:
-                        self._update(
-                            job_id, percent=min(99, done * 100 // size),
-                            message=f"Downloading {file} ({done / 1024**2:.0f} / {size / 1024**2:.0f} MiB)",
-                        )
+            snap_dir = cache_dir / f"models--{repo.replace('/', '--')}" / "snapshots" / revision
             expected = str((found.get("lfs") or {}).get("sha256") or "")
-            if (size and done != size) or (expected and digest.hexdigest() != expected):
-                raise ModelActionError("The download was incomplete or damaged. Please try again.")
-            part.replace(target)
+            self._download_hf_file(
+                job_id=job_id,
+                repo=repo,
+                revision=revision,
+                file_name=file,
+                size=size,
+                expected_sha256=expected,
+                dest_dir=snap_dir,
+            )
             self._update(job_id, status="completed", percent=100, message=f"Ready: {file}")
         except (ModelActionError, urllib.error.URLError, OSError, ValueError) as exc:
             _LOGGER.warning("Drafter download %s failed: %s", job_id, exc)
             self._update(job_id, status="failed", error=f"Download failed: {exc}", message=str(exc))
-            if part is not None:
-                part.unlink(missing_ok=True)
 
     def _run_llama_job(
         self,
