@@ -16,6 +16,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
   const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const startGeniexBtn = document.getElementById('startGeniexBtn');
+  const serverLabel = document.getElementById('serverLabel');
   const runtimeSelect = document.getElementById('runtimeSelect');
   const tabChat = document.getElementById('tabChat');
   const tabModels = document.getElementById('tabModels');
@@ -1041,7 +1042,9 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         runtimeSelect.appendChild(opt);
       }
       if (status.activeRuntime) runtimeSelect.value = status.activeRuntime;
-      runtimeSelect.classList.toggle('hidden', !status.showRuntimeSelector);
+      const showRuntime = Boolean(status.showRuntimeSelector);
+      runtimeSelect.classList.toggle('hidden', !showRuntime);
+      serverLabel?.classList.toggle('hidden', !showRuntime);
 
       statusDot.classList.remove('online', 'offline');
       if (status.serverRunning) {
@@ -1285,7 +1288,6 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
     shell.classList.toggle('in-settings', !isChat);
     chatView.classList.toggle('hidden', !isChat);
     chatNav.classList.toggle('hidden', !isChat);
-    chatTools.classList.toggle('hidden', !isChat);
     settingsNav.classList.toggle('hidden', isChat);
     settingsBtn.classList.toggle('hidden', !isChat);
     tabChat.classList.toggle('hidden', isChat);

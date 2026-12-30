@@ -227,7 +227,8 @@ select { max-width: 220px; }
 .shell:not(.in-settings) .sidebar.collapsed :is(.sidebar-top h1, .conv-search, .conv-list, .side-label) { display: none; }
 .shell:not(.in-settings) .sidebar.collapsed .sidebar-head { padding: 4px 8px; }
 .shell:not(.in-settings) .sidebar.collapsed :is(.sidebar-top, .nav-item) { justify-content: center; padding-left: 0; padding-right: 0; }
-.shell.in-settings #toggleSidebarBtn { display: none; }
+.shell.in-settings #toggleSidebarBtn,
+.shell.in-settings #exportChatBtn { display: none; }
 .shell.in-settings .sidebar-top { padding-left: 18px; }
 .conv-search {
   width: 100%;

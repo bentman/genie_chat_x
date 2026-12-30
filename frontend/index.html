@@ -40,8 +40,9 @@
       <header class="topbar">
         <div class="chat-tools" id="chatTools">
           <div class="chat-model-row">
-            <span class="model-label" aria-hidden="true">Model</span>
+            <span class="model-label hidden" id="serverLabel" aria-hidden="true">Server</span>
             <select id="runtimeSelect" class="hidden" aria-label="Select runtime" title="Inference runtime (Qualcomm NPU or llama.cpp)"></select>
+            <span class="model-label" aria-hidden="true">Model</span>
             <select id="modelSelect" class="model-switcher" aria-label="Select model" title="Active model for chat replies" disabled>
               <option value="">No installed models</option>
             </select>
