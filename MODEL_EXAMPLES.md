@@ -6,7 +6,7 @@
 
 Quantization tags (`Q4_0`, `Q4_K_M`, `Q6_K`, `Q8_0`) control compression (`UD-` = Unsloth Dynamic, which keeps sensitive attention/tool-call layers at higher precision):
 - **NVIDIA GPU:** `Q4_K_M` / `UD-Q4_K_M` (or Google's `qat-q4_0`) is the best balance of speed, tool-calling accuracy, and context room.
-- **Snapdragon X (NPU):** **`Q4_0`** is the Hexagon NPU sweet spot—especially QAT (`qat-q4_0`) GGUFs.
+- **Snapdragon X (NPU / Adreno GPU):** **`Q4_0`** is the Hexagon NPU and Adreno OpenCL speed sweet spot (`Q4_K_M` for quality-per-bit on `llama-opencl`).
 
 ---
 
@@ -81,6 +81,7 @@ On **llama.cpp**, **Model split (MoE)** defaults to **Automatic**—putting expe
 ## Tips
 
 - **Thinking & tool calling:** Turn **Think** on for hard reasoning, off for quick answers or tight agent contexts. Avoid `Qwen3.5 9B` when you rely on web search (it often skips `web_search` in testing) and `LFM3 1.7B` for search-heavy tasks (prefer `Minico-M2 1.7B` or `LFM3-Omni 2B` on 4 GB).
+- **Snapdragon X (`geniex` vs. `llama-opencl`):** `geniex` (Hexagon NPU) is faster (`~20–36 tok/s` vs. `~13–23 tok/s` on `llama-opencl`), while `llama-opencl` (Adreno GPU via `llama-server`) gives full `llama.cpp` support and reliable search tool calling.
 - **Coding Fit badge:** In **Models → Explore**, look for green (**Good (32K+ on GPU)**) before downloading a model for `genie`.
 - **Avoid:** Qualcomm AI Hub models (don't run on NVIDIA, fixed at 4,096 tokens, and unreliable on Snapdragon) and dense 14B+ full-attention models on 8–12 GB GPUs for coding agents.
 

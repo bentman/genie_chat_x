@@ -32,7 +32,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.api.search import SearchConfigStore
 from app.server import create_http_server, create_services
 
-TESTS = [
+CORE_TESTS = [
     {
         "name": "basic-prompt",
         "prompt": "What is 17 * 24? Reply with just the number.",
@@ -56,6 +56,32 @@ TESTS = [
         "enableThink": False,
         "webSearch": True,
         "check": lambda txt, tools: ("web_search" in tools) and bool(re.search(r"\b3\.1[2-9]\.\d+\b", txt)),
+    },
+]
+
+CAPITAL_TESTS = [
+    {
+        "name": "cap-q1",
+        "prompt": "what is the capital of united states?",
+        "enableThink": False,
+        "webSearch": False,
+        "check": lambda txt, tools: bool(re.search(r"washington", txt, re.I)),
+    },
+    {
+        "name": "cap-q2",
+        "prompt": "what other locations were considered as the capital for the united states?",
+        "enableThink": False,
+        "webSearch": True,
+        "check": lambda txt, tools: bool(
+            re.search(r"philadelphia|new york|baltimore|lancaster|annapolis|trenton|princeton|york", txt, re.I)
+        ),
+    },
+    {
+        "name": "cap-q3",
+        "prompt": "what could the united states look like if philadelphia had been selected instead?",
+        "enableThink": True,
+        "webSearch": True,
+        "check": lambda txt, tools: bool(re.search(r"philadelphia", txt, re.I)) and len(txt.strip()) >= 80,
     },
 ]
 
@@ -185,6 +211,7 @@ def main() -> int:
     parser.add_argument("--skip", help="Optional comma-separated substrings to skip.")
     parser.add_argument("--include-qairt", action="store_true", help="Include qualcomm/* AI Hub models.")
     parser.add_argument("--provider", default="searxng", help="Search provider for search-prompt (default: searxng).")
+    parser.add_argument("--suite", choices=("all", "core", "capital"), default="all", help="Test suite to run.")
     args = parser.parse_args()
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -288,11 +315,20 @@ def main() -> int:
 
                 for model in models:
                     log(f"--- [{rt.runtime_id}] {model} ---")
-                    for test in TESTS:
+                    runs: list[tuple[dict[str, object], list[dict[str, str]]]] = []
+                    if args.suite in ("all", "core"):
+                        for test in CORE_TESTS:
+                            runs.append((test, []))
+                    cap_history: list[dict[str, str]] = []
+                    if args.suite in ("all", "capital"):
+                        for test in CAPITAL_TESTS:
+                            runs.append((test, cap_history))
+
+                    for test, history in runs:
                         payload: dict[str, object] = {
                             "model": model,
                             "prompt": test["prompt"],
-                            "history": [],
+                            "history": list(history),
                             "attachments": [],
                             "enableThink": test["enableThink"],
                             "webSearch": test["webSearch"],
@@ -301,6 +337,9 @@ def main() -> int:
                             payload["searchProvider"] = args.provider
 
                         res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
+                        if history is cap_history and not res["error"] and res["content"]:
+                            cap_history.append({"role": "user", "content": str(test["prompt"])})
+                            cap_history.append({"role": "assistant", "content": str(res["content"])})
                         passed = (not res["error"]) and bool(test["check"](res["content"], res["tools"]))
                         stats = res["stats"] if isinstance(res["stats"], dict) else {}
                         tok_s = stats.get("decodeTokPerSec")
@@ -308,9 +347,10 @@ def main() -> int:
 
                         status = "PASS" if passed else "FAIL"
                         preview = str(res["content"]).replace("\n", " ")[:140]
+                        cfg = f"T={'on' if test['enableThink'] else 'off'},S={'on' if test['webSearch'] else 'off'}"
                         log(
                             f"  [{test['name']:<13}] {status} | {res['elapsed_s']:>6}s "
-                            f"(ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
+                            f"({cfg} -> ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
                         )
                         if res["disclosures"]:
                             log(f"    disclosures: {res['disclosures']}")
