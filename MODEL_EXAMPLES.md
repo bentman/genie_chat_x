@@ -14,7 +14,7 @@ Quantization tags (`Q4_0`, `Q4_K_M`, `Q6_K`, `Q8_0`) control compression (`UD-` 
 
 | Hardware / VRAM | Best | Also good |
 |---|---|---|
-| 4 GB VRAM | Minico-M2 1.7B · Q4_K_M | LFM3-VL 2B ComputerUse · Q4_K_M |
+| 4 GB VRAM | Minico-M2 1.7B · Q4_K_M | LFM3-Omni 2B · Q4_K_M |
 | 6 GB VRAM | Ministral 3 3B · Q8_0 | Qwen3 4B · Q4_K_M / Granite 4.2 3B · Q8_0 |
 | 8 GB VRAM | Gemma 4 E4B · Q4_K_M | Qwen3 4B · Q4_K_M / Ministral 3 3B · Q8_0 |
 | 12 GB VRAM | Gemma 4 12B QAT · UD-Q4_K_XL | Granite 4.2 8B · Q4_K_M / Ministral 3 8B · Q5_K_M |
@@ -45,7 +45,7 @@ Coding agents (`agy`, `claude`, `codex`, `copilot`) need **32K–100K+ tokens** 
 
 | Hardware / VRAM | Best | Also good |
 |---|---|---|
-| 4 GB VRAM | LFM3-VL 2B ComputerUse · Q4_K_M | LFM3-VL 2B · Q4_K_M |
+| 4 GB VRAM | LFM3-Omni 2B · Q4_K_M | LFM3-VL 2B · Q4_K_M |
 | 6 GB VRAM | Ministral 3 3B · Q8_0 | LFM3-VL 2B · Q8_0 |
 | 8 GB VRAM | Gemma 4 E4B · Q4_K_M | Ministral 3 3B · Q8_0 |
 | 12 GB VRAM | Gemma 4 12B QAT · UD-Q4_K_XL | Ministral 3 8B · Q5_K_M |
@@ -61,7 +61,7 @@ Coding agents (`agy`, `claude`, `codex`, `copilot`) need **32K–100K+ tokens** 
 
 - **Dense models + `Q8_0` KV cache:** Dense full-attention models (like `Granite 4.2 8B`, which uses `160 KiB/token` at default `F16` KV cache) eat VRAM fast at long contexts. Both apps auto-apply `q8_0` KV + flash attention when fitting long contexts on NVIDIA GPUs; to override manually, open **Models → Your models → Advanced — Sampling & GPU/KV Memory** and set **KV Cache Type K/V** to **`q8_0`** and **Flash Attention** to **`on`** (nearly doubling 12 GB context room: `Q4_K_M` `~32K` → `~60K`, `Q6_K` `~21K` → `~40K`).
 - **Hybrid models (`Qwen3.5`, `Gemma 4`):** Already use 4–5× less KV memory per token, so default `F16` KV usually leaves plenty of room on the GPU.
-- **Trimming over-thinking:** Some models (like `Granite 4.2 8B`) spend thousands of reasoning tokens on simple questions. Turn **Think** off for quick chat/search, or set a **Reasoning Budget** in the model's profile to cap thinking time. Small always-think models (`Minico-M2 1.7B`, `LFM3-VL 2B ComputerUse`) emit brief reasoning even when **Think** is off, but still finish fast (`~2–5s`).
+- **Trimming over-thinking:** Some models (like `Granite 4.2 8B`) spend thousands of reasoning tokens on simple questions. Turn **Think** off for quick chat/search, or set a **Reasoning Budget** in the model's profile to cap thinking time. Small always-think models (`Minico-M2 1.7B`, `LFM3-Omni 2B`) emit brief reasoning even when **Think** is off, but still finish fast (`~2–5s`).
 
 ---
 
@@ -80,7 +80,7 @@ On **llama.cpp**, **Model split (MoE)** defaults to **Automatic**—putting expe
 
 ## Tips
 
-- **Thinking & tool calling:** Turn **Think** on for hard reasoning, off for quick answers or tight agent contexts. Avoid `Qwen3.5 9B` when you rely on web search (it often skips `web_search` in testing) and `LFM3 1.7B` for search-heavy tasks (prefer `Minico-M2 1.7B` or `LFM3-VL 2B ComputerUse` on 4 GB).
+- **Thinking & tool calling:** Turn **Think** on for hard reasoning, off for quick answers or tight agent contexts. Avoid `Qwen3.5 9B` when you rely on web search (it often skips `web_search` in testing) and `LFM3 1.7B` for search-heavy tasks (prefer `Minico-M2 1.7B` or `LFM3-Omni 2B` on 4 GB).
 - **Coding Fit badge:** In **Models → Explore**, look for green (**Good (32K+ on GPU)**) before downloading a model for `genie`.
 - **Avoid:** Qualcomm AI Hub models (don't run on NVIDIA, fixed at 4,096 tokens, and unreliable on Snapdragon) and dense 14B+ full-attention models on 8–12 GB GPUs for coding agents.
 
@@ -91,7 +91,7 @@ On **llama.cpp**, **Model split (MoE)** defaults to **Automatic**—putting expe
 Search for these exact names (or pick their family chip) in **Models → Explore**:
 
 - `Mincofficial/Minico-M2-1.7B-GGUF`
-- `Uddipan242/LFM3-VL-2B-ComputerUse`, `LiquidAI/LFM3-VL-2B-GGUF`
+- `LiquidAI/LFM3-Omni-2B-GGUF`, `LiquidAI/LFM3-VL-2B-GGUF`
 - `ibm-granite/granite-4.2-3b-GGUF`, `ibm-granite/granite-4.2-8b-GGUF`
 - `mistralai/Ministral-3-3B-Instruct-2512-GGUF`, `mistralai/Ministral-3-8B-Instruct-2512-GGUF`, `mistralai/Ministral-3-8B-Reasoning-2512-GGUF`
 - `Qwen/Qwen3-4B-GGUF`
