@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from agent_launch.agents import AGENTS, Agent, Session, build_environment
-from agent_launch.serving import Choice, LaunchError, ModelServer
+from agent_launch.serving import SMALLEST_CONTEXT, Choice, LaunchError, ModelServer
 
 FOLDER_PREFIX = "genie-launch-"
 IN_USE = "in-use"
@@ -58,15 +58,16 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("agent", nargs="?", choices=list(AGENTS), metavar="agent", help="coding agent to start")
     parser.add_argument("model_name", nargs="?", metavar="model", help="same as --model")
     parser.add_argument("--model", help="installed model to use")
-    parser.add_argument("--context", type=int, metavar="TOKENS", help="context size (default: the most the model supports that fits in memory)")
+    parser.add_argument("--context", type=int, metavar="TOKENS", help="context size (default: the one saved in GenieChatX, or what fits in memory)")
     parser.add_argument("--think", action=argparse.BooleanOptionalAction, help="turn the model's thinking on or off")
+    parser.add_argument("--mcp", action="store_true", help="also load your MCP servers (left out by default to save context)")
     parser.add_argument("--list", action="store_true", help="list installed models and agents")
     parser.add_argument("--install", action="store_true", help="make `genie` work from any folder")
     parser.add_argument("--uninstall", action="store_true", help="undo --install")
     args = parser.parse_args(own)
     args.model = args.model or args.model_name
-    if args.context is not None and not 8192 <= args.context <= 1_048_576:
-        parser.error("--context must be between 8192 and 1048576.")
+    if args.context is not None and not SMALLEST_CONTEXT <= args.context <= 1_048_576:
+        parser.error(f"--context must be between {SMALLEST_CONTEXT} and 1048576.")
     if not (args.agent or args.list or args.install or args.uninstall):
         parser.print_help()
         raise SystemExit(0)
@@ -168,12 +169,12 @@ def launch(agent: Agent, args: argparse.Namespace, passed: list[str]) -> int:
         if port is not None:
             close_app(port, confirm=confirm, say=say)
         say(f"Starting {choice.id}...")
-        model, notes = server.start(choice, context=args.context, thinking=args.think, target_context=agent.target_context)
+        model, notes = server.start(choice, context=args.context, thinking=args.think)
         for note in notes:
             say(note)
         gateway = Gateway(model, log_path=os.environ.get("GENIE_LAUNCH_LOG") or None)
         gateway.start()
-        session = Session(gateway.url, gateway.key, model.context, model.name, folder)
+        session = Session(gateway.url, gateway.key, model.context, model.name, folder, mcp=args.mcp)
         recipe = agent.recipe(session)
         say(f"Opening {agent.label} with {model.context:,} tokens of context. The first reply can take a while.")
         return run_agent([executable, *recipe.args, *passed], build_environment(recipe, dict(os.environ)))

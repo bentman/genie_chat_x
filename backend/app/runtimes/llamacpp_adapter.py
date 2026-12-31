@@ -25,6 +25,7 @@ from app.api.models import (
 )
 from app.api.model_catalog import (
     _FIT_PRINT_RE,
+    KV_BYTES,
     MOE_SPLIT_CONTEXT,
     chat_context_for_memory,
     gpu_chat_context,
@@ -490,19 +491,19 @@ class LlamaCppAdapter(RuntimeAdapter):
         kv_k_eff: str | None = None
         kv_v_eff: str | None = None
 
-        kv_v_to_apply = kv_v_cfg if kv_v_cfg in ("f16", "q8_0") else None
-        if kv_v_to_apply == "q8_0" and flash_cfg == "off":
+        kv_v_to_apply = kv_v_cfg if kv_v_cfg in KV_BYTES else None
+        if kv_v_to_apply not in (None, "f16") and flash_cfg == "off":
             disclosures.append(
-                "KV cache V quantization (q8_0) requires Flash Attention; skipped because flashAttn is 'off'."
+                f"KV cache V quantization ({kv_v_to_apply}) requires Flash Attention; skipped because flashAttn is 'off'."
             )
             kv_v_to_apply = None
 
-        if kv_v_to_apply == "q8_0" and flash_cfg in (None, "auto"):
+        if kv_v_to_apply not in (None, "f16") and flash_cfg in (None, "auto"):
             if self._supports_flash_attn:
                 flash_to_apply: str | None = "on"
             else:
                 disclosures.append(
-                    "Installed llama.exe does not support --flash-attn; skipped kvCacheTypeV='q8_0'."
+                    f"Installed llama.exe does not support --flash-attn; skipped kvCacheTypeV='{kv_v_to_apply}'."
                 )
                 flash_to_apply = None
                 kv_v_to_apply = None
@@ -518,7 +519,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     f"Installed llama.exe does not support --flash-attn; flashAttn='{flash_to_apply}' was not applied."
                 )
 
-        if kv_k_cfg in ("f16", "q8_0"):
+        if kv_k_cfg in KV_BYTES:
             if self._supports_kv_type_k:
                 extra.extend(["--cache-type-k", str(kv_k_cfg)])
                 kv_k_eff = str(kv_k_cfg)
@@ -814,8 +815,6 @@ class LlamaCppAdapter(RuntimeAdapter):
         entry: dict[str, Any],
         env_report: dict[str, Any] | None,
         profile: dict[str, Any] | None = None,
-        *,
-        model_context: bool = False,
     ) -> tuple[int, int | str | None, int, list[str]]:
         """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile.
 
@@ -873,7 +872,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             # llama serve does not size a context kept in system RAM, so pick the most of the model's own that fits there.
             ctx_len = gpu_chat_context(native_ctx, fit_at, is_moe)
         elif (
-            self.mode == "cuda" and not model_context and not is_moe and llama_cfg.get("gpuLayers") is None
+            self.mode == "cuda" and not is_moe and llama_cfg.get("gpuLayers") is None
             and fit_at(min(4096, native_ctx)).get("offloadMode") not in ("full_gpu", "unknown")
         ):
             # Part of the model runs from system RAM whatever the context, so do not let llama shrink it to 4K as well.
@@ -881,7 +880,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         elif self.mode == "opencl":
             # Every layer is asked for on the GPU, so the context has to fit the Adreno's own limit from the start.
             ctx_len = gpu_chat_context(native_ctx, fit_at, is_moe)
-        elif model_context or self.mode == "cuda":
+        elif self.mode == "cuda":
             # llama serve fits the model's own context to free GPU memory (its --fit default).
             ctx_len = 0
         else:
@@ -1056,12 +1055,8 @@ class LlamaCppAdapter(RuntimeAdapter):
         env_report: dict[str, Any] | None = None,
         wait_seconds: float = 300.0,
         profile: dict[str, Any] | None = None,
-        model_context: bool = False,
     ) -> dict[str, Any]:
-        """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally).
-
-        model_context: without a profile context size, let llama serve use the model's own context.
-        """
+        """Ensure the requested GGUF model is loaded in owned `llama serve` (or served externally)."""
         reachable, ready, external_models = self._probe_health()
         if reachable and not self.is_owned_running():
             if not ready:
@@ -1089,7 +1084,6 @@ class LlamaCppAdapter(RuntimeAdapter):
         prof = profile if isinstance(profile, dict) else {}
         params_key = (
             model,
-            model_context,
             json.dumps({k: prof.get(k) for k in ("contextSize", "llama")}, sort_keys=True, default=str),
         )
         if self.is_owned_running():
@@ -1103,7 +1097,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 self.stop_owned()
                 self.refresh_free_memory(env_report, settle=running)
             ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(
-                entry, env_report, profile=profile, model_context=model_context
+                entry, env_report, profile=profile
             )
         _, sig_part, flag_disclosures = self._resolve_launch_flags(
             binary, self._flags_context(entry, ctx_len), profile=profile

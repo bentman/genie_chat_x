@@ -494,8 +494,8 @@ def _estimate_kv_cache_bytes(
 ) -> int:
     """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes; slots: replies at once, 4 for llama serve unless set, 1 for GenieX."""
     ctx = max(1024, int(context_length or 4096))
-    k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
-    v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
+    k_bpe = KV_BYTES.get(str(kv_type_k or "").lower(), 2.0)
+    v_bpe = KV_BYTES.get(str(kv_type_v or "").lower(), 2.0)
     arch = (architecture or "").strip().lower()
     name_l = (model_name or "").strip().lower()
     layers = layer_count if isinstance(layer_count, int) and layer_count > 0 else None
@@ -615,6 +615,10 @@ def fetch_model_shape(repo_id: str, card_data: object, *, slots: int = 4) -> dic
     return None
 
 TIGHT_FIT_LIMIT = 32_768  # a tight or partly offloaded fit is worth it up to here, not beyond
+
+
+# Bytes llama.cpp uses per value of conversation memory (its KV cache) in each format.
+KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q5_0": 0.6875, "q4_0": 0.5625}
 
 
 def context_steps(largest: int, smallest: int = 16_384) -> list[int]:
@@ -768,8 +772,8 @@ def estimate_llama_fit(
     )
     shape = model_shape or {}
     if shape.get("kvPerToken"):
-        k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
-        v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
+        k_bpe = KV_BYTES.get(str(kv_type_k or "").lower(), 2.0)
+        v_bpe = KV_BYTES.get(str(kv_type_v or "").lower(), 2.0)
         kv_bytes = int(shape["fixedKvBytes"] + shape["kvPerToken"] * ((k_bpe + v_bpe) / 4.0) * max(1024, int(context_length or 4096)))
     else:
         kv_bytes = _estimate_kv_cache_bytes(
@@ -1165,12 +1169,12 @@ def _coding_fit(
     is_llama: bool,
     fit_at: Callable[[int], dict[str, object]],
 ) -> dict[str, str]:
-    """Rate how well this variant fits coding agents (which need 16K+ minimum and 32K+ comfortably)."""
+    """Rate how well this variant fits coding agents (which need 24K+ minimum and 32K+ comfortably)."""
     tier = str(mem_fit.get("tier") or "unknown")
     if tier == "unknown":
         return {"tier": "unknown", "label": "Unknown"}
-    if isinstance(model_context_length, int) and 0 < model_context_length < 16_384:
-        return {"tier": "exceeds", "label": "Too short (<16K max)"}
+    if isinstance(model_context_length, int) and 0 < model_context_length < 24_576:
+        return {"tier": "exceeds", "label": "Too short (<24K max)"}
     ctx = int(mem_fit.get("recommendedContext") or 0)
     offload = str(mem_fit.get("offloadMode") or "")
     ctx_k = f"{ctx // 1024}K" if ctx % 1024 == 0 else f"~{round(ctx / 1024)}K"
@@ -1179,12 +1183,12 @@ def _coding_fit(
         fit_32k = fit_at(32_768)
         if fit_32k.get("tier") == "comfortable":
             return {"tier": "comfortable", "label": "Good (32K+)"}
-        if fit_at(16_384).get("tier") != "exceeds":
-            return {"tier": "tight", "label": "Tight (16K; 32K+ ideal)"}
-        return {"tier": "exceeds", "label": "Too tight (<16K)"}
+        if fit_at(24_576).get("tier") != "exceeds":
+            return {"tier": "tight", "label": "Tight (24K; 32K+ ideal)"}
+        return {"tier": "exceeds", "label": "Too tight (<24K)"}
     if offload == "full_gpu" and ctx >= 32_768:
         return {"tier": "comfortable", "label": f"Good ({ctx_k} on GPU)"}
-    if offload == "full_gpu" and ctx >= 16_384:
+    if offload == "full_gpu" and ctx >= 24_576:
         return {"tier": "tight", "label": f"Tight ({ctx_k} on GPU; 32K+ ideal)"}
     fit_32k = fit_at(32_768)
     if offload == "cpu_only" and fit_32k.get("tier") == "comfortable":

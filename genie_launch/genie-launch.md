@@ -15,8 +15,9 @@ Runs a terminal coding agent on a local GenieChatX model. Supported agents: Clau
 | Option | Effect |
 |---|---|
 | `--model <name>` | Installed model: full id, id without quant, or an unambiguous part of it |
-| `--context <tokens>` | Context size, 8,192 to 1,048,576, capped at the model's maximum |
+| `--context <tokens>` | Context size, 24,576 to 1,048,576, capped at the model's maximum (default: the app's saved size, or what fits) |
 | `--think` / `--no-think` | Model thinking on or off (default: the model profile) |
+| `--mcp` | Also load the user's MCP servers (left out by default) |
 
 Model choice when `--model` is omitted: the model last selected in GenieChatX, else the only usable model, else a numbered prompt.
 
@@ -60,18 +61,22 @@ Each agent uses its own per-session mechanism. Saved agent settings are not edit
 | Agent | Mechanism | Notes |
 |---|---|---|
 | claude | `--settings <file>` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, context and output limits | Inherited `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variables are dropped; nonessential traffic is off |
-| codex | `-c` overrides for a `genie` model provider (`wire_api = "responses"`) | Account connectors off; web search dropped by the gateway; auto-compact at 75% of context; MCP servers whose program is missing are disabled |
+| codex | `-c` overrides for a `genie` model provider (`wire_api = "responses"`) | Account connectors off; web search dropped by the gateway; auto-compact at 75% of context; with `--mcp`, servers whose program is missing are disabled |
 | copilot | `COPILOT_PROVIDERS_CONFIG` provider file, `COPILOT_OFFLINE=true` | No GitHub sign-in, indexing, telemetry, or cloud models |
 | agy | `--settings <file>` registering a custom Gemini model; `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY` | Model label shows the real model name; compaction uses the session context |
+
+MCP servers are left out unless `--mcp` is given: `--strict-mcp-config` for claude, `mcp_servers.<name>.enabled=false` for codex, `--disable-mcp-server` for copilot (names from the agent's own `mcp list --json`). Servers added by Codex plugins follow the plugin setting. agy has no per-session option, so its servers still load.
 
 Agents typed without `genie` use their usual cloud models.
 
 ## Context and limits
 
-- x64 (`llama serve`): when `--context` is omitted, `llama serve` starts with the model's own context and fits it and the GPU layers to free memory (`--fit`). On CUDA, if that lands below 32,768 tokens (without a saved KV-cache override), the launcher retries with `Q8_0` KV cache and then with GPU weights + system-RAM KV (`-nkvo`) at the target context. Saved chat context sizes do not apply.
-- ARM64 (`geniex serve`): starts at the model's reported maximum and steps down to the largest comfortable fit in free system memory. Tight fits are accepted only up to 32,768 tokens. A model with no reported maximum starts at 65,536, or its saved profile size if larger.
+- The model loads with the settings saved in GenieChatX, through the app's own launch code: context length (per model, or under Hardware & setup), GPU layers, KV cache, drafter, MoE, reasoning, extra options. `--context` and `--think` override them for the session.
+- A saved context below 32,768 tokens is raised to 32,768 for the session. With none saved, the app's automatic size is used.
+- NVIDIA, when 32,768 tokens do not fit on the GPU: the KV cache steps down from its saved type (`f16` -> `q8_0` -> `q5_0` -> `q4_0`), then moves to system RAM (`--no-kv-offload`, unless the model is set to graphics card memory), then part of the model does. `llama fit-params` finds the step before loading, so the model normally loads once. A set context of 32,768 or more, set GPU layers, memory-related extra options, and mixture-of-experts models load exactly as in the app.
+- ARM64 (`geniex serve`): the app's context sizing and its extra GenieX options apply; there are no KV cache steps.
 - Below 32,768 tokens, the user is warned.
-- Models with less than 16,384 tokens are refused (`agy` requires at least 24,576 tokens).
+- Below 24,576 tokens the launcher stops, whether the model is that short or free memory is.
 - Reply size: a quarter of the context, at most 32,000 tokens.
 - Below 100,000 tokens: Claude's per-file read size is reduced and Codex plugins are off.
 - Tool descriptions are shortened only when tools exceed 35% of the context.

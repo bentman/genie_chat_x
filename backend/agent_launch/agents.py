@@ -32,6 +32,7 @@ class Session:
     context: int
     model_name: str
     folder: Path  # temporary; deleted when the session ends
+    mcp: bool = False  # load the user's MCP servers; their tools can fill much of a small context
 
     def write_json(self, name: str, payload: object) -> str:
         path = self.folder / name
@@ -60,7 +61,6 @@ class Agent:
     label: str
     install_url: str
     recipe: Callable[[Session], Launch]
-    target_context: int = 32_768
 
     def find(self) -> str | None:
         return shutil.which(self.id)
@@ -88,9 +88,24 @@ def _claude(session: Session) -> Launch:
         env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] = str(file_read)
     settings = session.write_json("claude.settings.json", {"env": env})
     return Launch(
-        args=["--settings", settings, "--model", MODEL_ALIAS],
+        args=["--settings", settings, "--model", MODEL_ALIAS, *([] if session.mcp else ["--strict-mcp-config"])],
         unset=("ANTHROPIC_*", "CLAUDE_CODE_USE_*"),
     )
+
+
+def _listed_servers(agent: str, *options: str) -> list[str]:
+    """MCP servers the agent would start here, by its own account; none when it cannot say."""
+    program = shutil.which(agent)
+    if not program:
+        return []
+    try:
+        done = subprocess.run([program, *options, "mcp", "list", "--json"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        found = json.loads(done.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    # Codex lists servers with their names; Copilot maps names to servers.
+    servers = found.get("mcpServers") or {} if isinstance(found, dict) else {s.get("name"): s for s in found}
+    return [name for name, server in servers.items() if name and server.get("enabled") is not False]
 
 
 def _broken_codex_servers() -> list[str]:
@@ -130,6 +145,14 @@ def _codex_offers(flag: str) -> bool:
     return flag.encode() in done.stdout
 
 
+def _unwanted_codex_servers(session: Session) -> list[str]:
+    if session.mcp:
+        return _broken_codex_servers()
+    # Codex stops on a setting for a server that only a plugin provides, so plugins are left out of the list.
+    names = _listed_servers("codex", "-c", "features.plugins=false", "-c", "features.apps=false")
+    return [name for name in names if re.fullmatch(r"[\w-]+", name)]
+
+
 def _codex(session: Session) -> Launch:
     provider = "model_providers.genie"
     overrides = {
@@ -146,7 +169,7 @@ def _codex(session: Session) -> Launch:
         # Account connectors run on OpenAI's servers and alone can overfill a local model.
         # Web search does too, but the gateway drops it, so it needs no setting here.
         "features.apps": False,
-        **{f"mcp_servers.{name}.enabled": False for name in _broken_codex_servers()},
+        **{f"mcp_servers.{name}.enabled": False for name in _unwanted_codex_servers(session)},
     }
     if session.context < ROOMY_CONTEXT:
         # Desktop-app plugins add tools and instructions a small context has no room for.
@@ -176,8 +199,9 @@ def _copilot(session: Session) -> Launch:
             }
         ],
     }
+    unwanted = [] if session.mcp else _listed_servers("copilot")
     return Launch(
-        args=["--model", f"genie/{MODEL_ALIAS}"],
+        args=["--model", f"genie/{MODEL_ALIAS}", *(f"--disable-mcp-server={name}" for name in unwanted)],
         env={
             "COPILOT_PROVIDERS_CONFIG": session.write_json("copilot.providers.json", registry),
             # No GitHub sign-in, repository indexing, telemetry or cloud models in a local session.
@@ -217,7 +241,7 @@ AGENTS: dict[str, Agent] = {
         Agent("claude", "Claude Code", "https://code.claude.com/docs", _claude),
         Agent("codex", "Codex CLI", "https://developers.openai.com/codex/cli/", _codex),
         Agent("copilot", "Copilot CLI", "https://github.com/features/copilot/cli/", _copilot),
-        Agent("agy", "Antigravity CLI", "https://antigravity.google/docs/cli/install", _agy, target_context=32_768),
+        Agent("agy", "Antigravity CLI", "https://antigravity.google/docs/cli/install", _agy),
     )
 }
 

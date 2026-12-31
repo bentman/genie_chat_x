@@ -271,19 +271,17 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 "cpu": {"physicalCores": 8},
             }
 
-            def chat_launch(size_gib: float, meta: dict, profile: dict | None = None, **kw):  # noqa: ANN202
+            def chat_launch(size_gib: float, meta: dict, profile: dict | None = None):  # noqa: ANN202
                 entry = {"name": "org/M-GGUF", "precision": "Q4_K_M", "sizeBytes": int(size_gib * gib), "ggufMeta": meta}
-                return adapter._compute_launch_params(entry, env, profile=profile, **kw)
+                return adapter._compute_launch_params(entry, env, profile=profile)
 
             small = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
             self.assertEqual(chat_launch(2.5, small)[:2], (0, None))
             # A saved size still wins, clamped to the model's maximum.
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 8192, "llama": {"gpuLayers": 20}})[:2], (8192, 20))
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 500_000})[0], 131072)
-            self.assertEqual(chat_launch(2.5, small, model_context=True)[:2], (0, None))
-            # Too big for the GPU at any context: a useful one, not llama's 4K minimum. Agents still get the model's own.
+            # Too big for the GPU at any context: a useful one, not llama's 4K minimum.
             self.assertEqual(chat_launch(14, small)[:2], (16384, None))
-            self.assertEqual(chat_launch(14, small, model_context=True)[0], 0)
             # Kept in system RAM, the conversation is sized to what fits there.
             self.assertEqual(chat_launch(2.5, small, {"llama": {"noKvOffload": True}})[0], 131072)
             # Chat on CPU: llama serve does not shrink the context, so the app picks the most of the model's own that fits RAM.

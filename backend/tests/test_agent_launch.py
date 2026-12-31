@@ -23,7 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from agent_launch import cli, gateway as gateway_module
-from agent_launch.agents import AGENTS, Session, build_environment
+from agent_launch.agents import AGENTS, Session, _listed_servers as LISTED_SERVERS, build_environment
 from agent_launch.app_handoff import close_app
 from agent_launch.coaching import note_repeats
 from agent_launch.common import AgentRequest, clean_schema, prepare_messages
@@ -611,6 +611,7 @@ class GatewayDetails(GatewayTestCase):
 class RecipeAndCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.listed = self.enterContext(mock.patch("agent_launch.agents._listed_servers", return_value=[]))
 
     def test_every_recipe_is_session_only_and_keeps_the_key_off_the_command_line(self) -> None:
         self.assertEqual(set(AGENTS), set(AGENT_LABELS))
@@ -657,14 +658,36 @@ class RecipeAndCommandTests(unittest.TestCase):
         self.assertEqual((model_40k["maxTokens"], model_40k["maxOutputTokens"]), (32_768, 4096))
         self.assertEqual(Session("http://127.0.0.1:5", "k", 32_768, "m", self.folder).reply_limit, 4096)
         self.assertEqual(Session("http://127.0.0.1:5", "k", 65_536, "m", self.folder).reply_limit, 16384)
-        self.assertEqual(AGENTS["agy"].target_context, 32_768)
+
+    def test_mcp_servers_are_left_out_unless_asked_for(self) -> None:
+        self.listed.return_value = ["docs", "io.github/x"]
+        for mcp in (False, True):
+            session = Session("http://127.0.0.1:5", "k", 32768, "m", self.folder, mcp=mcp)
+            with mock.patch("agent_launch.agents._broken_codex_servers", return_value=[]):
+                args = {name: AGENTS[name].recipe(session).args for name in ("claude", "codex", "copilot")}
+            self.assertEqual("--strict-mcp-config" in args["claude"], not mcp)
+            self.assertEqual([a for a in args["codex"] if a.startswith("mcp_servers")], [] if mcp else ["mcp_servers.docs.enabled=false"])
+            self.assertEqual(
+                [a for a in args["copilot"] if "mcp" in a],
+                [] if mcp else ["--disable-mcp-server=docs", "--disable-mcp-server=io.github/x"],
+            )
+
+    def test_listed_servers_reads_each_agents_format(self) -> None:
+        codex = [{"name": "docs", "enabled": True}, {"name": "off", "enabled": False}]
+        copilot = {"mcpServers": {"docs": {"enabled": True}, "off": {"enabled": False}}}
+        for printed, expected in ((json.dumps(codex), ["docs"]), (json.dumps(copilot), ["docs"]), ("older version", [])):
+            with (
+                mock.patch("agent_launch.agents.shutil.which", return_value="agent.exe"),
+                mock.patch("agent_launch.agents.subprocess.run", return_value=mock.Mock(stdout=printed.encode())),
+            ):
+                self.assertEqual(LISTED_SERVERS("codex"), expected)
 
     def test_codex_skips_only_servers_whose_program_is_gone(self) -> None:
         config = {"gone": str(self.folder / "gone.exe"), "works": sys.executable, "on_path": "node"}
         text = "".join(f"[mcp_servers.{name}]\ncommand = '{command}'\n" for name, command in config.items())
         (self.folder / "config.toml").write_text(text, encoding="utf-8")
         with mock.patch.dict("os.environ", {"CODEX_HOME": str(self.folder)}):
-            args = AGENTS["codex"].recipe(Session("http://127.0.0.1:5", "k", 32768, "m", self.folder)).args
+            args = AGENTS["codex"].recipe(Session("http://127.0.0.1:5", "k", 32768, "m", self.folder, mcp=True)).args
         self.assertEqual([a for a in args if a.startswith("mcp_servers")], ["mcp_servers.gone.enabled=false"])
 
     @unittest.skipUnless(sys.platform == "win32", "relies on Windows file locking")
@@ -678,8 +701,8 @@ class RecipeAndCommandTests(unittest.TestCase):
         self.assertEqual(left, ["genie-launch-live", "genie-launch-starting", "other"])
 
     def test_command_line(self) -> None:
-        args, passed = cli.parse_args(["codex", "qwen", "--context", "16384", "--no-think", "--", "exec", "--model", "x"])
-        self.assertEqual((args.agent, args.model, args.context, args.think), ("codex", "qwen", 16384, False))
+        args, passed = cli.parse_args(["codex", "qwen", "--context", "24576", "--no-think", "--", "exec", "--model", "x"])
+        self.assertEqual((args.agent, args.model, args.context, args.think), ("codex", "qwen", 24576, False))
         self.assertEqual(passed, ["exec", "--model", "x"])
 
     def test_model_choice(self) -> None:
@@ -696,72 +719,108 @@ class RecipeAndCommandTests(unittest.TestCase):
                 with self.subTest(wanted=wanted), self.assertRaises(LaunchError):
                     cli.choose_model(wanted, None, models)
 
-    def test_context_fits_memory_and_model(self) -> None:
-        registry = mock.Mock(environment={"gpus": []})
-        registry.get_active.return_value = mock.Mock(runtime_id="geniex")
+    def test_models_load_with_the_apps_settings_until_32k_does_not_fit(self) -> None:
+        gib = 1024**3
+        gpu = {"vendor": "nvidia", "totalVramBytes": 12 * gib, "freeVramBytes": 11 * gib}
+        registry = mock.Mock(environment={"gpus": [gpu]})
+        adapter = registry.get_active.return_value = mock.Mock(runtime_id="llama-cuda", context_override=None)
         server = ModelServer(registry=registry, profiles=mock.Mock())
         self.addCleanup(server.stop)
         choice = Choice("org/M-8B-GGUF:Q4_0", {"name": "org/M-8B-GGUF"})
-        gib = 1024**3
+        meta = {"contextLength": 262144}
+        adapter._process = None
+        adapter._lookup_entry.return_value = {"ggufMeta": meta}
+        adapter._select_drafter.return_value = (None, None)
+        adapter.prepare_model.return_value = {"disclosures": []}
 
-        def pick(free: float, limit: int | None, requested: int | None = None) -> tuple[int, list[str]]:
-            memory = {"availBytes": int(free * gib), "totalBytes": 64 * gib}
-            with (
-                mock.patch("agent_launch.serving.get_memory_info", return_value=memory),
-                mock.patch.object(server, "_model_facts", return_value=(5 * gib, {"contextLength": limit})),
-            ):
-                return server.pick_context(choice, {}, requested)
+        def start(profile: dict, needs_gib: dict[str, float], fitted: int = 60_160, context: int | None = None):  # noqa: ANN202
+            """needs_gib: GPU memory at 32K for each conversation format, or "ram" when it is kept in system RAM."""
+            def measured(_binary: str, _entry: dict, _context: int, options: list[str]) -> tuple[int, int]:
+                return int(needs_gib["ram" if "--no-kv-offload" in options else options[1]] * gib), 0
 
-        self.assertEqual(pick(60, 262144), (262144, []))
-        self.assertEqual(pick(60, 200_000), (200_000, []))
-        self.assertEqual(pick(60, None), (65536, []))
-        self.assertEqual(pick(24, 262144), (98304, []))
-        self.assertEqual(pick(60, 40960), (40960, []))
-        tight, warnings = pick(6, 262144)
-        self.assertEqual((tight, len(warnings)), (16384, 1))
-        self.assertEqual(pick(6, 262144, 65536), (65536, []))
-        self.assertEqual(pick(60, 32768, 65536)[0], 32768)
+            adapter._fitted_gpu_bytes.side_effect = measured
+            adapter.effective_context_tokens.side_effect = lambda _env, *, model, profile: profile.get("contextSize") or fitted
+            adapter.prepare_model.reset_mock()
+            server.profiles.resolve.return_value = {"effective": profile}
+            model, notes = server.start(choice, context=context)
+            loaded = [call.kwargs["profile"] for call in adapter.prepare_model.call_args_list]
+            self.assertEqual(len(loaded), 1)  # worked out beforehand, so the model loads once
+            return model.context, loaded[0], notes
+
+        roomy = {"f16": 9, "q8_0": 7, "q5_0": 6, "q4_0": 5, "ram": 4}
+        for saved in (
+            {}, {"contextSize": 49_152}, {"think": {"reasoningEffort": "low"}, "llama": {"kvCacheTypeK": "q8_0", "kvCacheTypeV": "q8_0"}},
+        ):
+            self.assertEqual(start(saved, roomy), (saved.get("contextSize") or 60_160, saved, []))
+        context, _, notes = start({"contextSize": 8192}, roomy)
+        self.assertEqual((context, len(notes)), (32_768, 1))  # saved for chat, too short for agents: the user is told
+        adapter.context_override = 8192  # the same, saved under Hardware & setup
+        self.assertEqual(start({}, roomy)[0], 32_768)
+        adapter.context_override = None
+        self.assertEqual(start({"contextSize": 49_152}, roomy, context=24_576)[0], 24_576)
+        self.assertEqual(start({}, roomy, context=500_000)[0], 262_144)
+
+        # Too big at 32K: one format smaller at a time from the saved one, then system RAM, then part of the model with it.
+        for needs, saved_llama, expected in (
+            ({"f16": 11, "q8_0": 9}, {}, {"kvCacheTypeK": "q8_0", "kvCacheTypeV": "q8_0"}),
+            ({"f16": 14, "q8_0": 11, "q5_0": 9}, {}, {"kvCacheTypeK": "q5_0", "kvCacheTypeV": "q5_0"}),
+            ({"f16": 14, "q8_0": 11, "q5_0": 9}, {"kvCacheTypeV": "q8_0"}, {"kvCacheTypeK": "q5_0", "kvCacheTypeV": "q5_0"}),
+            ({"f16": 20, "q8_0": 15, "q5_0": 13, "q4_0": 12, "ram": 9}, {}, {"noKvOffload": True}),
+            ({"f16": 20, "ram": 9}, {"flashAttn": "off"}, {"flashAttn": "off", "noKvOffload": True}),
+            ({"f16": 20, "q8_0": 15, "q5_0": 13, "q4_0": 12}, {"noKvOffload": False}, {"noKvOffload": False}),
+            ({"f16": 20, "q8_0": 18, "q5_0": 17, "q4_0": 16, "ram": 15}, {}, {}),
+            ({}, {"gpuLayers": 20}, {"gpuLayers": 20}),  # placed by the user
+        ):
+            with self.subTest(needs=needs, saved=saved_llama):
+                _, loaded, notes = start({"llama": saved_llama}, needs)
+                self.assertEqual(loaded["llama"] if saved_llama or expected else {}, expected)
+                self.assertEqual(len(notes), 0 if saved_llama.get("gpuLayers") else 1)
+
+        meta["expertCount"] = 128  # llama splits these itself
+        self.assertEqual(start({}, {}, fitted=32_768), (32_768, {}, []))
         with self.assertRaises(LaunchError):
-            pick(60, 8192)
+            start({}, {}, fitted=12_032)
+        meta["contextLength"] = 16_384
+        with self.assertRaises(LaunchError):
+            start({}, roomy)
 
-        # On NVIDIA, the GPU's free memory decides, however much system memory there is;
-        # a smaller context that stays on the GPU beats a larger one that spills into system RAM.
-        server.is_geniex, server.adapter.runtime_id = False, "llama-cuda"
-        for vram, expected in ((8, 24576), (12, 49152), (24, 131072)):
-            registry.environment["gpus"] = [{"vendor": "nvidia", "totalVramBytes": vram * gib, "freeVramBytes": vram * gib}]
-            self.assertEqual(pick(60, 262144)[0], expected, vram)
+        # A retry must still be tied to this program, so closing the terminal always ends the model.
+        old, new = mock.Mock(), mock.Mock()
+        adapter._process = old
+        adapter.stop_owned.side_effect = lambda: setattr(adapter, "_process", None)
+        def load(*_a: object, **_k: object) -> dict:
+            adapter._process = new
+            time.sleep(0.2)
+            return {}
+        adapter.prepare_model.side_effect = load
+        with mock.patch.object(server, "_job") as job:
+            server._start_llama("m", {})
+        job.add.assert_called_once_with(new)
 
-        # Starting on llama.cpp: the model's own context, fitted by llama serve, unless --context is given.
-        server.profiles.resolve.return_value = {"effective": {"contextSize": 8192}}
-        server.adapter._process = None
-        server.adapter.prepare_model.return_value = {"disclosures": []}
-        server.adapter.effective_context_tokens.return_value = 219_904
-        with mock.patch.object(server, "_model_facts", return_value=(3 * gib, {"contextLength": 262144})):
-            model, notes = server.start(choice)
-            kwargs = server.adapter.prepare_model.call_args.kwargs
-            self.assertTrue(kwargs["model_context"])
-            self.assertNotIn("contextSize", kwargs["profile"])  # a saved chat size does not limit agents
-            self.assertEqual((model.context, notes), (219_904, []))
-
-            server.adapter.effective_context_tokens.return_value = 20_480
-            model, notes = server.start(choice, context=20_480)
-            kwargs = server.adapter.prepare_model.call_args.kwargs
-            self.assertEqual((kwargs["model_context"], kwargs["profile"]["contextSize"]), (False, 20_480))
-            self.assertEqual(len(notes), 1)  # below 32,768: the user is told
-
-            server.adapter.effective_context_tokens.side_effect = None
-            server.adapter.effective_context_tokens.return_value = 12_032
-            with self.assertRaises(LaunchError):
-                server.start(choice)
-
-            # CUDA ladder: FP16 KV short (12K) -> Q8_0 KV still short (24K) -> RAM KV (-nkvo) hits target (32K).
-            server.adapter.effective_context_tokens.side_effect = [12_032, 24_576, 32_768]
-            model, notes = server.start(choice, target_context=32_768)
-            last_profile = server.adapter.prepare_model.call_args.kwargs["profile"]
-            self.assertEqual(model.context, 32_768)
-            self.assertTrue(last_profile["llama"]["noKvOffload"])
-            self.assertEqual(last_profile["llama"]["kvCacheTypeK"], "q8_0")
-            self.assertTrue(any("system RAM" in n for n in notes))
+    def test_geniex_uses_the_apps_context_and_options(self) -> None:
+        adapter = mock.Mock(runtime_id="geniex", context_override=None, extra_options="--ngl 20")
+        adapter.effective_context_tokens.side_effect = lambda _env, *, model, profile: profile.get("contextSize") or 49_152
+        adapter.prepare_model.return_value = {"disclosures": []}
+        registry = mock.Mock(environment={})
+        registry.get_active.return_value = adapter
+        registry.geniex_manager.health_check.return_value = (True, [])
+        server = ModelServer(registry=registry, profiles=mock.Mock())
+        self.addCleanup(server.stop)
+        choice = Choice("org/M-GGUF:Q4_0", {"name": "org/M-GGUF"})
+        for saved, expected in (({}, "49152"), ({"contextSize": 65_536}, "65536"), ({"contextSize": 8192}, "32768")):
+            server.profiles.resolve.return_value = {"effective": saved}
+            with (
+                mock.patch.object(server, "_model_facts", return_value={"contextLength": 131_072}),
+                mock.patch("agent_launch.serving.find_geniex_binary", return_value="geniex.exe"),
+                mock.patch("agent_launch.serving.subprocess.Popen") as popen,
+                mock.patch.object(server, "_job"),
+            ):
+                model, _ = server.start(choice)
+                server._process = None
+            command = popen.call_args.args[0]
+            self.assertEqual(command[command.index("--nctx") + 1], expected)
+            self.assertEqual(model.profile["contextSize"], int(expected))
+            self.assertIn("--ngl=20", command)
 
     def test_path_edit_only_touches_our_folder(self) -> None:
         added = edit_path(r"C:\A;;%X%\b", r"C:\G\bin", add=True)

@@ -180,8 +180,9 @@ Everything after `--` goes straight to the agent. Use `genie --list` to see inst
 |---|---|
 | `-h`, `--help` | Show `genie` help |
 | `--model MODEL` | Installed model to use (any unambiguous part of its name works) |
-| `--context TOKENS` | Context size, 8,192 to 1,048,576 (default: auto-fitted for the agent and your GPU) |
+| `--context TOKENS` | Context size, 24,576 to 1,048,576 (default: the one saved in the app, or what fits) |
 | `--think` / `--no-think` | Turn the model's thinking on or off |
+| `--mcp` | Also load your MCP servers (left out by default) |
 | `--list` | List installed models and agents |
 | `--install` | Make `genie` available from any folder |
 | `--uninstall` | Undo `--install` |
@@ -198,7 +199,8 @@ genie claude --model qwen3.5 --context 65536 --think -- -p "explain this project
 
 - **Session-only:** Typing `claude`, `codex`, `copilot`, or `agy` on its own still uses your usual cloud model.
 - **Local replies, agent tools:** Model replies come from your local GPU/NPU; the agent's own web tools or extensions may still go online (Copilot runs in offline mode).
-- **Memory & context:** On NVIDIA GPUs, `genie` automatically targets 32K+ context—trying FP16 on GPU first, then Q8_0 KV cache, then keeping weights on GPU with conversation memory in system RAM if needed. It warns below 32,768 tokens and refuses models below 16,384 (24,576 for `agy`), so 4,096-token Qualcomm AI Hub models cannot be used.
+- **Memory & context:** `genie` loads a model with the settings saved in the app (**Models → Your models**); `--context` and `--think` change them for one session. Agents need room, so a saved context below 32K is raised to 32K. If 32K does not fit on an NVIDIA GPU, `genie` stores the conversation in a smaller format (Q8, then Q5, then Q4), then in system RAM, and tells you. Below 24K it stops, so 4,096-token Qualcomm AI Hub models cannot be used.
+- **MCP servers:** Their tools can fill much of a local model's context, so Claude, Codex, and Copilot start without them; add `--mcp` to load them for one session. `agy` has no such switch and always loads its own.
 - **Codex defaults:** Web search and ChatGPT account connectors are off, and plugins are off below 100,000 tokens. Pass `-- -c features.apps=true -c features.plugins=true` to re-enable them.
 - **Reality check:** Small models can be slow or make mistakes (big ones too, just more confidently). Press `Esc` or `Ctrl+C` to stop a stuck model, and review changes before keeping them.
 
