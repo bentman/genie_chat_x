@@ -417,6 +417,11 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         target_ctx = override_ctx if isinstance(override_ctx, int) and override_ctx > 0 else auto_ctx
                         fit = _fit_at(target_ctx)
                         fit["autoContext"] = auto_ctx
+                        if active.runtime_id == "geniex":  # sized like llama.cpp on the CPU, but it runs on the NPU or GPU
+                            fit["label"] = (
+                                str(fit["label"]).replace("CPU fit: fits", "Fits").replace("CPU tight: close", "Close")
+                                .replace(" (expect CPU token speeds)", "")
+                            )
                         return fit
 
                     for item in installed:
@@ -526,6 +531,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 runtime_id=active.runtime_id,
                                 env_report=services.environment,
                                 hf_cache_dir=getattr(active, "hf_cache_dir", None),
+                                memory=active.memory_without_model(services.environment),
                             )
                         },
                     )
@@ -544,6 +550,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             runtime_id=active.runtime_id,
                             env_report=services.environment,
                             hf_cache_dir=getattr(active, "hf_cache_dir", None),
+                            memory=active.memory_without_model(services.environment),
                         ),
                     )
                 except ModelActionError as exc:

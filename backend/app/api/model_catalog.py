@@ -9,6 +9,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from pathlib import Path
 from typing import Callable
 
@@ -289,6 +290,7 @@ def search_hf_gguf(
                 ),
                 "createdAt": str(item.get("createdAt") or "") or None,
                 "officialMaker": _official_maker(item),
+                "baseModel": next((str(t)[21:] for t in item.get("tags") or [] if str(t).startswith("base_model:quantized:")), None),
             }
         )
         if len(out) >= limit:
@@ -1285,11 +1287,9 @@ def analyze_hf_siblings(
                 mem_fit = fit_at(
                     largest_fitting_context(largest, fit_at) or (min(MOE_SPLIT_CONTEXT, largest) if is_moe else 4096)
                 )
-            elif runtime_id == "llama-opencl":
+            else:
                 largest = model_context_length or 32_768
                 mem_fit = fit_at(chat_context_for_memory(largest, fit_at))
-            else:
-                mem_fit = fit_at(4096)
             coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
         else:
             compat = _classify_gguf_compatibility(quant)
@@ -1380,8 +1380,12 @@ def inspect_hf_repo(
     runtime_id: str = "geniex",
     env_report: dict[str, object] | None = None,
     hf_cache_dir: Path | None = None,
+    memory: dict[str, int] | None = None,
 ) -> dict[str, object]:
-    """Inspect a Hugging Face GGUF repository and annotate quant recommendations."""
+    """Inspect a Hugging Face GGUF repository and annotate quant recommendations.
+
+    memory: RAM to judge against (default: what is free now), so a loaded model can be left out.
+    """
     clean_repo = (repo_id or "").strip().strip("/")
     if "/" not in clean_repo:
         raise ModelActionError("Repository must be in '<owner>/<repo>' format.")
@@ -1399,7 +1403,7 @@ def inspect_hf_repo(
     # The base model's published config gives the exact KV cache size (one more request to Hugging Face).
     model_shape = fetch_model_shape(clean_repo, data.get("cardData")) if runtime_id == "llama-cuda" else None
     gguf_ctx = gguf_info.get("context_length")
-    mem = get_memory_info()
+    mem = memory or get_memory_info()
     measured = (
         _measure_downloaded(clean_repo, siblings, env_report, gguf_ctx)
         if runtime_id == "llama-cuda" else {}
@@ -1444,7 +1448,7 @@ def inspect_hf_repo(
         )
     else:
         advisor_note = (
-            "Memory estimates use the memory free now (the NPU, GPU and CPU share it) and include the model, "
+            "Memory estimates use the memory free without a model loaded (the NPU, GPU and CPU share it) and include the model, "
             "its context memory and working space, at the most context that fits, up to the model's own maximum; "
             "chat uses the same size. Closing other apps leaves more. "
             "Q4_0 is recommended as the starting point for Hexagon NPU."
@@ -1503,6 +1507,7 @@ def recommend_hf_model(
     runtime_id: str,
     env_report: dict[str, object] | None = None,
     hf_cache_dir: Path | None = None,
+    memory: dict[str, int] | None = None,
 ) -> dict[str, object] | None:
     """The family's model to try first here: official, current, widely used, and the largest that fits.
 
@@ -1517,7 +1522,7 @@ def recommend_hf_model(
     if on_gpu and not gpu_total:
         return None
     # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
-    room = gpu_total - 2 * 1024**3 if on_gpu else get_memory_info()["availBytes"]
+    room = gpu_total - 2 * 1024**3 if on_gpu else (memory or get_memory_info())["availBytes"]
     official = [
         r for r in search_hf_gguf(family, sort="downloads", limit=_SEARCH_FETCH_LIMIT)
         if r["officialMaker"] in makers and r["parameters"] and not r["gated"] and not r["private"]
@@ -1533,10 +1538,17 @@ def recommend_hf_model(
     year_before = f"{int(newest[:4]) - 1}{newest[4:]}" if newest[:4].isdigit() else ""
     current = [r for r in fitting if str(r["createdAt"] or "") >= year_before]
     popular = max((r["downloads"] for r in current), default=0) / 10
-    # Sizes within 5% are the same model packaged by different publishers: the most downloaded goes first.
+    # Within 5% in size: the most downloaded copy of the same model goes first, but a newer model before an older one.
+    def before(row: dict[str, object], other: dict[str, object]) -> bool:
+        if not row["baseModel"] or row["baseModel"] != other["baseModel"]:
+            days = [date.fromisoformat(str(r["createdAt"] or "1970-01-01")[:10]).toordinal() for r in (row, other)]
+            if abs(days[0] - days[1]) > 60:
+                return days[0] > days[1]
+        return row["downloads"] > other["downloads"]
+
     ranked: list[dict[str, object]] = []
     for row in sorted((r for r in current if r["downloads"] >= popular), key=lambda r: (-r["parameters"], -r["downloads"])):
-        same = [i for i, r in enumerate(ranked) if r["parameters"] <= row["parameters"] * 1.05 and r["downloads"] < row["downloads"]]
+        same = [i for i, r in enumerate(ranked) if r["parameters"] <= row["parameters"] * 1.05 and before(row, r)]
         ranked.insert(same[0] if same else len(ranked), row)
 
     label = family.upper() if family in ("glm", "lfm") else {"deepseek": "DeepSeek", "minicpm": "MiniCPM"}.get(family, family.title())
@@ -1551,7 +1563,9 @@ def recommend_hf_model(
             break
         tried.add(size)
         try:
-            details = inspect_hf_repo(row["id"], runtime_id=runtime_id, env_report=env_report, hf_cache_dir=hf_cache_dir)
+            details = inspect_hf_repo(
+                row["id"], runtime_id=runtime_id, env_report=env_report, hf_cache_dir=hf_cache_dir, memory=memory
+            )
         except ModelActionError:
             unsure = True
             continue
@@ -1559,10 +1573,10 @@ def recommend_hf_model(
         fit = best["memoryFit"] if best else {}
         context = int(fit.get("recommendedContext") or 0)
         enough = min(_USABLE_CONTEXT, row["contextLength"] or _USABLE_CONTEXT)
-        if fit.get("tier") != "comfortable" or (on_gpu and (fit.get("offloadMode") != "full_gpu" or context < enough)):
+        if fit.get("tier") != "comfortable" or context < enough or (on_gpu and fit.get("offloadMode") != "full_gpu"):
             continue
         reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
-        if runtime_id != "llama-cpu":
+        if on_gpu:  # Elsewhere long prompts are slow however much fits, so no length is promised.
             reason += f", with room for long chats (about {round(context / 1000)}K tokens)"
         return {"model": row, "precision": best["precision"], "reason": f"{reason}."}
     if unsure:

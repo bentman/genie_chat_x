@@ -475,6 +475,25 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             self.assertEqual(st["loadedDevice"], "HTP0")
             self.assertEqual(st["keepAliveSeconds"], 1200)
 
+        # Suggestions use the memory free before a model loaded: a new model replaces it.
+        idle, loaded = {"totalBytes": 16, "availBytes": 9}, {"totalBytes": 16, "availBytes": 2}
+        running = {"geniexInstalled": True, "serverRunning": True, "ownedByApp": True}
+        with (
+            patch.object(gx.manager, "get_status", side_effect=lambda: dict(running)),
+            patch.object(gx.manager, "get_server_status") as server,
+            patch("app.runtimes.geniex_adapter.get_memory_info") as memory,
+        ):
+            for models, free in (([], idle), ([{"id": "m:Q4_0"}], loaded)):
+                server.return_value, memory.return_value = {"models": models}, free
+                self.assertEqual(gx.memory_without_model(), idle)
+            server.return_value = None  # busy, so not known to be idle
+            self.assertEqual(gx.memory_without_model(), idle)
+        cpu = LlamaCppAdapter(mode="cpu", gguf_store=MagicMock())
+        with patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value=loaded):
+            for owned, expected in ((True, idle), (False, loaded)):
+                with patch.object(cpu, "is_owned_running", return_value=owned):
+                    self.assertEqual(cpu.memory_without_model({"memory": idle}), expected)
+
         with tempfile.TemporaryDirectory() as tmp_cfg:
             cfg_store = RuntimeConfigStore(Path(tmp_cfg) / "rt.json")
             updated = cfg_store.update({"keepAliveSeconds": 1800, "contextSize": 8192})

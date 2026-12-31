@@ -1555,7 +1555,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         ].filter(Boolean).join(' · ');
 
         row.append(head, badges, meta);
-        // GenieX has no use for a drafter, so the badge is for llama only.
+        // Drafters measured slower on GenieX, so the badge is for llama only.
         if (r.hasDrafter && currentStatus && currentStatus.activeRuntime !== 'geniex') {
           addBadge(row, 'Drafter included', '', 'Comes with a small helper model that can make answers faster.');
         }

@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from app.api.geniex import get_memory_info
+
 
 def validate_loopback_base_url(raw_url: str, label: str = "Runtime URL") -> str:
     """Validate that a runtime base URL targets local loopback (127.0.0.1 or localhost) only."""
@@ -49,6 +51,10 @@ class RuntimeAdapter(ABC):
     @abstractmethod
     def get_status(self, env_report: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return runtime availability, server running state, loaded model, and hardware telemetry."""
+
+    def memory_without_model(self, env_report: dict[str, Any] | None = None) -> dict[str, int]:
+        """Free RAM as it is with no model loaded, since a new model replaces the loaded one."""
+        return get_memory_info()
 
     @abstractmethod
     def ensure_started(

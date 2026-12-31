@@ -387,6 +387,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         """True when llama itself splits a mixture-of-experts model and sizes its GPU expert cache."""
         return moe_cache_fit and (not drafter or self._llama_fits_drafter(binary))
 
+    def memory_without_model(self, env_report: dict[str, Any] | None = None) -> dict[str, int]:
+        # refresh_free_memory reads it just before each load.
+        before_load = (env_report or {}).get("memory") if self.is_owned_running() else None
+        return before_load or get_memory_info()
+
     def refresh_free_memory(self, env_report: dict[str, Any] | None, *, settle: bool = False) -> None:
         """Update the report's free RAM and GPU memory; settle waits for a model that just stopped to release its own."""
         if not env_report:

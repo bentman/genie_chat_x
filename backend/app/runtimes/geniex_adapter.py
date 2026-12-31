@@ -113,6 +113,7 @@ class GenieXAdapter(RuntimeAdapter):
         self.hf_cache_dir = hf_cache_dir or llama_hf_cache_dir()
         self._supported_samplers_cache: tuple[str, ...] | None = None
         self._fitted_ctx: dict[str, int] = {}
+        self._idle_memory: dict[str, int] | None = None  # last reading with no model loaded
 
     @property
     def base_url(self) -> str:
@@ -209,6 +210,11 @@ class GenieXAdapter(RuntimeAdapter):
         elif status["serverRunning"] and self.manager.is_loading_model():
             load_state = "loading"
 
+        # A server that is running but too busy to answer may have a model loaded, so it is not taken as idle.
+        answered_empty = isinstance(server_status, dict) and server_status.get("models") == []
+        if answered_empty or not (status["serverRunning"] or status["ownedByApp"]):
+            self._idle_memory = get_memory_info()
+
         status.update(
             {
                 "activeRuntime": self.runtime_id,
@@ -228,6 +234,10 @@ class GenieXAdapter(RuntimeAdapter):
             }
         )
         return status
+
+    def memory_without_model(self, env_report: dict[str, Any] | None = None) -> dict[str, int]:
+        self.get_status(env_report)  # takes a new reading when no model is loaded
+        return self._idle_memory or get_memory_info()
 
     def ensure_started(
         self,
