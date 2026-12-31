@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +30,9 @@ BACKEND_DIR = TESTS_ALT_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.api.geniex import get_memory_info
 from app.api.search import SearchConfigStore
+from app.environment import _probe_nvidia_smi
 from app.server import create_http_server, create_services
 
 CORE_TESTS = [
@@ -199,6 +202,69 @@ def _resolve_requested_runtimes(raw: str | None, svc: object) -> list[str]:
     return resolved
 
 
+def describe_serving(rt: object, svc: object, model: str) -> list[str]:
+    """How the model is being served: what the server was started with, and what it reports after loading."""
+    status = rt.get_status(svc.environment)  # type: ignore[attr-defined]
+    lines: list[str] = []
+    if status.get("externalServer"):
+        lines.append("server: already running, not started by this app (its start settings are unknown)")
+    else:
+        manager = getattr(rt, "manager", rt)
+        args = [str(a) for a in getattr(getattr(manager, "_process", None), "args", None) or []]
+        # The preset path is this app's own temporary file; its contents are listed below.
+        if "--models-preset" in args:
+            at = args.index("--models-preset")
+            args[at:at + 2] = []
+        if args:
+            lines.append("command: " + " ".join([Path(args[0]).name, *args[1:]]))
+        if rt.runtime_id != "geniex":  # type: ignore[attr-defined]
+            port = urllib.parse.urlsplit(rt.base_url).port  # type: ignore[attr-defined]
+            preset = rt.gguf_store.catalog_path.with_name(f"llama-preset-{port}.ini")  # type: ignore[attr-defined]
+            if args and preset.is_file():
+                settings = [ln for ln in preset.read_text(encoding="utf-8").splitlines() if " = " in ln and not ln.startswith("version")]
+                lines.append("settings sent: " + ", ".join(settings))
+                sent = {ln.split(" = ", 1)[0] for ln in settings}
+                auto = [name for name in ("ctx-size", "gpu-layers") if name not in sent]
+                if auto:
+                    lines.append(f"left to llama: {', '.join(auto)}")
+
+    profile = svc.profiles.resolve(model)  # type: ignore[attr-defined]
+    effective = profile.get("effective") or {}
+    layers = [str(src.get("name") or src.get("kind")) for src in profile.get("sources") or []]
+    shown = {k: v for k, v in effective.items() if k != "systemPrompt" and v not in (None, {})}
+    lines.append(f"profile ({' + '.join(layers) or 'none'}): {json.dumps(shown, ensure_ascii=False)}")
+
+    ready = bool(status.get("serverRunning"))
+    context = rt.effective_context_tokens(svc.environment, model=model, profile=effective) if ready else None  # type: ignore[attr-defined]
+    loaded = [re.sub(r"^version:\s*", "", str(status.get("cliVersion") or "version unknown"))]
+    if not ready:
+        loaded.append("model not loaded")
+    elif rt.runtime_id == "geniex":  # type: ignore[attr-defined]
+        geniex = effective.get("geniex") or {}
+        compute = "npu" if model.startswith("qualcomm/") else geniex.get("compute") or "default (npu)"
+        loaded += [f"context={context:,}", f"compute={compute}", f"power={geniex.get('powerMode') or 'default'}"]
+    else:
+        loaded += [
+            f"context={context:,}",
+            f"device={status.get('loadedDevice')}",
+            f"drafter={status.get('loadedDrafter') or 'none'}",
+            f"moe split={'yes' if status.get('moeSplit') else 'no'}",
+        ]
+        if status.get("moeSplit"):
+            loaded.append(f"expert cache={status.get('moeCacheMib') or 0} MiB")
+    lines.append("loaded: " + ", ".join(loaded))
+
+    memory = get_memory_info()
+    gib = 1024**3
+    parts = [f"RAM {memory['availBytes'] / gib:.1f} of {memory['totalBytes'] / gib:.1f} GiB free"]
+    if rt.runtime_id == "llama-cuda":  # type: ignore[attr-defined]
+        for gpu in _probe_nvidia_smi()[0]:
+            if gpu.get("totalVramBytes") and gpu.get("freeVramBytes") is not None:
+                parts.append(f"GPU {gpu['freeVramBytes'] / gib:.1f} of {gpu['totalVramBytes'] / gib:.1f} GiB free")
+    lines.append("memory now: " + ", ".join(parts))
+    return lines
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark cached genie_chat_x models.")
     parser.add_argument(
@@ -324,7 +390,7 @@ def main() -> int:
                         for test in CAPITAL_TESTS:
                             runs.append((test, cap_history))
 
-                    for test, history in runs:
+                    for number, (test, history) in enumerate(runs):
                         payload: dict[str, object] = {
                             "model": model,
                             "prompt": test["prompt"],
@@ -337,6 +403,12 @@ def main() -> int:
                             payload["searchProvider"] = args.provider
 
                         res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
+                        if number == 0:  # The first request loads the model.
+                            try:
+                                for line in describe_serving(rt, svc, model):
+                                    log(f"  {line}")
+                            except Exception as exc:
+                                log(f"  serving details unavailable: {exc}")
                         if history is cap_history and not res["error"] and res["content"]:
                             cap_history.append({"role": "user", "content": str(test["prompt"])})
                             cap_history.append({"role": "assistant", "content": str(res["content"])})
