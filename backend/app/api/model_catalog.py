@@ -648,6 +648,13 @@ def choose_fitting_context(
 CHAT_SMALLEST_CONTEXT = 4096
 # Context the app asks for when a mixture-of-experts model is split between the GPU and system memory.
 MOE_SPLIT_CONTEXT = 32768
+# Measured with `llama fit-params --cpu-moe`: what stays on the GPU is 4% of Qwen3 30B-A3B and 15% of Gemma 4 26B-A4B.
+_MOE_GPU_SHARE = 0.15
+
+
+def split_context(model_max: int, is_moe: bool) -> int:
+    """Context the app loads a model with when it is too big for the GPU, so that part of it runs from system RAM."""
+    return min(MOE_SPLIT_CONTEXT if is_moe else _USABLE_CONTEXT, model_max)
 
 
 def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> int:
@@ -655,6 +662,12 @@ def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> in
     if model_max <= CHAT_SMALLEST_CONTEXT:
         return model_max
     return choose_fitting_context(context_steps(model_max, CHAT_SMALLEST_CONTEXT), fit_at)[0]
+
+
+def gpu_chat_context(model_max: int, fit_at: Callable[[int], dict], is_moe: bool) -> int:
+    """The most context that keeps the model on the GPU; a useful one when it has to be split with system RAM anyway."""
+    context = chat_context_for_memory(model_max, fit_at)
+    return context if fit_at(context).get("offloadMode") in ("full_gpu", "unknown") else split_context(model_max, is_moe)
 
 
 def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smallest: int = 4096) -> int | None:
@@ -674,6 +687,17 @@ def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smalles
 # The Adreno X1-85 allocates at most 1996 MB at once, and GenieX puts the KV cache in one piece: Granite 4.2 3B loads
 # with 1920 MiB of it (24K context) and fails with 2240 MiB, however much memory is free.
 _ADRENO_LARGEST_KV_BYTES = 1920 * 1024**2
+
+
+def gpu_reserve_bytes(total_vram_bytes: int | None) -> int:
+    """GPU memory llama serve is told to keep free: its own 1 GiB default, or an eighth of a card under 8 GB."""
+    return min(1024**3, total_vram_bytes // 8) if total_vram_bytes else 1024**3
+
+
+def usable_gpu_bytes(gpu: dict[str, object] | None) -> int | None:
+    """What the GPU had free before a model loaded; at least all but 1 GiB, whatever other apps hold right now."""
+    total = (gpu or {}).get("totalVramBytes")
+    return max(int((gpu or {}).get("freeVramBytes") or 0), int(total) - 1024**3) if total else None
 
 
 def estimate_llama_fit(
@@ -704,6 +728,7 @@ def estimate_llama_fit(
     is_moe: bool = False,
     slots: int = 4,
     geniex_compute: str | None = None,
+    kv_in_ram: bool = False,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
 
@@ -755,10 +780,8 @@ def estimate_llama_fit(
         embd_params = int(shape.get("embeddingParams") or 0)
         if embd_params and param_count and param_count > embd_params:
             weight_bytes -= int(estimated_model_bytes * embd_params / param_count)
-        # Logits buffer for a 512-token batch plus working space, growing about 1 KiB per token of context
-        # (llama fit-params, Qwen3-VL-8B on CUDA: 445 MiB at 4K, 473 MiB at 32K, 505 MiB at 64K).
-        vocab = int(shape.get("vocabSize") or 131_072)
-        runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
+        # Working space: a loaded Granite 4.2 8B used 90 MiB at 16K, growing about 1 KiB per token of context.
+        runtime_overhead = 128 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
         # GenieX by its "Run on" setting, measured on a Snapdragon X with Granite 4.2 3B, Ministral 3 3B and Qwen3.5 2B.
@@ -779,7 +802,7 @@ def estimate_llama_fit(
         ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
         need_text = f"~{estimated_need / gib:.1f} GiB"
         # Adreno OpenCL on ARM64 shares system memory; never double-count VRAM + RAM.
-        if estimated_need <= int(ram_headroom * 0.85):
+        if estimated_need <= ram_headroom:
             tier = "comfortable"
             offload_mode = "full_gpu"
             rec_ngl = 99
@@ -845,7 +868,7 @@ def estimate_llama_fit(
         if geniex_compute == "gpu" and kv_bytes > _ADRENO_LARGEST_KV_BYTES:
             tier = "exceeds"
             label = f"{context_length} context is too long for this model on the graphics chip: choose a shorter one, or run on the NPU"
-        elif estimated_need <= int(ram_headroom * 0.85):
+        elif estimated_need <= ram_headroom:
             tier = "comfortable"
             label = f"CPU fit: fits in available RAM at {context_length} ctx (expect CPU token speeds)"
         elif estimated_need <= avail_phys_bytes:
@@ -879,7 +902,11 @@ def estimate_llama_fit(
     ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
     need_text = f"~{estimated_need / gib:.1f} GiB"
     usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else max(0, (total_vram_bytes or 0) - gib)
-    vram_budget = max(0, usable_vram - gib)  # llama serve keeps 1 GiB free when it fits a model
+    vram_budget = max(0, usable_vram - gpu_reserve_bytes(total_vram_bytes))
+    # With --no-kv-offload the conversation is kept in system RAM and only the rest needs the GPU.
+    ram_kv = kv_bytes if kv_in_ram else 0
+    gpu_kv = kv_bytes - ram_kv
+    gpu_need = estimated_need - ram_kv
 
     if usable_vram <= 0:
         return {
@@ -901,11 +928,14 @@ def estimate_llama_fit(
             },
         }
 
-    if estimated_need <= vram_budget:
+    if gpu_need <= vram_budget and ram_kv <= ram_headroom:
         return {
             "tier": "comfortable",
             "offloadMode": "full_gpu",
-            "label": f"Fits on GPU with {ctx_text} context ({need_text})",
+            "label": (
+                f"Fits on GPU, with {ctx_text} context in system RAM ({need_text}): slower than all on GPU"
+                if kv_in_ram else f"Fits on GPU with {ctx_text} context ({need_text})"
+            ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
             "recommendedContext": context_length,
@@ -913,18 +943,18 @@ def estimate_llama_fit(
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
             "memoryBreakdown": {
-                "vramBytes": estimated_need,
+                "vramBytes": gpu_need,
                 "modelVramBytes": max(0, estimated_need - kv_bytes - extra_vram),
                 "drafterVramBytes": extra_vram,
-                "kvVramBytes": kv_bytes,
-                "ramBytes": 0,
+                "kvVramBytes": gpu_kv,
+                "ramBytes": ram_kv,
                 "vramBudgetBytes": vram_budget,
                 "isMoe": moe_active,
                 "drafterBytes": extra_vram,
             },
         }
 
-    if estimated_need <= usable_vram:
+    if gpu_need <= usable_vram and ram_kv <= ram_headroom:
         return {
             "tier": "tight",
             "offloadMode": "full_gpu",
@@ -939,11 +969,11 @@ def estimate_llama_fit(
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
             "memoryBreakdown": {
-                "vramBytes": estimated_need,
+                "vramBytes": gpu_need,
                 "modelVramBytes": max(0, estimated_need - kv_bytes - extra_vram),
                 "drafterVramBytes": extra_vram,
-                "kvVramBytes": kv_bytes,
-                "ramBytes": 0,
+                "kvVramBytes": gpu_kv,
+                "ramBytes": ram_kv,
                 "vramBudgetBytes": vram_budget,
                 "isMoe": moe_active,
                 "drafterBytes": extra_vram,
@@ -952,14 +982,17 @@ def estimate_llama_fit(
 
     # MoE CPU-expert offload (--moe-cache-fit / --cpu-moe): attention, KV, and hot weights stay on GPU.
     if moe_active:
-        non_expert = max(int(weight_bytes * 0.25), min(weight_bytes, 1_500_000_000))
-        moe_vram = non_expert + kv_bytes + runtime_overhead + extra_vram
-        moe_ram = max(0, weight_bytes - non_expert)
+        non_expert = int(weight_bytes * _MOE_GPU_SHARE)
+        moe_vram = non_expert + gpu_kv + runtime_overhead + extra_vram
+        moe_ram = weight_bytes - non_expert + ram_kv
         if moe_vram <= vram_budget and moe_ram <= ram_headroom:
             return {
                 "tier": "tight",
                 "offloadMode": "partial_offload",
-                "label": f"MoE experts in system RAM ({ctx_text} context on GPU): slower than full GPU",
+                "label": (
+                    f"MoE experts in system RAM ({ctx_text} context {'in system RAM too' if kv_in_ram else 'on GPU'}): "
+                    "slower than full GPU"
+                ),
                 "estimatedNeedBytes": estimated_need,
                 "estimatedKvBytes": kv_bytes,
                 "recommendedContext": context_length,
@@ -970,7 +1003,7 @@ def estimate_llama_fit(
                     "vramBytes": moe_vram,
                     "modelVramBytes": non_expert + runtime_overhead,
                     "drafterVramBytes": extra_vram,
-                    "kvVramBytes": kv_bytes,
+                    "kvVramBytes": gpu_kv,
                     "ramBytes": moe_ram,
                     "vramBudgetBytes": vram_budget,
                     "isMoe": True,
@@ -979,23 +1012,26 @@ def estimate_llama_fit(
             }
 
     # Partial GPU offload: spill remainder to available system RAM only if system RAM can hold it.
-    spill_bytes = max(0, estimated_need - vram_budget)
+    # A layer that runs from system RAM keeps its share of the conversation there too.
+    spill_bytes = max(0, estimated_need - min(vram_budget, gpu_need))
     total_layers = layer_count or (32 if param_b <= 9 else (40 if param_b <= 15 else (64 if param_b <= 35 else 80)))
-    vram_for_weights = max(0, vram_budget - kv_bytes - runtime_overhead)
-    gpu_fraction = max(0.0, min(0.95, vram_for_weights / max(1, weight_bytes)))
+    vram_for_layers = max(0, vram_budget - runtime_overhead - extra_vram)
+    gpu_fraction = max(0.0, min(0.95, vram_for_layers / max(1, weight_bytes + gpu_kv)))
     est_layers = max(0, min(total_layers - 1, int(total_layers * gpu_fraction)))
     pct = int(round((est_layers / max(1, total_layers)) * 100))
 
-    if spill_bytes <= ram_headroom and est_layers >= 4:
-        _vram_total = min(vram_budget, estimated_need)
-        _model_vram = min(_vram_total, max(0, estimated_need - kv_bytes - extra_vram))
-        _drafter_vram = min(max(0, _vram_total - _model_vram), extra_vram)
-        _kv_vram = max(0, _vram_total - _model_vram - _drafter_vram)
+    if spill_bytes <= ram_headroom:
+        _vram_total = min(vram_budget, gpu_need)
+        _drafter_vram = min(_vram_total, extra_vram)
+        _kv_vram = min(_vram_total - _drafter_vram, int(gpu_kv * gpu_fraction))
+        _model_vram = _vram_total - _drafter_vram - _kv_vram
         return {
             "tier": "tight",
             "offloadMode": "partial_offload",
             "label": (
                 f"Partly on GPU (~{pct}% of layers at {ctx_text} context), rest in system RAM: slower than full GPU"
+                if est_layers >= 4
+                else f"Runs almost entirely from system RAM ({need_text} needed at {ctx_text} context): slow"
             ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
@@ -1018,11 +1054,7 @@ def estimate_llama_fit(
     return {
         "tier": "exceeds",
         "offloadMode": "exceeds",
-        "label": (
-            f"Too big for this PC ({need_text} needed; {usable_vram / gib:.0f} GiB GPU plus safe system RAM)"
-            if spill_bytes > ram_headroom
-            else f"Runs almost entirely from system RAM ({need_text} needed): very slow"
-        ),
+        "label": f"Too big for this PC ({need_text} needed; {usable_vram / gib:.0f} GiB GPU plus safe system RAM)",
         "estimatedNeedBytes": estimated_need,
         "estimatedKvBytes": kv_bytes,
         "recommendedContext": min(context_length, 4096),
@@ -1077,8 +1109,6 @@ _UNCOMPRESSED = frozenset({"F32", "F16", "BF16"})
 _SIMPLE_FORMATS = frozenset({"Q4_0", "Q4_1", "Q5_0", "Q5_1", "NVFP4", "MXFP4"})
 # llama.cpp removed these ("use Q4_0 with runtime repacking"), so files in them no longer load.
 _REMOVED_FORMATS_RE = re.compile(r"Q4_0_[48]_[48]", re.IGNORECASE)
-# Room for the conversation beside the model on the GPU.
-_CONVERSATION_BYTES = 2 * 1024**3
 # Less context than this runs out quickly with web pages or files in the chat.
 _USABLE_CONTEXT = 16_384
 
@@ -1089,17 +1119,17 @@ def recommended_precision(
     """The version to try first: the closest to the original that stays quick here (from JARVISv7)."""
     usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds"]
     if runtime_id == "llama-cuda" and gpu_total_bytes:
-        # 1 GiB for Windows and 1 GiB llama serve keeps free.
-        room = gpu_total_bytes - 2 * 1024**3 - _CONVERSATION_BYTES
-        on_gpu = [
-            v for v in usual
-            if v["modelBytes"] + int(v.get("projectorBytes") or 0) <= room
-            and int(v["memoryFit"].get("recommendedContext") or 0) >= min(_USABLE_CONTEXT, model_context or _USABLE_CONTEXT)
-            and v["precision"] not in _UNCOMPRESSED | _SIMPLE_FORMATS
-            and not _LOW_BITS_RE.search(v["precision"])
-        ]
-        if on_gpu:
-            return max(on_gpu, key=lambda v: v["modelBytes"])["precision"]
+        # The fit already counts the conversation, so the largest version that keeps a long one on the GPU is best.
+        for wanted in (24_576, _USABLE_CONTEXT):
+            on_gpu = [
+                v for v in usual
+                if v["memoryFit"]["tier"] == "comfortable"
+                and int(v["memoryFit"].get("recommendedContext") or 0) >= min(wanted, model_context or wanted)
+                and v["precision"] not in _UNCOMPRESSED | _SIMPLE_FORMATS
+                and not _LOW_BITS_RE.search(v["precision"])
+            ]
+            if on_gpu:
+                return max(on_gpu, key=lambda v: v["modelBytes"])["precision"]
     names = [v["precision"] for v in usual]
     order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
     if runtime_id in {"geniex", "llama-opencl"}:
@@ -1278,11 +1308,12 @@ def analyze_hf_siblings(
         usable = min(_USABLE_CONTEXT, model_context_length or _USABLE_CONTEXT)
         if is_llama:
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
-            # Rate against the whole GPU less the ~1 GiB Windows and CUDA hold (CUDA reports 11,255 of 12,287 MiB
-            # free on an RTX 3060 with a desktop open), not what a loaded model or other apps use right now.
+            # Rate against what the GPU has free without a model, not what a loaded one or other apps leave right now.
             # llama serve sets the vision projector's memory aside before it sizes the context.
             gpu_total = (nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
             need_at = (measured or {}).get(quant)
+            # llama fit-params counts scores for a whole 512-token batch; llama serve keeps only one row per reply.
+            batch_scores = 512 * 4 * int((model_shape or {}).get("vocabSize") or 0)
             is_moe = bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", repo_name, re.IGNORECASE))
             def fit_at(
                 context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes, need=need_at
@@ -1293,7 +1324,7 @@ def analyze_hf_siblings(
                     avail_phys_bytes=avail_bytes,
                     total_phys_bytes=total_bytes,
                     total_vram_bytes=gpu_total,
-                    free_vram_bytes=None,
+                    free_vram_bytes=usable_gpu_bytes(nv_gpu),
                     context_length=context,
                     model_name=repo_name,
                     quant=q,
@@ -1302,7 +1333,7 @@ def analyze_hf_siblings(
                     model_shape=model_shape,
                     # Embedding share applies to the weights only, not the vision projector.
                     param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
-                    measured_need_bytes=need(context) + projector_bytes if need else None,
+                    measured_need_bytes=need(context) - batch_scores + projector_bytes if need else None,
                     is_moe=is_moe,
                 )
 
@@ -1311,7 +1342,7 @@ def analyze_hf_siblings(
                 # as llama serve fits it.
                 largest = model_context_length or 262_144
                 mem_fit = fit_at(
-                    largest_fitting_context(largest, fit_at) or (min(MOE_SPLIT_CONTEXT, largest) if is_moe else 4096)
+                    largest_fitting_context(largest, fit_at) or split_context(largest, is_moe)
                 )
             else:
                 largest = model_context_length or 32_768
@@ -1461,9 +1492,10 @@ def inspect_hf_repo(
         gpus = (env_report or {}).get("gpus") or []
         nv = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), {})
         total_vram = nv.get("totalVramBytes")
-        gpu_text = f"this GPU's {total_vram / 1024**3:.0f} GiB" if total_vram else "this GPU"
+        gpu_text = f"the {usable_gpu_bytes(nv) / 1024**3:.1f} GiB this GPU has free" if total_vram else "this GPU's free memory"
+        reserve_text = f"{gpu_reserve_bytes(total_vram) / 1024**3:g} GiB"
         advisor_note = (
-            f"Estimates use {gpu_text}, less about 1 GiB for Windows and 1 GiB llama serve keeps free, and include "
+            f"Estimates use {gpu_text}, less the {reserve_text} llama serve keeps free, and include "
             "the model, any vision file, its context memory and working space, at the most context that keeps it fully on the GPU, "
             "up to the model's own maximum. Other apps using GPU memory leave less; llama serve sets the "
             "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
@@ -1550,12 +1582,14 @@ def recommend_hf_model(
     if not makers:
         return None
     gpus = (env_report or {}).get("gpus") or []
-    gpu_total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+    gpu = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), {})
+    gpu_total = gpu.get("totalVramBytes")
     on_gpu = runtime_id == "llama-cuda"
     if on_gpu and not gpu_total:
         return None
     # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
-    room = gpu_total - 2 * 1024**3 if on_gpu else (memory or get_memory_info())["availBytes"]
+    ram = (memory or get_memory_info())["availBytes"]
+    room = usable_gpu_bytes(gpu) - gpu_reserve_bytes(gpu_total) if on_gpu else ram
     official = [
         r for r in search_hf_gguf(family, sort="downloads", limit=_SEARCH_FETCH_LIMIT)
         if r["officialMaker"] in makers and r["parameters"] and not r["gated"] and not r["private"]
@@ -1564,7 +1598,9 @@ def recommend_hf_model(
         return None
     fitting = [
         r for r in official
-        if r["parameters"] * 0.55 <= room and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
+        # A mixture-of-experts model runs well with its experts in system RAM.
+        if r["parameters"] * 0.55 <= room + (ram if on_gpu and r["isMoe"] else 0)
+        and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
     ]
     # Leave out earlier generations and little-used ones: within a year of the newest, a tenth of the most downloads.
     newest = max((str(r["createdAt"] or "") for r in fitting), default="")
@@ -1606,13 +1642,17 @@ def recommend_hf_model(
         fit = best["memoryFit"] if best else {}
         context = int(fit.get("recommendedContext") or 0)
         enough = min(_USABLE_CONTEXT, row["contextLength"] or _USABLE_CONTEXT)
+        # Only the experts in system RAM (every layer still on the GPU) stays quick; an ordinary model split in two does not.
+        split = fit.get("offloadMode") == "partial_offload" and fit.get("recommendedGpuLayers") == 99
         if on_gpu:
-            fits = fit.get("tier") == "comfortable" and fit.get("offloadMode") == "full_gpu" and context >= enough
+            fits = (split or (fit.get("tier") == "comfortable" and fit.get("offloadMode") == "full_gpu")) and context >= enough
         else:
             fits = bool(best and best["fitsUsableContext"])
         if not fits:
             continue
         reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
+        if split:
+            reason = f"the largest current official {label} model that runs well on {place}, with part of it in system memory"
         if on_gpu:  # Elsewhere long prompts are slow however much fits, so no length is promised.
             reason += f", with room for long chats (about {round(context / 1000)}K tokens)"
         return {"model": row, "precision": best["precision"], "reason": f"{reason}."}

@@ -674,6 +674,10 @@ export function createModelUi(context) {
     profFlashAttn.value = lLlama.flashAttn || '';
     profKvK.value = lLlama.kvCacheTypeK || '';
     profKvV.value = lLlama.kvCacheTypeV || '';
+    const kvRam = document.getElementById('profKvRam');
+    kvRam.value = lLlama.noKvOffload == null ? '' : String(lLlama.noKvOffload);
+    kvRam.options[0].textContent = `Inherit (${iLlama.noKvOffload ? 'system RAM' : 'graphics card'})`;
+    document.getElementById('profKvRamField').classList.toggle('hidden', (getCurrentStatus() || {}).activeRuntime !== 'llama-cuda' && lLlama.noKvOffload == null);
     for (const [key, id] of Object.entries(SERVER_INPUTS)) {
       const input = document.getElementById(id);
       input.value = numVal(lLlama[key]);
@@ -1196,7 +1200,8 @@ export function createModelUi(context) {
             ? `GPU · ${fmtCtx(v.memoryFit?.recommendedContext)}`
             : (v.memoryFit?.memoryBreakdown?.isMoe && v.memoryFit?.tier === 'tight'
               ? `GPU + MoE RAM · ${fmtCtx(v.memoryFit?.recommendedContext)}`
-              : (v.memoryFit?.tier === 'exceeds' ? 'Too big' : (v.codingFit?.label || v.memoryFit?.tier || '')));
+              : (v.memoryFit?.offloadMode === 'partial_offload' ? `GPU + RAM, slower · ${fmtCtx(v.memoryFit?.recommendedContext)}`
+              : v.memoryFit?.tier === 'exceeds' ? 'Too big' : (v.codingFit?.label || v.memoryFit?.tier || '')));
           left.appendChild(fitPill);
 
           const right = document.createElement('span');

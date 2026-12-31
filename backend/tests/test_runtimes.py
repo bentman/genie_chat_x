@@ -174,6 +174,19 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(moe["recommendedContext"], 32768)
         self.assertIn("MoE experts", str(moe["label"]))
 
+        # Layers that spill take their share of the conversation along, so a long one leaves layers on the GPU;
+        # kept in system RAM instead, the conversation leaves the whole model on the GPU.
+        def long_chat(**kw):  # noqa: ANN003, ANN202
+            return estimate_llama_fit(
+                5 * 1024**3, runtime_id="llama-cuda", avail_phys_bytes=40 * 1024**3, total_phys_bytes=64 * 1024**3,
+                total_vram_bytes=12 * 1024**3, free_vram_bytes=11 * 1024**3, context_length=131072, layer_count=40,
+                model_shape={"kvPerToken": 163840, "fixedKvBytes": 0, "vocabSize": 100352, "embeddingParams": 0, "isMoe": 0}, **kw)
+        self.assertEqual(long_chat()["offloadMode"], "partial_offload")
+        self.assertGreater(long_chat()["recommendedGpuLayers"], 10)
+        in_ram = long_chat(kv_in_ram=True)
+        self.assertEqual((in_ram["tier"], in_ram["offloadMode"]), ("comfortable", "full_gpu"))
+        self.assertEqual(in_ram["memoryBreakdown"]["ramBytes"], in_ram["estimatedKvBytes"])
+
         # Extra drafter VRAM + q8_0 KV scaling with model_shape
         shape = {"kvPerToken": 16384, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 0, "isMoe": 0}
         f16_kv = estimate_llama_fit(
@@ -248,7 +261,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(qwen35_fit["offloadMode"], "full_gpu")
         self.assertEqual(qwen35_fit["recommendedGpuLayers"], 99)
         self.assertLess(qwen35_fit["estimatedNeedBytes"], 9.1 * 1024**3)
-        self.assertGreater(qwen35_fit["estimatedNeedBytes"], 8.4 * 1024**3)
+        self.assertGreater(qwen35_fit["estimatedNeedBytes"], 8.3 * 1024**3)
 
         # Exact GGUF metadata + q8_0 KV quantization reduces KV estimate by ~47% vs FP16
         kv_fp16 = estimate_llama_fit(
@@ -801,6 +814,15 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 3071"):
                 self.assertIn(f"\n{line}\n", preset_draft)
             self.assertNotIn("moe-cache-fit", preset_draft)
+
+            # On a card under 8 GB llama is told to keep an eighth free instead of its default 1 GiB.
+            for total, line in ((4, "fit-target = 512"), (12, None)):
+                _, preset_small, _ = adapter._build_launch_command(
+                    binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+                    gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", gpu_total_bytes=total * 1024**3,
+                )
+                self.assertEqual("fit-target" in preset_small, bool(line))
+                self.assertIn(line or "threads = 8", preset_small)
 
             # Drafter memory is set aside only for a llama.cpp that does not count it itself.
             for version, reserved in (("version: 1.2.0-dev (build 13608, commit abc)", False), ("version: 1.2.0-dev (build 13607, commit abc)", True), ("", True)):

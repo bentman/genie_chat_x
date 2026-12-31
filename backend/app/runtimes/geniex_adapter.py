@@ -328,7 +328,7 @@ class GenieXAdapter(RuntimeAdapter):
         if isinstance(profile, dict):
             llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
             ignored_llama = [
-                k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "moeMode", "moeCacheMib", "nCpuMoe", "cpuShare")
+                k for k in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "noKvOffload", "moeMode", "moeCacheMib", "nCpuMoe", "cpuShare")
                 if llama_cfg.get(k) is not None
             ]
             if ignored_llama:

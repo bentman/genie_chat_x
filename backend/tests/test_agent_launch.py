@@ -715,7 +715,7 @@ class RecipeAndCommandTests(unittest.TestCase):
         self.assertEqual(pick(60, 262144), (262144, []))
         self.assertEqual(pick(60, 200_000), (200_000, []))
         self.assertEqual(pick(60, None), (65536, []))
-        self.assertEqual(pick(24, 262144), (65536, []))
+        self.assertEqual(pick(24, 262144), (98304, []))
         self.assertEqual(pick(60, 40960), (40960, []))
         tight, warnings = pick(6, 262144)
         self.assertEqual((tight, len(warnings)), (16384, 1))

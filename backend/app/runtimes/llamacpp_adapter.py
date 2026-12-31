@@ -23,7 +23,16 @@ from app.api.models import (
     ModelActionError,
     estimate_llama_fit,
 )
-from app.api.model_catalog import _FIT_PRINT_RE, MOE_SPLIT_CONTEXT, chat_context_for_memory, largest_fitting_context
+from app.api.model_catalog import (
+    _FIT_PRINT_RE,
+    MOE_SPLIT_CONTEXT,
+    chat_context_for_memory,
+    gpu_chat_context,
+    gpu_reserve_bytes,
+    largest_fitting_context,
+    split_context,
+    usable_gpu_bytes,
+)
 from app.environment import (
     _probe_nvidia_smi,
     build_cuda_subprocess_env,
@@ -592,6 +601,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         if gpu_layers is not None and self.mode != "opencl":
             options["gpu-layers"] = gpu_layers
         options["threads"] = threads
+        reserve_mib = gpu_reserve_bytes(gpu_total_bytes) // 1024**2
+        if self.mode == "cuda" and reserve_mib < 1024:
+            options["fit-target"] = reserve_mib  # llama's default 1 GiB would push layers off a small GPU
         if explicit_cpu_moe:
             options["cpu-moe"] = "true"
         elif not explicit_moe and self._llama_sizes_moe(binary, moe_cache_fit, drafter):
@@ -612,7 +624,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     options["fit-ctx"] = target_fit_ctx
             if self.mode == "cuda" and not self._llama_fits_drafter(binary):
                 # Older builds do not count every drafter when they fit a model: set its memory aside.
-                options["fit-target"] = 1024 + drafter["memoryBytes"] // 1024**2
+                options["fit-target"] = reserve_mib + drafter["memoryBytes"] // 1024**2
             if (moe_cache_fit or explicit_moe) and "moe-cache-fit" not in options:
                 # Older builds do not count every drafter in moe-cache-fit, so size the expert cache from remaining VRAM.
                 if explicit_n_cpu_moe is None:
@@ -815,7 +827,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 avail_phys_bytes=int(mem["availBytes"]),
                 total_phys_bytes=int(mem["totalBytes"]),
                 total_vram_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-                free_vram_bytes=(nv_gpu or {}).get("freeVramBytes") if nv_gpu else None,
+                free_vram_bytes=usable_gpu_bytes(nv_gpu),
                 context_length=context,
                 model_name=str(entry.get("name") or ""),
                 quant=str(entry.get("precision") or ""),
@@ -829,10 +841,13 @@ class LlamaCppAdapter(RuntimeAdapter):
                 kv_type_v=llama_cfg.get("kvCacheTypeV"),
                 attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
                 extra_vram_bytes=extra_vram_bytes,
-                is_moe=bool(meta.get("expertCount")),
+                is_moe=is_moe,
                 slots=llama_cfg.get("parallel") or 4,
+                kv_in_ram=llama_cfg.get("noKvOffload") is True,
             )
 
+        is_moe = bool(meta.get("expertCount"))
+        native_ctx = self._flags_context(entry, 0)
         if has_prof_ctx or self.context_override:
             ctx_len = int(prof_ctx) if has_prof_ctx else int(self.context_override)
             if max_model_ctx and ctx_len > max_model_ctx:
@@ -841,6 +856,15 @@ class LlamaCppAdapter(RuntimeAdapter):
                         f"Profile contextSize ({ctx_len}) exceeded model maximum ({max_model_ctx}); clamped to {max_model_ctx}."
                     )
                 ctx_len = max_model_ctx
+        elif self.mode == "cuda" and llama_cfg.get("noKvOffload") is True:
+            # llama serve does not size a context kept in system RAM, so pick the most of the model's own that fits there.
+            ctx_len = gpu_chat_context(native_ctx, fit_at, is_moe)
+        elif (
+            self.mode == "cuda" and not model_context and not is_moe and llama_cfg.get("gpuLayers") is None
+            and fit_at(min(4096, native_ctx)).get("offloadMode") not in ("full_gpu", "unknown")
+        ):
+            # Part of the model runs from system RAM whatever the context, so do not let llama shrink it to 4K as well.
+            ctx_len = split_context(native_ctx, is_moe)
         elif model_context or self.mode == "cuda":
             # llama serve fits the model's own context to free GPU memory (its --fit default).
             ctx_len = 0
@@ -997,7 +1021,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         if think_cfg.get("reasoningBudget") is not None:
             unapplied.append("reasoningBudget")
         llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
-        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter", "moeMode", *LLAMA_SERVER_KEYS, "extraOptions"):
+        for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "noKvOffload", "drafter", "moeMode", *LLAMA_SERVER_KEYS, "extraOptions"):
             if llama_cfg.get(field) is not None:
                 unapplied.append(field)
         if not unapplied:
@@ -1056,7 +1080,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         if self.is_owned_running() and ready and self._loaded_params_key == params_key and self._loaded_params:
             ctx_len, gpu_layers, threads, param_disclosures = self._loaded_params
         else:
-            if self.mode != "cuda":
+            if self.mode != "cuda" or (prof.get("llama") or {}).get("noKvOffload") is True:
                 # The context is sized to free memory here, so the model being replaced has to give its own back first.
                 running = self.is_owned_running()
                 self.stop_owned()

@@ -19,7 +19,7 @@ PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "thi
 SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
 THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
 LLAMA_KEYS = (
-    "gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "drafter",
+    "gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "noKvOffload", "drafter",
     "moeMode", "moeCacheMib", "nCpuMoe",
     "parallel", "cacheRam", "cpuShare", "idleSleep", "extraOptions",
 )
@@ -267,6 +267,11 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                             l_clean["moeMode"] = None if mode == "auto" else mode
                         else:
                             raise ValueError("llama.moeMode must be 'auto', 'gpu', or 'cpu_experts'.")
+                        continue
+                    if lkey == "noKvOffload":
+                        if lval not in (None, True, False):
+                            raise ValueError("llama.noKvOffload must be true, false or null.")
+                        l_clean[lkey] = None if lval is None else bool(lval)
                         continue
                     if lkey in LLAMA_SERVER_KEYS:
                         _, whole, low, high = LLAMA_SERVER_KEYS[lkey]

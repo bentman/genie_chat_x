@@ -161,6 +161,7 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                 ("openbmb/MiniCPM5-2B-GGUF", {"sampling": {"temperature": 3.5}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off", "kvCacheTypeV": "q8_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"kvCacheTypeK": "q4_0"}}),
+                ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"noKvOffload": "yes"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"drafter": "org/repo/../../secret.gguf"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"geniex": {"compute": "tpu"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"geniex": {"layers": 3}}),
@@ -170,7 +171,8 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                     store.upsert_profile(key, patch_obj)
 
             saved = store.upsert_profile("org/server", {"llama": {
-                "parallel": 2, "cacheRam": 0, "cpuShare": 0.5, "idleSleep": 60, "extraOptions": "--threads-batch 8\n--no-warmup"}})
+                "parallel": 2, "cacheRam": 0, "cpuShare": 0.5, "idleSleep": 60, "extraOptions": "--threads-batch 8\n--no-warmup", "noKvOffload": True}})
+            self.assertIs(saved["effective"]["llama"]["noKvOffload"], True)
             self.assertEqual((saved["effective"]["llama"]["parallel"], saved["effective"]["llama"]["cacheRam"]), (2, 0))
             saved_moe = store.upsert_profile("org/moe", {"llama": {"moeMode": "cpu_experts", "moeCacheMib": 2048, "nCpuMoe": 16}})
             self.assertEqual(saved_moe["effective"]["llama"], {"moeMode": "cpu_experts", "moeCacheMib": 2048, "nCpuMoe": 16})
@@ -277,11 +279,16 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 8192, "llama": {"gpuLayers": 20}})[:2], (8192, 20))
             self.assertEqual(chat_launch(2.5, small, {"contextSize": 500_000})[0], 131072)
             self.assertEqual(chat_launch(2.5, small, model_context=True)[:2], (0, None))
+            # Too big for the GPU at any context: a useful one, not llama's 4K minimum. Agents still get the model's own.
+            self.assertEqual(chat_launch(14, small)[:2], (16384, None))
+            self.assertEqual(chat_launch(14, small, model_context=True)[0], 0)
+            # Kept in system RAM, the conversation is sized to what fits there.
+            self.assertEqual(chat_launch(2.5, small, {"llama": {"noKvOffload": True}})[0], 131072)
             # Chat on CPU: llama serve does not shrink the context, so the app picks the most of the model's own that fits RAM.
             adapter.mode, adapter.runtime_id = "cpu", "llama-cpu"
             self.assertEqual(chat_launch(2.5, small)[0], 131072)
             env["memory"] = {"availBytes": 6 * gib, "totalBytes": 8 * gib}
-            self.assertEqual(chat_launch(2.5, small)[0], 32768)
+            self.assertEqual(chat_launch(2.5, small)[0], 49152)
             adapter.mode, adapter.runtime_id = "cuda", "llama-cuda"
 
             # Think unsupported (LFM3-VL) disables think and discloses if requested

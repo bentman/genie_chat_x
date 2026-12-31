@@ -1682,6 +1682,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
             flashAttn: strOrNull(profFlashAttn),
             kvCacheTypeK: strOrNull(profKvK),
             kvCacheTypeV: strOrNull(profKvV),
+            noKvOffload: boolOrNull(document.getElementById('profKvRam')),
             drafter: strOrNull(document.getElementById('profDrafter')),
             moeMode: strOrNull(document.getElementById('profMoeMode')),
             moeCacheMib: numOrNull(document.getElementById('profMoeCacheMib')),

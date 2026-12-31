@@ -436,6 +436,12 @@ class ModelAdvisorTests(unittest.TestCase):
                                     total_bytes=64 * 1024**3, runtime_id="llama-cuda", repo_name="org/M-26B-A4B-GGUF", architecture="gemma4",
                                     env_report={"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]})
         self.assertEqual(split["variants"][0]["memoryFit"]["recommendedContext"], 32768)
+        # So is an ordinary model that has to run partly from system RAM.
+        dense = analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": 14 * 1024**3}], avail_bytes=40 * 1024**3,
+                                    total_bytes=64 * 1024**3, runtime_id="llama-cuda", repo_name="org/M-24B-GGUF",
+                                    env_report={"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]})
+        dense_fit = dense["variants"][0]["memoryFit"]
+        self.assertEqual((dense_fit["offloadMode"], dense_fit["recommendedContext"]), ("partial_offload", 16384))
 
         # On the CPU a model is rated at the context it loads with, not a fixed small one.
         on_cpu = analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": 2 * 1024**3}], avail_bytes=40 * 1024**3,
@@ -445,13 +451,22 @@ class ModelAdvisorTests(unittest.TestCase):
         # A model whose longest context is a tight fit can still have plenty of room at 16K; a bigger one does not.
         shared = analyze_hf_siblings(
             [{"rfilename": "M-Q4_0.gguf", "size": 2 * 1024**3}, {"rfilename": "M-Q8_0.gguf", "size": 5 * 1024**3}],
-            avail_bytes=9 * 1024**3, total_bytes=16 * 1024**3, runtime_id="geniex", model_context_length=131072,
+            avail_bytes=8 * 1024**3, total_bytes=16 * 1024**3, runtime_id="geniex", model_context_length=32768,
             model_shape={"kvPerToken": 125_000, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 1, "isMoe": 0},
         )
         self.assertEqual(
             {v["precision"]: (v["memoryFit"]["tier"], v["fitsUsableContext"]) for v in shared["variants"]},
             {"Q4_0": ("tight", True), "Q8_0": ("tight", False)},
         )
+
+        # A small card keeps an eighth free instead of llama's 1 GiB, and what is really free counts, not a flat 1 GiB for Windows.
+        def on_4gb(free_gib: float) -> dict:
+            card = {"vendor": "nvidia", "totalVramBytes": 4 * 1024**3, "freeVramBytes": int(free_gib * 1024**3)}
+            return analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": int(2.3 * 1024**3)}], avail_bytes=9 * 1024**3,
+                                       total_bytes=16 * 1024**3, runtime_id="llama-cuda", env_report={"gpus": [card]},
+                                       model_context_length=16384)["variants"][0]["memoryFit"]
+        self.assertEqual((on_4gb(3.5)["tier"], on_4gb(3.5)["memoryBreakdown"]["vramBudgetBytes"]), ("comfortable", 3 * 1024**3))
+        self.assertEqual(on_4gb(0.5)["memoryBreakdown"]["vramBudgetBytes"], int(2.5 * 1024**3))  # another model loaded
 
         # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
@@ -531,19 +546,29 @@ class ModelAdvisorTests(unittest.TestCase):
         ]
         variant = {"precision": "Q4_K_M", "recommended": True,
                    "memoryFit": {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 65536}}
-        def recommend(rows: list[dict], gib: int) -> dict:
+        def recommend(rows: list[dict], gib: int, variant: dict = variant) -> dict:
             env = {"gpus": [{"vendor": "nvidia", "totalVramBytes": gib * 1024**3}]}
             with (
                 patch("app.api.model_catalog._hf_get_json", return_value=rows),
                 patch("app.api.model_catalog.inspect_hf_repo", return_value={"variants": [variant]}),
             ):
-                return recommend_hf_model("gemma", runtime_id="llama-cuda", env_report=env)
+                return recommend_hf_model("gemma", runtime_id="llama-cuda", env_report=env,
+                                          memory={"availBytes": 40 * 1024**3, "totalBytes": 64 * 1024**3})
         best = recommend(family, 12)
         self.assertEqual((best["model"]["id"], best["model"]["hasDrafter"]), ("unsloth/gemma-4-12b-it-GGUF", True))
         self.assertIn("12 GB graphics card", best["reason"])
         nothing = recommend(family[:2], 12)
         self.assertIsNone(nothing["model"])
         self.assertIn("No current official Gemma model fits well", nothing["reason"])
+
+        # A mixture-of-experts model may keep its experts in system RAM; an ordinary model split in two is not suggested.
+        moe = repo("unsloth/gemma-4-26B-A4B-it-GGUF", "google/gemma-4-26B-A4B-it", 26, 400_000, "g-Q4_K_M.gguf")
+        def split(layers: int) -> dict:
+            return dict(variant, memoryFit={"tier": "tight", "offloadMode": "partial_offload",
+                                            "recommendedContext": 32768, "recommendedGpuLayers": layers})
+        self.assertEqual(recommend([moe], 12, split(99))["model"]["id"], "unsloth/gemma-4-26B-A4B-it-GGUF")
+        self.assertIn("system memory", recommend([moe], 12, split(99))["reason"])
+        self.assertIsNone(recommend(family[2:3], 12, split(20))["model"])
 
         # Similar sizes: a newer model goes before an older, more downloaded one. No chat length is promised off NVIDIA.
         older = dict(repo("unsloth/gemma-3-4b-GGUF", "google/gemma-3-4b", 4.0, 900_000, "g-Q4_K_M.gguf"), createdAt="2025-08-06T00:00:00.000Z")
