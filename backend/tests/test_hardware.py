@@ -119,6 +119,7 @@ class HostHardwareTests(unittest.TestCase):
 
     @unittest.skipUnless(_IS_ARM64, "Requires Windows ARM64 host")
     def test_real_arm64_llama_server_opencl(self) -> None:
+        from app.environment import _run_probe
         from app.environment_runtime import find_llama_binary, inspect_llama_binary
 
         binary = find_llama_binary()
@@ -128,6 +129,12 @@ class HostHardwareTests(unittest.TestCase):
         self.assertEqual(info["arch"], "arm64")
         if "opencl" not in (info.get("backends") or []):
             self.skipTest("Installed ARM64 llama binary does not report OpenCL backend")
+        if not info["devicesOutput"]:
+            # Some builds (13849) list devices on screen but return nothing when captured; a failed run still fails here.
+            code, out, err = _run_probe([binary, *info["serverArgs"], "--list-devices"])
+            self.assertEqual(code, 0, "llama-server --list-devices failed")
+            if not (out or err).strip():
+                self.skipTest("This llama-server returns an empty device list when its output is captured")
         self.assertTrue(info["openclDeviceVerified"])
 
 
