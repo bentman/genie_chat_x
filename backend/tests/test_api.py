@@ -423,13 +423,18 @@ class ModelAdvisorTests(unittest.TestCase):
             model_context_length=65_536,
         )
         self.assertEqual(next(v for v in cuda_long["variants"] if v["precision"] == "Q4_0")["codingFit"]["tier"], "comfortable")
-        # llama serve sizes the context without the vision projector, so its size does not change the rating.
+        # llama serve sets the vision projector's memory aside first, so a bigger one leaves less context.
         def cuda_fit(files: list[dict]) -> dict:
             res = analyze_hf_siblings(files, avail_bytes=9_000_000_000, total_bytes=16_000_000_000,
                                       runtime_id="llama-cuda", env_report={"gpus": [gpu]})
             return next(v for v in res["variants"] if v["precision"] == "Q4_0")["memoryFit"]
         big_projector = [dict(s, size=3_000_000_000) if "mmproj" in s["rfilename"] else s for s in siblings]
-        self.assertEqual(cuda_fit(big_projector)["label"], cuda_fit(siblings)["label"])
+        self.assertLess(cuda_fit(big_projector)["recommendedContext"], cuda_fit(siblings)["recommendedContext"])
+        # A mixture-of-experts model too big for the GPU is rated at the context the app loads it with.
+        split = analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": 17 * 1024**3}], avail_bytes=40 * 1024**3,
+                                    total_bytes=64 * 1024**3, runtime_id="llama-cuda", repo_name="org/M-26B-A4B-GGUF", architecture="gemma4",
+                                    env_report={"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]})
+        self.assertEqual(split["variants"][0]["memoryFit"]["recommendedContext"], 32768)
 
         # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in

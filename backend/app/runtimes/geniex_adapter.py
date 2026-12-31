@@ -357,6 +357,8 @@ class GenieXAdapter(RuntimeAdapter):
                 layer_count=meta.get("blockCount"),
                 architecture=str(meta.get("architecture") or ""),
                 head_count_kv=meta.get("headCountKv"),
+                global_head_count_kv=meta.get("globalHeadCountKv"),
+                slots=1,
                 head_dim_k=meta.get("headDimK"),
                 head_dim_v=meta.get("headDimV"),
                 attention_layers=meta.get("attentionLayers"),

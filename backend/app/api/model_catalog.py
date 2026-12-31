@@ -443,14 +443,16 @@ def _estimate_kv_cache_bytes(
     architecture: str = "",
     layer_count: int | None = None,
     head_count_kv: int | None = None,
+    global_head_count_kv: int | None = None,
     head_dim_k: int | None = None,
     head_dim_v: int | None = None,
     kv_type_k: str | None = None,
     kv_type_v: str | None = None,
     model_name: str = "",
     attention_layers: int | None = None,
+    slots: int = 4,
 ) -> int:
-    """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes."""
+    """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes; slots: 4 for llama serve, 1 for GenieX."""
     ctx = max(1024, int(context_length or 4096))
     k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
     v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
@@ -491,11 +493,11 @@ def _estimate_kv_cache_bytes(
         local_dk = min(d_k, 256) if is_gemma4 else d_k
         local_dv = min(d_v, 256) if is_gemma4 else d_v
         kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else (4 if param_b <= 5.0 else 8)
-        # llama.cpp sizes the sliding-window cache for parallel=1 at window + 512 cells (Gemma window: 1024).
-        local = kv_heads * (local_dk * k_bpe + local_dv * v_bpe) * local_layers * min(ctx, 1024 + 512)
+        # llama.cpp sizes the sliding-window cache at one window (Gemma: 1024) per slot + 512 cells.
+        local = kv_heads * (local_dk * k_bpe + local_dv * v_bpe) * local_layers * min(ctx, 1024 * slots + 512)
         if is_gemma4:
-            # Gemma 4 global layers use one 512-dim KV head (google/gemma-4-12b-it config).
-            return int(local + global_layers * 512 * (k_bpe + v_bpe) * ctx)
+            # Gemma 4 global layers have their own count of 512-dim KV heads (12B: 1, 26B-A4B: 2).
+            return int(local + global_layers * (global_head_count_kv or head_count_kv or 1) * 512 * (k_bpe + v_bpe) * ctx)
         return int(local + kv_heads * (d_k * k_bpe + d_v * v_bpe) * global_layers * ctx)
 
     if layers and isinstance(head_count_kv, int) and head_count_kv > 0:
@@ -604,6 +606,8 @@ def choose_fitting_context(
 
 
 CHAT_SMALLEST_CONTEXT = 4096
+# Context the app asks for when a mixture-of-experts model is split between the GPU and system memory.
+MOE_SPLIT_CONTEXT = 32768
 
 
 def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> int:
@@ -642,6 +646,7 @@ def estimate_llama_fit(
     architecture: str = "",
     param_billions: float | None = None,
     head_count_kv: int | None = None,
+    global_head_count_kv: int | None = None,
     head_dim_k: int | None = None,
     head_dim_v: int | None = None,
     kv_type_k: str | None = None,
@@ -652,6 +657,7 @@ def estimate_llama_fit(
     measured_need_bytes: int | None = None,
     extra_vram_bytes: int = 0,
     is_moe: bool = False,
+    slots: int = 4,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
 
@@ -688,12 +694,14 @@ def estimate_llama_fit(
             architecture=architecture,
             layer_count=layer_count,
             head_count_kv=head_count_kv,
+            global_head_count_kv=global_head_count_kv,
             head_dim_k=head_dim_k,
             head_dim_v=head_dim_v,
             kv_type_k=kv_type_k,
             kv_type_v=kv_type_v,
             model_name=model_name,
             attention_layers=attention_layers,
+            slots=slots,
         )
     weight_bytes = int(estimated_model_bytes)
     if runtime_id == "llama-cuda":
@@ -1099,6 +1107,7 @@ def _geniex_gguf_fit(
             architecture=architecture,
             param_billions=param_billions,
             model_shape=model_shape,
+            slots=1,
         )
 
     context = chat_context_for_memory(model_context_length or 8192, fit_at)
@@ -1196,13 +1205,12 @@ def analyze_hf_siblings(
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
             # Rate against the whole GPU less the ~1 GiB Windows and CUDA hold (CUDA reports 11,255 of 12,287 MiB
             # free on an RTX 3060 with a desktop open), not what a loaded model or other apps use right now.
-            # The vision projector is left out: llama serve's fit sizes the context without it, then loads it
-            # into the 1 GiB it keeps free.
+            # llama serve sets the vision projector's memory aside before it sizes the context.
             gpu_total = (nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
-            weights = model_bytes if runtime_id == "llama-cuda" else total_download_bytes
             need_at = (measured or {}).get(quant)
+            is_moe = bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", repo_name, re.IGNORECASE))
             def fit_at(
-                context: int, size: int = weights, q: str = quant, mb: int = model_bytes, need=need_at
+                context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes, need=need_at
             ) -> dict[str, object]:
                 return estimate_llama_fit(
                     size,
@@ -1219,15 +1227,17 @@ def analyze_hf_siblings(
                     model_shape=model_shape,
                     # Embedding share applies to the weights only, not the vision projector.
                     param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
-                    measured_need_bytes=need(context) if need else None,
-                    is_moe=bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", repo_name, re.IGNORECASE)),
+                    measured_need_bytes=need(context) + projector_bytes if need else None,
+                    is_moe=is_moe,
                 )
 
             if runtime_id == "llama-cuda":
                 # Rate at the largest context that keeps the model on the GPU, up to the model's own maximum,
                 # as llama serve fits it.
                 largest = model_context_length or 262_144
-                mem_fit = fit_at(largest_fitting_context(largest, fit_at) or 4096)
+                mem_fit = fit_at(
+                    largest_fitting_context(largest, fit_at) or (min(MOE_SPLIT_CONTEXT, largest) if is_moe else 4096)
+                )
             elif runtime_id == "llama-opencl":
                 largest = model_context_length or 32_768
                 mem_fit = fit_at(chat_context_for_memory(largest, fit_at))
@@ -1357,8 +1367,8 @@ def inspect_hf_repo(
         gpu_text = f"this GPU's {total_vram / 1024**3:.0f} GiB" if total_vram else "this GPU"
         advisor_note = (
             f"Estimates use {gpu_text}, less about 1 GiB for Windows and 1 GiB llama serve keeps free, and include "
-            "the model, its context memory and working space, at the most context that keeps it fully on the GPU, "
-            "up to the model's own maximum. A vision projector loads into llama serve's free 1 GiB. Other apps using GPU memory leave less; llama serve sets the "
+            "the model, any vision file, its context memory and working space, at the most context that keeps it fully on the GPU, "
+            "up to the model's own maximum. Other apps using GPU memory leave less; llama serve sets the "
             "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
         )
     elif runtime_id == "llama-opencl":

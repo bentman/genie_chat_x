@@ -28,7 +28,7 @@ from app.api.chat import (
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
 from app.api.launch import LaunchHelper, launch_commands
-from app.api.model_catalog import chat_context_for_memory, estimate_llama_fit
+from app.api.model_catalog import MOE_SPLIT_CONTEXT, chat_context_for_memory, estimate_llama_fit
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -399,6 +399,8 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 layer_count=gguf.get("blockCount"),
                                 architecture=str(gguf.get("architecture") or ""),
                                 head_count_kv=gguf.get("headCountKv"),
+                                global_head_count_kv=gguf.get("globalHeadCountKv"),
+                                slots=1 if active.runtime_id == "geniex" else 4,
                                 head_dim_k=gguf.get("headDimK"),
                                 head_dim_v=gguf.get("headDimV"),
                                 kv_type_k=llama_cfg.get("kvCacheTypeK"),
@@ -409,6 +411,8 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             )
 
                         auto_ctx = chat_context_for_memory(native_ctx, _fit_at)
+                        if fit_rt == "llama-cuda" and gguf.get("expertCount") and _fit_at(auto_ctx).get("offloadMode") != "full_gpu":
+                            auto_ctx = min(MOE_SPLIT_CONTEXT, native_ctx)
                         target_ctx = override_ctx if isinstance(override_ctx, int) and override_ctx > 0 else auto_ctx
                         fit = _fit_at(target_ctx)
                         fit["autoContext"] = auto_ctx

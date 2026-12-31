@@ -130,6 +130,8 @@ class ModelServer:
                 layer_count=meta.get("blockCount"),
                 architecture=str(meta.get("architecture") or ""),
                 head_count_kv=meta.get("headCountKv"),
+                global_head_count_kv=meta.get("globalHeadCountKv"),
+                slots=1 if self.is_geniex else 4,
                 head_dim_k=meta.get("headDimK"),
                 head_dim_v=meta.get("headDimV"),
                 kv_type_k=llama.get("kvCacheTypeK"),

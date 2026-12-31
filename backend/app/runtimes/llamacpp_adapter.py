@@ -23,7 +23,7 @@ from app.api.models import (
     ModelActionError,
     estimate_llama_fit,
 )
-from app.api.model_catalog import _FIT_PRINT_RE, chat_context_for_memory, largest_fitting_context
+from app.api.model_catalog import _FIT_PRINT_RE, MOE_SPLIT_CONTEXT, chat_context_for_memory, largest_fitting_context
 from app.environment import (
     _probe_nvidia_smi,
     build_cuda_subprocess_env,
@@ -593,7 +593,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             options["moe-cache-fit"] = "true"
             if not ctx_len:
                 # moe-cache-fit gives up when the model's whole context does not fit, which leaves llama's 4K minimum.
-                options["ctx-size"] = min(32768, self._flags_context(entry, 0))
+                options["ctx-size"] = min(MOE_SPLIT_CONTEXT, self._flags_context(entry, 0))
         if drafter:
             options["spec-type"] = drafter["specType"]
             options["spec-draft-n-max"] = drafter["draftMax"]
@@ -817,6 +817,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
                 architecture=str(meta.get("architecture") or ""),
                 head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
+                global_head_count_kv=meta.get("globalHeadCountKv"),
                 head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
                 head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
                 kv_type_k=llama_cfg.get("kvCacheTypeK"),
@@ -913,6 +914,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     layer_count=meta.get("blockCount") if isinstance(meta.get("blockCount"), int) else None,
                     architecture=str(meta.get("architecture") or ""),
                     head_count_kv=meta.get("headCountKv") if isinstance(meta.get("headCountKv"), int) else None,
+                    global_head_count_kv=meta.get("globalHeadCountKv"),
                     head_dim_k=meta.get("headDimK") if isinstance(meta.get("headDimK"), int) else None,
                     head_dim_v=meta.get("headDimV") if isinstance(meta.get("headDimV"), int) else None,
                     kv_type_k=llama_cfg.get("kvCacheTypeK"),
@@ -1004,7 +1006,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         model: str,
         *,
         env_report: dict[str, Any] | None = None,
-        wait_seconds: float = 60.0,
+        wait_seconds: float = 300.0,
         profile: dict[str, Any] | None = None,
         model_context: bool = False,
     ) -> dict[str, Any]:
@@ -1132,11 +1134,6 @@ class LlamaCppAdapter(RuntimeAdapter):
                 else:
                     failed_note = "The drafter could not be loaded, so replies run without it."
                     continue
-            except TimeoutError:
-                if attempt is None:
-                    raise
-                failed_note = "The drafter could not be loaded, so replies run without it."
-                continue
             self._loaded_params_key = params_key
             self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
             self._loaded_model = model

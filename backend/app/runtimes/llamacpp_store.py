@@ -209,6 +209,7 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                 attention = [v for v in val if v > 0]
                 if attention:
                     out["headCountKv"] = max(attention)
+                    out["globalHeadCountKv"] = min(attention)  # Gemma 4: its full-context layers have fewer
                     out["attentionLayers"] = len(attention)
             elif isinstance(val, int) and val > 0:
                 out[field] = val

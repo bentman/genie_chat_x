@@ -868,6 +868,15 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False])
             self.assertIsNone(loaded["drafter"])
             self.assertIn("could not be loaded", loaded["disclosures"][-1])
+            # Running out of time says nothing about the drafter: no second load without it.
+            with (
+                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
+                patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
+                patch.object(adapter, "_launch", side_effect=TimeoutError("slow")) as launch,
+                self.assertRaises(TimeoutError),
+            ):
+                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertEqual(launch.call_count, 1)
             adapter.stop_owned()
 
             # Downloading a drafter from a newer revision must not take the model's revision away.
@@ -1056,6 +1065,19 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             hybrid_kv = estimate_llama_fit(4 * 1024**3, attention_layers=4, **fit_args)["estimatedKvBytes"]
             self.assertEqual(hybrid_kv * 42, dense_kv * 4)  # only the 4 attention layers hold a KV cache
             self.assertEqual(hybrid_kv, 2 * 1024**3)  # 4 layers x 8 heads x 128 x (K+V) x f16 x 131072
+
+            # Gemma 4 lists fewer KV heads on its full-context layers.
+            gemma_heads = struct.pack("<IQ30i", 5, 30, *([8, 8, 8, 8, 8, 2] * 5))
+            gemma = read_gguf_metadata(_gguf("gemma.gguf", "gemma4", ("gemma4.attention.head_count_kv", 9, gemma_heads)))
+            self.assertEqual((gemma["headCountKv"], gemma["globalHeadCountKv"]), (8, 2))
+            # Gemma 4 26B-A4B at 8K: llama serve reports 160 + 900 MiB for its 4 slots; GenieX serves one.
+            for slots, mib in ((4, 1060), (1, 460)):
+                gemma_kv = estimate_llama_fit(
+                    17 * 1024**3, **{**fit_args, "context_length": 8192, "layer_count": 30, "architecture": "gemma4",
+                                     "head_dim_k": 512, "head_dim_v": 512},
+                    global_head_count_kv=2, slots=slots,
+                )["estimatedKvBytes"]
+                self.assertEqual(gemma_kv, mib * 1024**2)
 
             # Exact shapes from published config.json values, sized by llama.cpp's rules.
             dense = model_shape_from_config({"num_hidden_layers": 40, "hidden_size": 4096, "vocab_size": 100352,
