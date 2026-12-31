@@ -350,6 +350,9 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         if str(item.get("type") or "llm").strip().lower() in {"llm", "vlm"}
                     ]
                     is_llama = hasattr(active, "_probe_live_context")
+                    if is_llama and not active.is_owned_running():  # type: ignore[attr-defined]
+                        # With a model loaded, keep the reading from before it loaded: its memory is freed when switching.
+                        active.refresh_free_memory(services.environment)  # type: ignore[attr-defined]
                     live_ctx = active._probe_live_context() if is_llama else None  # type: ignore[attr-defined]
                     ctx_kw = {"live_ctx": live_ctx, "probe_live": False} if is_llama else {}
                     def _fit_for(
@@ -373,8 +376,6 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         eff = resolved_profile if isinstance(resolved_profile, dict) else {}
                         llama_cfg = eff.get("llama") if isinstance(eff.get("llama"), dict) else {}
                         override_ctx = eff.get("contextSize")
-                        kv_k = llama_cfg.get("kvCacheTypeK") or "q8_0"
-                        kv_v = llama_cfg.get("kvCacheTypeV") or "q8_0"
                         drafter_bytes = 0
                         if active.runtime_id != "geniex" and hasattr(active, "hf_cache_dir"):
                             d_choice, _ = drafters.selected(
@@ -395,13 +396,13 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 context_length=ctx_len,
                                 model_name=model_name,
                                 quant=quant,
-                                layer_count=gguf.get("layerCount"),
+                                layer_count=gguf.get("blockCount"),
                                 architecture=str(gguf.get("architecture") or ""),
                                 head_count_kv=gguf.get("headCountKv"),
                                 head_dim_k=gguf.get("headDimK"),
                                 head_dim_v=gguf.get("headDimV"),
-                                kv_type_k=kv_k,
-                                kv_type_v=kv_v,
+                                kv_type_k=llama_cfg.get("kvCacheTypeK"),
+                                kv_type_v=llama_cfg.get("kvCacheTypeV"),
                                 attention_layers=gguf.get("attentionLayers"),
                                 extra_vram_bytes=drafter_bytes,
                                 is_moe=bool(int(gguf.get("expertCount") or 0) > 0),

@@ -783,6 +783,27 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 self.assertIn(f"\n{line}\n", preset_draft)
             self.assertNotIn("moe-cache-fit", preset_draft)
 
+            # Drafter memory is set aside only for a llama.cpp that does not count it itself.
+            for version, reserved in (("version: 1.2.0-dev (build 13608, commit abc)", False), ("version: 1.2.0-dev (build 13607, commit abc)", True), ("", True)):
+                adapter._fits_drafter = None
+                with patch(
+                    "app.runtimes.llamacpp_adapter.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=version, stderr=""),
+                ):
+                    _, preset_fit, _ = adapter._build_launch_command(
+                        binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+                        gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", drafter=drafter,
+                    )
+                self.assertEqual("\nfit-target = " in preset_fit, reserved, version)
+                # The same builds size a big mixture-of-experts model beside its drafter themselves.
+                _, preset_moe_fit, _ = adapter._build_launch_command(
+                    binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+                    gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", moe_cache_fit=True,
+                    drafter=drafter, gpu_total_bytes=12 * 1024**3,
+                )
+                self.assertEqual("moe-cache-fit = true" in preset_moe_fit, not reserved, version)
+                self.assertEqual("cpu-moe = true" in preset_moe_fit, reserved, version)
+
             _, preset_draft_measured, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
                 gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
@@ -808,6 +829,30 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             tight_entry = {**entry, "sizeBytes": int(5.2 * 1024**3), "ggufMeta": {"contextLength": 65536, "blockCount": 32, "architecture": "qwen35", "headCountKv": 4, "headDimK": 256, "headDimV": 256}}
             fitted = adapter._drafter_fit_ctx(tight_entry, tight_env, None, drafter)
             self.assertLess(fitted, 32768)
+
+            # Free memory is read again before a load, once the model that just stopped has released its own.
+            gib = 1024**3
+            readings = [([{"index": 0, "freeVramBytes": free * gib}], None) for free in (2, 8, 11, 11)]
+            live_env = {"memory": {"availBytes": gib, "totalBytes": 64 * gib}, "gpus": [{"index": 0, "vendor": "nvidia", "freeVramBytes": gib}]}
+            with (
+                patch("app.runtimes.llamacpp_adapter._probe_nvidia_smi", side_effect=readings),
+                patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
+                patch("app.runtimes.llamacpp_adapter.time.sleep"),
+            ):
+                adapter.refresh_free_memory(live_env, settle=True)
+            self.assertEqual((live_env["memory"]["availBytes"], live_env["gpus"][0]["freeVramBytes"]), (40 * gib, 11 * gib))
+
+            # On CPU the context is sized to that new reading, not to the one from when the app started.
+            cpu_adapter = LlamaCppAdapter(mode="cpu", gguf_store=store, hf_cache_dir=cache_dir, binary_path=str(q8_file))
+            cpu_env = {"memory": {"availBytes": gib // 8, "totalBytes": 64 * gib}, "gpus": []}
+            with (
+                patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
+                patch.object(cpu_adapter, "_probe_health", return_value=(False, False, [])),
+                patch.object(cpu_adapter, "_probe_cli_flags"),
+                patch.object(cpu_adapter, "_launch", return_value=8192) as cpu_launch,
+            ):
+                cpu_adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", env_report=cpu_env, profile={"llama": {"drafter": "off"}})
+            self.assertEqual(cpu_launch.call_args.kwargs["ctx_len"], 8192)
 
             # A drafter that fails to load is dropped and the model is loaded without it.
             adapter.binary_path = str(q8_file)
@@ -1117,6 +1162,17 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                     self.assertEqual(json.loads(resp.read()), {"supported": True, "drafters": []})
                 with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/server/log", headers=headers)) as resp:
                     self.assertEqual(json.loads(resp.read()), {"lines": []})
+
+                # The installed list sizes the conversation as it is served: every layer, f16 unless the profile says otherwise.
+                meta = {"architecture": "llama", "blockCount": 40, "headCountKv": 8, "headDimK": 128, "headDimV": 128, "contextLength": 8192}
+                listed = {
+                    "name": "org/Sample-8B-GGUF", "type": "llm", "runtime": "llama.cpp", "precisions": ["Q4_K_M"], "sizeBytes": 2 * 1024**3,
+                    "variants": {"Q4_K_M": {"id": "org/Sample-8B-GGUF:Q4_K_M", "sizeBytes": 2 * 1024**3, "ggufMeta": meta}},
+                }
+                with patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]):
+                    with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp:
+                        fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
+                self.assertEqual(fit["estimatedKvBytes"], 40 * 8 * (128 + 128) * 2 * fit["recommendedContext"])
 
                 # 2. Client disconnect cancels upstream streaming cleanly
                 slow_req = urllib.request.Request(
