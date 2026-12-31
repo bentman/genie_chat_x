@@ -167,6 +167,8 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                         key.endswith(".block_count")
                         or key.endswith(".nextn_predict_layers")
                         or key.endswith(".attention.head_count_kv")
+                        or key.endswith(".attention.head_count")
+                        or key.endswith(".embedding_length")
                         or key.endswith(".attention.key_length")
                         or key.endswith(".attention.value_length")
                         or key.endswith(".context_length")
@@ -213,6 +215,9 @@ def read_gguf_metadata(path: str | Path) -> dict[str, Any]:
                     out["attentionLayers"] = len(attention)
             elif isinstance(val, int) and val > 0:
                 out[field] = val
+        width, heads = raw_meta.get(f"{arch}.embedding_length"), raw_meta.get(f"{arch}.attention.head_count")
+        if "headDimK" not in out and isinstance(width, int) and isinstance(heads, int) and heads > 0:
+            out["headDimK"] = width // heads  # llama.cpp's own default
         pooling_val = raw_meta.get(f"{arch}.pooling_type")
         if isinstance(pooling_val, int):
             out["poolingType"] = pooling_val

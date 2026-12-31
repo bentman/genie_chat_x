@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import urllib.error
@@ -12,7 +13,7 @@ from typing import Any
 from app.api import drafters
 from app.api.chat import DEFAULT_PROMPT_CHAR_BUDGET
 from app.api.geniex import DEFAULT_KEEPALIVE_SECONDS, GenieXManager, find_geniex_binary, get_memory_info
-from app.api.model_catalog import chat_context_for_memory, estimate_llama_fit
+from app.api.model_catalog import GENIEX_SHARED_EMBEDDING_BYTES, chat_context_for_memory, estimate_llama_fit
 from app.api.models import ModelActionError
 from app.api.models import list_installed_models as geniex_list_installed_models
 from app.api.models import remove_model_variant as geniex_remove_model_variant
@@ -38,15 +39,29 @@ UNREPORTED_GGUF_CONTEXT = 8192  # used when a GGUF does not say how much context
 def geniex_projector_bytes(name: str) -> int:
     """Size of the vision projector GenieX loads with a model; 0 for text-only models."""
     data_dir = Path(os.environ.get("GENIEX_DATADIR") or Path.home() / ".cache" / "geniex")
-    sizes = [f.stat().st_size for f in (data_dir / "models" / name).glob("*.gguf") if f.name.lower().startswith("mmproj")]
+    sizes = [f.stat().st_size for f in (data_dir / "models" / name).glob("*.gguf") if "mmproj" in f.name.lower()]
     return max(sizes, default=0)
 
 
 def geniex_gguf_file(name: str, precision: str) -> Path | None:
     """The GGUF weights GenieX keeps for one installed model and precision."""
     data_dir = Path(os.environ.get("GENIEX_DATADIR") or Path.home() / ".cache" / "geniex")
-    files = [f for f in sorted((data_dir / "models" / name).glob("*.gguf")) if not f.name.lower().startswith("mmproj")]
+    files = [f for f in sorted((data_dir / "models" / name).glob("*.gguf")) if "mmproj" not in f.name.lower()]
     return next((f for f in files if precision.lower() in f.name.lower()), None)
+
+
+@functools.lru_cache(maxsize=64)
+def _shares_embedding(path: Path, size: int, mtime_ns: int) -> bool:
+    """True when a GGUF has no output layer of its own, so the input embedding is used twice."""
+    with path.open("rb") as fh:  # the list of tensors comes right after the metadata
+        return b"\x0d\0\0\0\0\0\0\0output.weight" not in fh.read(64 * 1024**2)
+
+
+def geniex_load_bytes(path: Path, name: str, model_type: str) -> int:
+    """Memory GenieX needs for a model's weights, and for its vision projector if it runs the model with vision."""
+    st = path.stat()
+    size = st.st_size + (GENIEX_SHARED_EMBEDDING_BYTES if _shares_embedding(path, st.st_size, st.st_mtime_ns) else 0)
+    return size + (geniex_projector_bytes(name) if model_type.lower() != "llm" else 0)
 
 
 def _parse_swagger_yaml_samplers(yaml_text: str) -> tuple[str, ...]:
@@ -350,7 +365,7 @@ class GenieXAdapter(RuntimeAdapter):
         if not path or not model_max:
             return UNREPORTED_GGUF_CONTEXT
         # GenieX loads a vision model's projector, and any drafter, with the weights.
-        size = path.stat().st_size + geniex_projector_bytes(str(entry.get("name") or model))
+        size = geniex_load_bytes(path, str(entry.get("name") or model), str(entry.get("type") or ""))
         drafter, _ = self._select_drafter(model, profile, True)
         size += drafter["memoryBytes"] if drafter else 0
         memory = get_memory_info()
@@ -372,6 +387,7 @@ class GenieXAdapter(RuntimeAdapter):
                 head_dim_k=meta.get("headDimK"),
                 head_dim_v=meta.get("headDimV"),
                 attention_layers=meta.get("attentionLayers"),
+                geniex_compute=((profile or {}).get("geniex") or {}).get("compute"),
             )
 
         return chat_context_for_memory(int(model_max), fit_at)
@@ -391,7 +407,12 @@ class GenieXAdapter(RuntimeAdapter):
             for prec in item.get("precisions") or []:
                 path = geniex_gguf_file(str(item["name"]), str(prec))
                 if path is not None:
-                    variants[prec] = {"id": f"{item['name']}:{prec}", "sizeBytes": path.stat().st_size}
+                    variants[prec] = {
+                        "id": f"{item['name']}:{prec}",
+                        "sizeBytes": path.stat().st_size,
+                        "loadBytes": geniex_load_bytes(path, str(item["name"]), str(item.get("type") or "")),
+                        "ggufMeta": read_gguf_metadata(path),
+                    }
             if variants:
                 item["variants"] = variants
         return models

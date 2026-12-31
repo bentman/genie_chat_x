@@ -407,6 +407,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 kv_type_k=llama_cfg.get("kvCacheTypeK"),
                                 kv_type_v=llama_cfg.get("kvCacheTypeV"),
                                 attention_layers=gguf.get("attentionLayers"),
+                                geniex_compute=(eff.get("geniex") or {}).get("compute") if active.runtime_id == "geniex" else None,
                                 extra_vram_bytes=drafter_bytes,
                                 is_moe=bool(int(gguf.get("expertCount") or 0) > 0),
                             )
@@ -436,12 +437,14 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         )
                         variants = item.get("variants")
                         first_gguf = {}
+                        first_load = None
                         if isinstance(variants, dict) and variants:
                             first_v = next(iter(variants.values()))
                             if isinstance(first_v, dict):
                                 first_gguf = first_v.get("ggufMeta") or {}
+                                first_load = first_v.get("loadBytes")
                         item["memoryFit"] = _fit_for(
-                            item.get("sizeBytes"),
+                            first_load or item.get("sizeBytes"),
                             item.get("ggufMeta") or first_gguf,
                             str(item.get("name") or ""),
                             str((item.get("precisions") or [""])[0]),
@@ -462,7 +465,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                     **ctx_kw,
                                 )
                                 vmeta["memoryFit"] = _fit_for(
-                                    vmeta.get("sizeBytes") or item.get("sizeBytes"),
+                                    vmeta.get("loadBytes") or vmeta.get("sizeBytes") or item.get("sizeBytes"),
                                     vmeta.get("ggufMeta") or {},
                                     str(item.get("name") or ""),
                                     str(prec),

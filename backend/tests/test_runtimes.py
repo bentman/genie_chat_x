@@ -1054,6 +1054,11 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + body)
                 return path
 
+            # Without a head size, it is the model's width shared between its heads (Granite 4.2 3B: 2560 / 40).
+            u32 = lambda value: struct.pack("<I", value)
+            granite = _gguf("granite.gguf", "granite", ("granite.embedding_length", 4, u32(2560)), ("granite.attention.head_count", 4, u32(40)))
+            self.assertEqual(read_gguf_metadata(granite)["headDimK"], 64)
+
             size_9b = ("general.size_label", 8, _s("9B"))
             mtp_layers = ("qwen35.nextn_predict_layers", 4, struct.pack("<I", 1))
             for drafter in (

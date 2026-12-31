@@ -599,7 +599,7 @@ def model_shape_from_config(cfg: dict[str, object], *, slots: int = 4, ubatch: i
         "isMoe": int(any(int(c.get(k) or 0) > 1 for k in ("num_local_experts", "num_experts", "n_routed_experts"))),
     }
 
-def fetch_model_shape(repo_id: str, card_data: object) -> dict[str, int] | None:
+def fetch_model_shape(repo_id: str, card_data: object, *, slots: int = 4) -> dict[str, int] | None:
     """Shape of a GGUF repo's base model from its published config.json; None when it cannot be read."""
     bases = (card_data or {}).get("base_model") if isinstance(card_data, dict) else None
     candidates = [bases] if isinstance(bases, str) else [b for b in (bases or []) if isinstance(b, str)]
@@ -609,7 +609,7 @@ def fetch_model_shape(repo_id: str, card_data: object) -> dict[str, int] | None:
             cfg = _hf_get_json(f"https://huggingface.co/{urllib.parse.quote(base, safe='/')}/resolve/main/config.json")
         except ModelActionError:
             continue
-        shape = model_shape_from_config(cfg) if isinstance(cfg, dict) else None
+        shape = model_shape_from_config(cfg, slots=slots) if isinstance(cfg, dict) else None
         if shape:
             return shape
     return None
@@ -698,6 +698,7 @@ def estimate_llama_fit(
     extra_vram_bytes: int = 0,
     is_moe: bool = False,
     slots: int = 4,
+    geniex_compute: str | None = None,
 ) -> dict[str, object]:
     """Estimate VRAM + KV-cache + CPU/RAM offload fit for llama.cpp CUDA or CPU.
 
@@ -755,6 +756,11 @@ def estimate_llama_fit(
         runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
+        # GenieX's other "Run on" choices work in more memory (Granite 4.2 3B on a Snapdragon X, 4K to 32K context).
+        if geniex_compute == "gpu":
+            runtime_overhead = 288 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 96 * 1024
+        elif geniex_compute == "cpu":
+            runtime_overhead = 1843 * 1024 * 1024
     extra_vram = max(0, int(extra_vram_bytes or 0))
     moe_active = bool(is_moe or shape.get("isMoe"))
     # llama's own figure for a downloaded model replaces the estimate.
@@ -1131,6 +1137,11 @@ def _coding_fit(
     return {"tier": "exceeds", "label": "Too large for 32K+"}
 
 
+# On the NPU a model whose output layer shares its input embedding takes this much more than its file: GenieX 0.14 on a
+# Snapdragon X measured 0.49 GiB for both Ministral 3 3B Q5_K_M and Qwen3.5 2B Q4_K_M, and nothing for Granite 4.2 3B.
+GENIEX_SHARED_EMBEDDING_BYTES = 512 * 1024**2
+
+
 def _geniex_gguf_fit(
     load_bytes: int,
     avail_bytes: int,
@@ -1143,6 +1154,9 @@ def _geniex_gguf_fit(
     model_shape: dict[str, int] | None,
 ) -> dict[str, object]:
     """The context GenieX chat will pick for a GGUF: the most of the model's own that fits free memory."""
+    if model_shape and not model_shape["embeddingParams"]:
+        load_bytes += GENIEX_SHARED_EMBEDDING_BYTES
+
     def fit_at(context: int) -> dict[str, object]:
         # The NPU, GPU and CPU share system memory, so llama.cpp's CPU sizing applies.
         return estimate_llama_fit(
@@ -1250,6 +1264,7 @@ def analyze_hf_siblings(
         quant = str(entry["precision"])
         model_bytes = int(entry["modelBytes"])
         total_download_bytes = model_bytes + projector_bytes
+        usable = min(_USABLE_CONTEXT, model_context_length or _USABLE_CONTEXT)
         if is_llama:
             compat = _classify_llama_gguf_compatibility(quant, runtime_id)
             # Rate against the whole GPU less the ~1 GiB Windows and CUDA hold (CUDA reports 11,255 of 12,287 MiB
@@ -1291,6 +1306,7 @@ def analyze_hf_siblings(
                 largest = model_context_length or 32_768
                 mem_fit = fit_at(chat_context_for_memory(largest, fit_at))
             coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
+            usable_fit = fit_at(usable)
         else:
             compat = _classify_gguf_compatibility(quant)
             # GenieX loads a vision model's projector with the weights.
@@ -1307,6 +1323,10 @@ def analyze_hf_siblings(
                     param_billions, model_shape,
                 ),
             )
+            usable_fit = _geniex_gguf_fit(
+                total_download_bytes, avail_bytes, total_bytes, usable, repo_name, quant, architecture,
+                param_billions, model_shape,
+            )
 
         variants.append(
             {
@@ -1321,6 +1341,8 @@ def analyze_hf_siblings(
                 "compatibility": compat,
                 "memoryFit": mem_fit,
                 "codingFit": coding_fit,
+                # Even if the longest context that fits is a tight one, a usable context may fit with room to spare.
+                "fitsUsableContext": usable_fit["tier"] == "comfortable" and usable_fit["recommendedContext"] == usable,
                 "measured": bool(measured and quant in measured),
             }
         )
@@ -1401,7 +1423,7 @@ def inspect_hf_repo(
     gguf_total = gguf_info.get("total")
     param_b = (float(gguf_total) / 1_000_000_000) if isinstance(gguf_total, (int, float)) and gguf_total > 0 else None
     # The base model's published config gives the exact KV cache size (one more request to Hugging Face).
-    model_shape = fetch_model_shape(clean_repo, data.get("cardData")) if runtime_id == "llama-cuda" else None
+    model_shape = fetch_model_shape(clean_repo, data.get("cardData"), slots=1 if runtime_id == "geniex" else 4)
     gguf_ctx = gguf_info.get("context_length")
     mem = memory or get_memory_info()
     measured = (
@@ -1573,7 +1595,11 @@ def recommend_hf_model(
         fit = best["memoryFit"] if best else {}
         context = int(fit.get("recommendedContext") or 0)
         enough = min(_USABLE_CONTEXT, row["contextLength"] or _USABLE_CONTEXT)
-        if fit.get("tier") != "comfortable" or context < enough or (on_gpu and fit.get("offloadMode") != "full_gpu"):
+        if on_gpu:
+            fits = fit.get("tier") == "comfortable" and fit.get("offloadMode") == "full_gpu" and context >= enough
+        else:
+            fits = bool(best and best["fitsUsableContext"])
+        if not fits:
             continue
         reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
         if on_gpu:  # Elsewhere long prompts are slow however much fits, so no length is promised.

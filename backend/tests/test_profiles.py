@@ -27,7 +27,7 @@ from app.runtimes import (
     match_builtin_preset,
 )
 from app.api.model_catalog import estimate_llama_fit
-from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS, _parse_swagger_yaml_samplers
+from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS, _parse_swagger_yaml_samplers, geniex_load_bytes
 from app.server import create_http_server, create_services
 
 
@@ -355,7 +355,8 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"GENIEX_DATADIR": tmp}):
             folder = Path(tmp) / "models" / "org" / "M-GGUF"
             folder.mkdir(parents=True)
-            (folder / "M-Q4_0.gguf").write_bytes(b"0" * 1024)
+            own_output = b"\x0d\0\0\0\0\0\0\0output.weight"
+            (folder / "M-Q4_0.gguf").write_bytes(own_output.ljust(1024, b"0"))
             gx_fit = GenieXAdapter(hf_cache_dir=Path(tmp) / "hf")
             meta = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
             with (
@@ -366,10 +367,23 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 gx_fit.prepare_model("org/M-GGUF:Q4_0")
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0"), 131072)
                 # A vision model's projector is loaded with it and counts toward the memory used.
-                (folder / "mmproj-M-f16.gguf").write_bytes(b"0" * 2048)
+                (folder / "M-F16-mmproj.gguf").write_bytes(b"0" * 2048)
                 with patch("app.runtimes.geniex_adapter.estimate_llama_fit", wraps=estimate_llama_fit) as fit:
                     gx_fit._fit_context("org/M-GGUF:Q4_0")
                 self.assertEqual(fit.call_args.args[0], 1024 + 2048)
+                # GenieX leaves the projector out for a model it runs as text only.
+                self.assertEqual(geniex_load_bytes(folder / "M-Q4_0.gguf", "org/M-GGUF", "llm"), 1024)
+                # A model without an output layer of its own takes more than its file on the NPU.
+                (folder / "M-Q8_0.gguf").write_bytes(b"0" * 1024)
+                self.assertEqual(geniex_load_bytes(folder / "M-Q8_0.gguf", "org/M-GGUF", "llm"), 1024 + 512 * 1024**2)
+                # Running on the GPU or CPU instead needs more working space.
+                need = {
+                    unit: estimate_llama_fit(1024, runtime_id="llama-cpu", avail_phys_bytes=1, total_phys_bytes=1,
+                                             context_length=16384, geniex_compute=unit)["estimatedNeedBytes"]
+                    for unit in ("npu", "gpu", "cpu")
+                }
+                self.assertGreater(need["gpu"], need["npu"])
+                self.assertGreater(need["cpu"], need["npu"])
                 # So does a drafter: its file plus working space.
                 drafter = Path(tmp) / "hf" / "models--org--M-MTP-GGUF" / "snapshots" / "a" / "M-MTP-Q8_0.gguf"
                 drafter.parent.mkdir(parents=True)
@@ -380,13 +394,13 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 self.assertEqual(fit.call_args.args[0], 1024 + 2048 + 512 + 256 * 1024**2)
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
             # Each installed quant reports its own file size (the Models panel shows one row per quant).
-            listed = [{"name": "org/M-GGUF", "precisions": ["Q4_0"], "sizeBytes": 3072}]
+            listed = [{"name": "org/M-GGUF", "type": "vlm", "precisions": ["Q4_0"], "sizeBytes": 3072}]
             with (
                 patch("app.runtimes.geniex_adapter.find_geniex_binary", return_value="geniex.exe"),
                 patch("app.runtimes.geniex_adapter.geniex_list_installed_models", return_value=listed),
             ):
                 variants = gx_fit.list_installed_models()[0]["variants"]
-            self.assertEqual(variants["Q4_0"], {"id": "org/M-GGUF:Q4_0", "sizeBytes": 1024})
+            self.assertEqual(variants["Q4_0"], {"id": "org/M-GGUF:Q4_0", "sizeBytes": 1024, "loadBytes": 1024 + 2048, "ggufMeta": {}})
 
         no_drafters = tempfile.TemporaryDirectory()
         self.addCleanup(no_drafters.cleanup)

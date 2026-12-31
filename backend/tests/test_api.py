@@ -442,6 +442,17 @@ class ModelAdvisorTests(unittest.TestCase):
                                      total_bytes=64 * 1024**3, runtime_id="llama-cpu", model_context_length=32768)
         self.assertEqual(on_cpu["variants"][0]["memoryFit"]["recommendedContext"], 32768)
 
+        # A model whose longest context is a tight fit can still have plenty of room at 16K; a bigger one does not.
+        shared = analyze_hf_siblings(
+            [{"rfilename": "M-Q4_0.gguf", "size": 2 * 1024**3}, {"rfilename": "M-Q8_0.gguf", "size": 5 * 1024**3}],
+            avail_bytes=9 * 1024**3, total_bytes=16 * 1024**3, runtime_id="geniex", model_context_length=131072,
+            model_shape={"kvPerToken": 125_000, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 1, "isMoe": 0},
+        )
+        self.assertEqual(
+            {v["precision"]: (v["memoryFit"]["tier"], v["fitsUsableContext"]) for v in shared["variants"]},
+            {"Q4_0": ("tight", True), "Q8_0": ("tight", False)},
+        )
+
         # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
                   (("Q3_K_M", 7), ("Q4_K_M", 6), ("Q6_K", 7), ("Q8_0", 11))]
@@ -537,16 +548,15 @@ class ModelAdvisorTests(unittest.TestCase):
         # Similar sizes: a newer model goes before an older, more downloaded one. No chat length is promised off NVIDIA.
         older = dict(repo("unsloth/gemma-3-4b-GGUF", "google/gemma-3-4b", 4.0, 900_000, "g-Q4_K_M.gguf"), createdAt="2025-08-06T00:00:00.000Z")
         newer = repo("unsloth/gemma-4-4b-GGUF", "google/gemma-4-4b", 4.2, 800_000, "g-Q4_K_M.gguf")
-        def on_cpu(context: int) -> dict:
-            fit = {"tier": "comfortable", "offloadMode": "cpu_only", "recommendedContext": context}
+        def on_cpu(fits: bool) -> dict:
             with (
                 patch("app.api.model_catalog._hf_get_json", return_value=[older, newer]),
-                patch("app.api.model_catalog.inspect_hf_repo", return_value={"variants": [dict(variant, memoryFit=fit)]}),
+                patch("app.api.model_catalog.inspect_hf_repo", return_value={"variants": [dict(variant, fitsUsableContext=fits)]}),
             ):
                 return recommend_hf_model("gemma", runtime_id="llama-cpu", memory={"availBytes": 8 * 1024**3, "totalBytes": 16 * 1024**3})
-        self.assertEqual(on_cpu(32768)["model"]["id"], "unsloth/gemma-4-4b-GGUF")
-        self.assertTrue(on_cpu(32768)["reason"].endswith("fits in this PC's free memory."))
-        self.assertIsNone(on_cpu(4096)["model"])
+        self.assertEqual(on_cpu(True)["model"]["id"], "unsloth/gemma-4-4b-GGUF")
+        self.assertTrue(on_cpu(True)["reason"].endswith("fits in this PC's free memory."))
+        self.assertIsNone(on_cpu(False)["model"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):
