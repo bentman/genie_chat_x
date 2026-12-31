@@ -452,7 +452,7 @@ def _estimate_kv_cache_bytes(
     attention_layers: int | None = None,
     slots: int = 4,
 ) -> int:
-    """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes; slots: 4 for llama serve, 1 for GenieX."""
+    """Estimate runtime KV-cache (+ hybrid recurrent state) footprint in bytes; slots: replies at once, 4 for llama serve unless set, 1 for GenieX."""
     ctx = max(1024, int(context_length or 4096))
     k_bpe = 1.0625 if str(kv_type_k or "").lower() == "q8_0" else 2.0
     v_bpe = 1.0625 if str(kv_type_v or "").lower() == "q8_0" else 2.0
@@ -470,8 +470,8 @@ def _estimate_kv_cache_bytes(
             2 if param_b <= 2.5 else (4 if param_b <= 14.0 else 8)
         )
         kv = full_layers * kv_heads * (d_k * k_bpe + d_v * v_bpe) * ctx
-        # Recurrent state per linear layer (Qwen3.5 config: 32 value heads x 128 x 128, f32) for llama serve's 4 slots.
-        deltanet_state = max(0, eff_layers - full_layers) * 8_800_000
+        # Recurrent state per linear layer (Qwen3.5 config: 32 value heads x 128 x 128, f32), one per slot.
+        deltanet_state = max(0, eff_layers - full_layers) * 2_200_000 * slots
         return int(kv + deltanet_state)
 
     if arch.startswith(("lfm2", "lfm3")) or "lfm2" in name_l or "lfm3" in name_l:
@@ -1293,6 +1293,18 @@ def analyze_hf_siblings(
         variant["recommended"] = variant["precision"] == best
     return {"projectors": projectors, "bestProjector": best_projector, "variants": variants}
 
+def _for_server_slots(need: Callable[[int], int], name: str, meta: dict[str, object]) -> Callable[[int], int]:
+    """fit-params measures one slot; add what llama serve's other three need."""
+    def kv(context: int, slots: int) -> int:
+        return _estimate_kv_cache_bytes(
+            _infer_param_billions(name, None, ""), context, architecture=str(meta.get("architecture") or ""),
+            layer_count=meta.get("blockCount"), head_count_kv=meta.get("headCountKv"),
+            global_head_count_kv=meta.get("globalHeadCountKv"), head_dim_k=meta.get("headDimK"),
+            head_dim_v=meta.get("headDimV"), model_name=name, attention_layers=meta.get("attentionLayers"), slots=slots,
+        )
+    return lambda context: need(context) + kv(context, 4) - kv(context, 1)
+
+
 def _measure_downloaded(
     repo_id: str, siblings: list[dict[str, object]], env_report: dict[str, object] | None, model_context: object
 ) -> dict[str, Callable[[int], int]]:
@@ -1310,7 +1322,7 @@ def _measure_downloaded(
         entry = inspect_hf_cache_entry(f"{repo_id}:{quant}")
         need = measured_gpu_need(str(binary), str(entry["entryPath"]), model_context) if entry else None
         if need:
-            measured[quant] = need
+            measured[quant] = _for_server_slots(need, repo_id, entry.get("ggufMeta") or {})
     return measured
 
 

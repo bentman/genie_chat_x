@@ -35,7 +35,7 @@ from app.api.chat import (
     compute_max_tokens,
     compute_prompt_char_budget,
 )
-from app.api.model_catalog import largest_fitting_context, model_shape_from_config
+from app.api.model_catalog import _for_server_slots, largest_fitting_context, model_shape_from_config
 from app.api.web_page import (
     PageFetchError,
     _GuardedRedirectHandler,
@@ -1078,6 +1078,9 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                     global_head_count_kv=2, slots=slots,
                 )["estimatedKvBytes"]
                 self.assertEqual(gemma_kv, mib * 1024**2)
+            # fit-params measures one slot; llama serve runs four.
+            served = _for_server_slots(lambda context: 0, "org/M-GGUF", {**gemma, "blockCount": 30, "headDimK": 512, "headDimV": 512})
+            self.assertEqual(served(8192), 600 * 1024**2)
 
             # Exact shapes from published config.json values, sized by llama.cpp's rules.
             dense = model_shape_from_config({"num_hidden_layers": 40, "hidden_size": 4096, "vocab_size": 100352,
@@ -1197,6 +1200,16 @@ class LlamaServerProxyAndSecurityTests(unittest.TestCase):
                     with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp:
                         fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
                 self.assertEqual(fit["estimatedKvBytes"], 40 * 8 * (128 + 128) * 2 * fit["recommendedContext"])
+                # Gemma keeps a window per slot, so its size follows the profile's "Replies at once".
+                meta.update(architecture="gemma4", blockCount=30, headDimK=512, headDimV=512, globalHeadCountKv=2)
+                for parallel, mib in ((None, 1060), (1, 460)):
+                    svc.profiles.upsert_profile("org/Sample-8B-GGUF:Q4_K_M", {"contextSize": 8192, "llama": {"parallel": parallel}})
+                    with (
+                        patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]),
+                        urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp,
+                    ):
+                        fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
+                    self.assertEqual(fit["estimatedKvBytes"], mib * 1024**2)
 
                 # 2. Client disconnect cancels upstream streaming cleanly
                 slow_req = urllib.request.Request(

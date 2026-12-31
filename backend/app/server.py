@@ -400,7 +400,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 architecture=str(gguf.get("architecture") or ""),
                                 head_count_kv=gguf.get("headCountKv"),
                                 global_head_count_kv=gguf.get("globalHeadCountKv"),
-                                slots=1 if active.runtime_id == "geniex" else 4,
+                                slots=1 if active.runtime_id == "geniex" else llama_cfg.get("parallel") or 4,
                                 head_dim_k=gguf.get("headDimK"),
                                 head_dim_v=gguf.get("headDimV"),
                                 kv_type_k=llama_cfg.get("kvCacheTypeK"),

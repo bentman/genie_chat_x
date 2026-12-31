@@ -825,6 +825,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
                 extra_vram_bytes=extra_vram_bytes,
                 is_moe=bool(meta.get("expertCount")),
+                slots=llama_cfg.get("parallel") or 4,
             )
 
         if has_prof_ctx or self.context_override:
@@ -922,6 +923,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     attention_layers=meta.get("attentionLayers") if isinstance(meta.get("attentionLayers"), int) else None,
                     extra_vram_bytes=int(drafter.get("memoryBytes") or 0),
                     is_moe=bool(meta.get("expertCount")),
+                    slots=llama_cfg.get("parallel") or 4,
                 ),
             )
             or 0
