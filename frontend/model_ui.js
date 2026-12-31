@@ -152,7 +152,7 @@ export function createModelUi(context) {
     renderFacts(modelFactsEl, [
       ['Status', statusLabel],
       ['File', [item.precision, item.sizeBytes ? formatSize(item.sizeBytes) : ''].filter(Boolean).join(', ')],
-      ['Context', summary.effectiveContextTokens ? `${Number(summary.effectiveContextTokens).toLocaleString()} tokens` : ''],
+      ['Context', (() => { const c = item?.isLoaded ? summary.effectiveContextTokens : (item?.memoryFit?.recommendedContext || summary.effectiveContextTokens); return c ? `${Number(c).toLocaleString()} tokens` : ''; })()],
       ['Runtime', item.runtimeLabel],
       ['Type', typeLabel],
       ['Source', item.isExternal ? 'External server' : (item.isLinked ? (item.missingOnDisk ? 'Linked (missing file)' : 'Linked local GGUF') : 'Local cache')],
@@ -478,6 +478,85 @@ export function createModelUi(context) {
     return { layer, inherited, isVariant };
   }
 
+  const _CONTEXT_STEPS = [4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144];
+  const profMemWrap = document.getElementById('profMemWrap');
+  const profMemFit = document.getElementById('profMemFit');
+  const profMemVram = document.getElementById('profMemVram');
+  const profMemDrafter = document.getElementById('profMemDrafter');
+  const profMemKv = document.getElementById('profMemKv');
+  const profMemRam = document.getElementById('profMemRam');
+  const profMemLegend = document.getElementById('profMemLegend');
+
+  function _updateMemoryBar(segs, legendEl, fitPill, mf, { runtimeId = 'llama-cuda', drafterMem = 0 } = {}) {
+    const { vramSeg, drafterSeg, kvSeg, ramSeg } = segs;
+    const mb = (mf && mf.memoryBreakdown) || {};
+    const isCuda = runtimeId === 'llama-cuda';
+    const rawVram = Number(mb.vramBytes || 0);
+    const kvVram = Number(mb.kvVramBytes ?? mf?.estimatedKvBytes ?? 0);
+    const drafterVram = Number(mb.drafterVramBytes ?? 0) + (isCuda && !mb.drafterVramBytes ? drafterMem : 0);
+    const modelVram = mb.modelVramBytes != null ? Number(mb.modelVramBytes) : Math.max(0, rawVram - kvVram - drafterVram);
+    const ramUsed = Number(mb.ramBytes || 0) + (!isCuda ? drafterMem : 0);
+    const vramBudget = Number(mb.vramBudgetBytes || mf?.availVramBytes || mf?.availBytes || 0);
+    const totalScale = Math.max(vramBudget, modelVram + drafterVram + kvVram + ramUsed, 1);
+
+    const modelPct = Math.min(100, Math.round((modelVram / totalScale) * 100));
+    const drafterPct = Math.min(100 - modelPct, Math.round((drafterVram / totalScale) * 100));
+    const kvPct = Math.min(100 - modelPct - drafterPct, Math.round((kvVram / totalScale) * 100));
+    const ramPct = Math.min(100 - modelPct - drafterPct - kvPct, Math.round((ramUsed / totalScale) * 100));
+
+    if (fitPill) {
+      fitPill.className = badgeClass(mf?.tier);
+      fitPill.textContent = mf?.label || 'Unknown';
+    }
+    if (vramSeg) vramSeg.style.width = `${modelPct}%`;
+    if (drafterSeg) drafterSeg.style.width = `${drafterPct}%`;
+    if (kvSeg) kvSeg.style.width = `${kvPct}%`;
+    if (ramSeg) {
+      ramSeg.className = mb.isMoe ? 'hf-mem-ram hf-mem-moe' : 'hf-mem-ram';
+      ramSeg.style.width = `${ramPct}%`;
+    }
+    if (legendEl) {
+      const parts = [];
+      if (modelVram > 0) parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(modelVram)} Model VRAM`);
+      if (drafterVram > 0) parts.push(`<span class="hf-dot hf-dot-drafter"></span>${formatSize(drafterVram)} Drafter`);
+      if (kvVram > 0) parts.push(`<span class="hf-dot hf-dot-kv"></span>${formatSize(kvVram)} Context`);
+      if (ramUsed > 0) parts.push(`<span class="hf-dot hf-dot-ram"></span>${formatSize(ramUsed)} ${mb.isMoe ? 'MoE/RAM spill' : 'System RAM'}`);
+      const usedVram = modelVram + drafterVram + kvVram;
+      if (vramBudget > usedVram) parts.push(`${formatSize(vramBudget - usedVram)} free margin`);
+      legendEl.innerHTML = parts.join(' · ');
+    }
+  }
+
+  function _formatContextK(size) {
+    const k = size / 1024;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+
+  function _populateContextSelect(selectedVal, inheritedVal, maxContext, autoContext) {
+    if (!profContextSize) return;
+    profContextSize.innerHTML = '';
+    const autoVal = inheritedVal ?? autoContext;
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = autoVal != null && Number(autoVal) > 0
+      ? `Automatic [${Number(autoVal).toLocaleString()} (~${Math.round(Number(autoVal) / 1024)}k)]`
+      : 'Automatic';
+    profContextSize.appendChild(autoOpt);
+
+    const limit = Number(maxContext || 0) > 0 ? Number(maxContext) : 262144;
+    const sizes = new Set(_CONTEXT_STEPS.filter((s) => s <= limit));
+    if (Number(maxContext || 0) >= 1024) sizes.add(Number(maxContext));
+    if (selectedVal != null && Number(selectedVal) >= 1024) sizes.add(Number(selectedVal));
+
+    for (const size of Array.from(sizes).sort((a, b) => a - b)) {
+      const opt = document.createElement('option');
+      opt.value = String(size);
+      opt.textContent = _formatContextK(size);
+      profContextSize.appendChild(opt);
+    }
+    profContextSize.value = selectedVal == null ? '' : String(selectedVal);
+  }
+
   function populateProfileFormFromResolved(resolved) {
     state.editingResolved = resolved;
     const isGeniex = getCurrentStatus() && getCurrentStatus().activeRuntime === 'geniex';
@@ -546,8 +625,24 @@ export function createModelUi(context) {
 
     profSystemPrompt.value = layer.systemPrompt || '';
     profSystemPrompt.placeholder = inherited.systemPrompt ? `Inherit (${String(inherited.systemPrompt).slice(0, 60)}…)` : 'Inherit default local assistant prompt';
-    profContextSize.value = numVal(layer.contextSize);
-    profContextSize.placeholder = phVal(inherited.contextSize);
+    const item = installedItemById[state.editingProfileTarget || ''];
+    const maxCtx = Number(item?.nativeContext || item?.summary?.effectiveContextTokens || 0);
+    const autoCtx = item?.memoryFit?.autoContext ?? item?.memoryFit?.recommendedContext ?? item?.summary?.effectiveContextTokens ?? null;
+    _populateContextSelect(layer.contextSize, inherited.contextSize, maxCtx, autoCtx);
+    if (profMemWrap) {
+      const mf = item?.memoryFit;
+      const hasMem = Boolean(mf && (mf.memoryBreakdown || mf.estimatedNeedBytes || mf.tier));
+      profMemWrap.classList.toggle('hidden', !hasMem);
+      if (hasMem) {
+        _updateMemoryBar(
+          { vramSeg: profMemVram, drafterSeg: profMemDrafter, kvSeg: profMemKv, ramSeg: profMemRam },
+          profMemLegend,
+          profMemFit,
+          mf,
+          { runtimeId: (getCurrentStatus() || {}).activeRuntime || 'llama-cuda' },
+        );
+      }
+    }
     profMaxTokens.value = numVal(layer.maxTokens);
     profMaxTokens.placeholder = phVal(inherited.maxTokens);
     profTemperature.value = numVal(lSamp.temperature);
@@ -585,7 +680,6 @@ export function createModelUi(context) {
     }
     const resolved = state.editingResolved;
     const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
-    const item = installedItemById[state.editingProfileTarget || ''];
     const llamaLayer = (resolved.variantProfile && resolved.variantProfile.llama) || (resolved.baseProfile && resolved.baseProfile.llama) || {};
     const hasSavedMoe = Boolean(llamaLayer.moeMode || llamaLayer.moeCacheMib != null || llamaLayer.nCpuMoe != null || llamaLayer.cpuShare != null);
     const showMoe = !isGeniex && Boolean((item && item.isMoe) || hasSavedMoe);
@@ -652,6 +746,8 @@ export function createModelUi(context) {
           precision: p,
           runtimeLabel,
           type: m.type || '',
+          nativeContext: Number(ggufMeta.contextLength || 0) || null,
+          memoryFit: variantMeta.memoryFit || m.memoryFit || null,
           expertCount,
           isMoe,
           sizeBytes,
@@ -878,59 +974,48 @@ export function createModelUi(context) {
         return `${ctx}`;
       };
 
+      const top = document.createElement('div');
+      top.className = 'hf-detail-head';
+      const detailTitle = document.createElement('strong');
+      const fitPill = document.createElement('span');
+      top.append(detailTitle, fitPill);
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'hf-mem-track';
+      const vramSeg = document.createElement('div');
+      vramSeg.className = 'hf-mem-vram';
+      vramSeg.style.width = '0%';
+      const drafterSeg = document.createElement('div');
+      drafterSeg.className = 'hf-mem-drafter';
+      drafterSeg.style.width = '0%';
+      const kvSeg = document.createElement('div');
+      kvSeg.className = 'hf-mem-kv';
+      kvSeg.style.width = '0%';
+      const ramSeg = document.createElement('div');
+      ramSeg.className = 'hf-mem-ram';
+      ramSeg.style.width = '0%';
+      barTrack.append(vramSeg, drafterSeg, kvSeg, ramSeg);
+
+      const legend = document.createElement('div');
+      legend.className = 'hf-mem-legend';
+      const metaRow = document.createElement('div');
+      metaRow.className = 'hf-detail-meta';
+      const drafterWrap = document.createElement('div');
+      const actionWrap = document.createElement('div');
+      const advisorWrap = document.createElement('div');
+      detailEl.append(top, barTrack, legend, metaRow, drafterWrap, actionWrap, advisorWrap);
+
       const renderDetail = () => {
-        detailEl.innerHTML = '';
         if (!selected) return;
         const mf = selected.memoryFit || {};
-        const mb = mf.memoryBreakdown || {};
         const drafterMem = selectedDrafter ? Number(selectedDrafter.memoryBytes || 0) : 0;
-        const vramUsed = Number(mb.vramBytes || 0) + (data.runtime === 'llama-cuda' ? drafterMem : 0);
-        const ramUsed = Number(mb.ramBytes || 0) + (data.runtime !== 'llama-cuda' ? drafterMem : 0);
-        const vramBudget = Number(mb.vramBudgetBytes || mf.availVramBytes || 0);
-        const totalScale = Math.max(vramBudget, vramUsed + ramUsed, 1);
-        const vramPct = Math.min(100, Math.round((vramUsed / totalScale) * 100));
-        const ramPct = Math.min(100 - vramPct, Math.round((ramUsed / totalScale) * 100));
+        detailTitle.textContent = `How ${selected.precision} runs on your machine`;
+        _updateMemoryBar({ vramSeg, drafterSeg, kvSeg, ramSeg }, legend, fitPill, mf, {
+          runtimeId: data.runtime,
+          drafterMem,
+        });
 
-        const top = document.createElement('div');
-        top.className = 'hf-detail-head';
-        const title = document.createElement('strong');
-        title.textContent = `How ${selected.precision} runs on your machine`;
-        const fitPill = document.createElement('span');
-        fitPill.className = badgeClass(mf.tier);
-        fitPill.textContent = mf.label || 'Unknown';
-        top.append(title, fitPill);
-        detailEl.appendChild(top);
-
-        const barTrack = document.createElement('div');
-        barTrack.className = 'hf-mem-track';
-        if (vramPct > 0) {
-          const vramSeg = document.createElement('div');
-          vramSeg.className = 'hf-mem-vram';
-          vramSeg.style.width = `${vramPct}%`;
-          barTrack.appendChild(vramSeg);
-        }
-        if (ramPct > 0) {
-          const ramSeg = document.createElement('div');
-          ramSeg.className = mb.isMoe ? 'hf-mem-ram hf-mem-moe' : 'hf-mem-ram';
-          ramSeg.style.width = `${ramPct}%`;
-          barTrack.appendChild(ramSeg);
-        }
-        detailEl.appendChild(barTrack);
-
-        const legend = document.createElement('div');
-        legend.className = 'hf-mem-legend';
-        const parts = [];
-        if (vramUsed > 0) {
-          const dNote = drafterMem > 0 && data.runtime === 'llama-cuda' ? ` (incl. ${formatSize(drafterMem)} drafter)` : '';
-          parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(vramUsed)} GPU VRAM${dNote}`);
-        }
-        if (ramUsed > 0) parts.push(`<span class="hf-dot hf-dot-ram"></span>${formatSize(ramUsed)} System RAM${mb.isMoe ? ' (MoE experts)' : ''}`);
-        if (vramBudget > vramUsed) parts.push(`${formatSize(vramBudget - vramUsed)} free VRAM margin`);
-        legend.innerHTML = parts.join(' · ');
-        detailEl.appendChild(legend);
-
-        const metaRow = document.createElement('div');
-        metaRow.className = 'hf-detail-meta';
+        metaRow.innerHTML = '';
         const ctxChip = document.createElement('span');
         ctxChip.className = 'badge';
         ctxChip.textContent = `Context: Auto (${fmtCtx(mf.recommendedContext)})`;
@@ -947,8 +1032,8 @@ export function createModelUi(context) {
           meas.textContent = 'Measured';
           metaRow.appendChild(meas);
         }
-        detailEl.appendChild(metaRow);
 
+        drafterWrap.innerHTML = '';
         if (availableDrafters.length) {
           const dWrap = document.createElement('div');
           dWrap.className = 'hf-drafter-box';
@@ -1018,9 +1103,10 @@ export function createModelUi(context) {
             }
             dWrap.appendChild(row);
           }
-          detailEl.appendChild(dWrap);
+          drafterWrap.appendChild(dWrap);
         }
 
+        actionWrap.innerHTML = '';
         const actionRow = document.createElement('div');
         actionRow.className = 'hf-detail-actions';
         const info = document.createElement('span');
@@ -1072,14 +1158,15 @@ export function createModelUi(context) {
           });
           actionRow.append(info, btn);
         }
-        detailEl.appendChild(actionRow);
+        actionWrap.appendChild(actionRow);
 
+        advisorWrap.innerHTML = '';
         if (data.runtimeAdvisorNote) {
           const adv = document.createElement('details');
           adv.className = 'hf-advisor-details';
           adv.innerHTML = `<summary>How estimates are calculated</summary><p class="subtitle"></p>`;
           adv.querySelector('p').textContent = data.runtimeAdvisorNote;
-          detailEl.appendChild(adv);
+          advisorWrap.appendChild(adv);
         }
       };
 

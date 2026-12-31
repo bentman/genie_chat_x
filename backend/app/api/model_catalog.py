@@ -485,12 +485,15 @@ def _estimate_kv_cache_bytes(
         eff_layers = layers or (26 if param_b <= 3.0 else (34 if param_b <= 5.0 else (48 if param_b <= 15.0 else 62)))
         global_layers = max(1, eff_layers // 6)
         local_layers = max(0, eff_layers - global_layers)
+        is_gemma4 = arch == "gemma4" or "gemma-4" in name_l or "gemma4" in name_l
         d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 256
         d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
+        local_dk = min(d_k, 256) if is_gemma4 else d_k
+        local_dv = min(d_v, 256) if is_gemma4 else d_v
         kv_heads = head_count_kv if isinstance(head_count_kv, int) and head_count_kv > 0 else (4 if param_b <= 5.0 else 8)
-        # llama.cpp sizes the sliding-window cache at window x 4 slots + 512 cells (Gemma window: 1024).
-        local = kv_heads * (d_k * k_bpe + d_v * v_bpe) * local_layers * min(ctx, 1024 * 4 + 512)
-        if arch == "gemma4" or "gemma-4" in name_l or "gemma4" in name_l:
+        # llama.cpp sizes the sliding-window cache for parallel=1 at window + 512 cells (Gemma window: 1024).
+        local = kv_heads * (local_dk * k_bpe + local_dv * v_bpe) * local_layers * min(ctx, 1024 + 512)
+        if is_gemma4:
             # Gemma 4 global layers use one 512-dim KV head (google/gemma-4-12b-it config).
             return int(local + global_layers * 512 * (k_bpe + v_bpe) * ctx)
         return int(local + kv_heads * (d_k * k_bpe + d_v * v_bpe) * global_layers * ctx)
@@ -749,6 +752,9 @@ def estimate_llama_fit(
             "availVramBytes": None,
             "memoryBreakdown": {
                 "vramBytes": 0,
+                "modelVramBytes": 0,
+                "drafterVramBytes": 0,
+                "kvVramBytes": 0,
                 "ramBytes": estimated_need,
                 "sharedBytes": estimated_need,
                 "unifiedMemory": True,
@@ -828,6 +834,9 @@ def estimate_llama_fit(
             "availVramBytes": usable_vram,
             "memoryBreakdown": {
                 "vramBytes": estimated_need,
+                "modelVramBytes": max(0, estimated_need - kv_bytes - extra_vram),
+                "drafterVramBytes": extra_vram,
+                "kvVramBytes": kv_bytes,
                 "ramBytes": 0,
                 "vramBudgetBytes": vram_budget,
                 "isMoe": moe_active,
@@ -845,12 +854,15 @@ def estimate_llama_fit(
             ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
-            "recommendedContext": context_length if estimated_need <= vram_budget else min(context_length, 4096),
+            "recommendedContext": context_length,
             "recommendedGpuLayers": 99,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
             "memoryBreakdown": {
                 "vramBytes": estimated_need,
+                "modelVramBytes": max(0, estimated_need - kv_bytes - extra_vram),
+                "drafterVramBytes": extra_vram,
+                "kvVramBytes": kv_bytes,
                 "ramBytes": 0,
                 "vramBudgetBytes": vram_budget,
                 "isMoe": moe_active,
@@ -876,6 +888,9 @@ def estimate_llama_fit(
                 "availVramBytes": usable_vram,
                 "memoryBreakdown": {
                     "vramBytes": moe_vram,
+                    "modelVramBytes": non_expert + runtime_overhead,
+                    "drafterVramBytes": extra_vram,
+                    "kvVramBytes": kv_bytes,
                     "ramBytes": moe_ram,
                     "vramBudgetBytes": vram_budget,
                     "isMoe": True,
@@ -892,20 +907,27 @@ def estimate_llama_fit(
     pct = int(round((est_layers / max(1, total_layers)) * 100))
 
     if spill_bytes <= ram_headroom and est_layers >= 4:
+        _vram_total = min(vram_budget, estimated_need)
+        _model_vram = min(_vram_total, max(0, estimated_need - kv_bytes - extra_vram))
+        _drafter_vram = min(max(0, _vram_total - _model_vram), extra_vram)
+        _kv_vram = max(0, _vram_total - _model_vram - _drafter_vram)
         return {
             "tier": "tight",
             "offloadMode": "partial_offload",
             "label": (
-                f"Partly on GPU (~{pct}% of layers at {ctx_text} context), rest in system RAM: noticeably slower"
+                f"Partly on GPU (~{pct}% of layers at {ctx_text} context), rest in system RAM: slower than full GPU"
             ),
             "estimatedNeedBytes": estimated_need,
             "estimatedKvBytes": kv_bytes,
-            "recommendedContext": min(context_length, 4096),
+            "recommendedContext": context_length,
             "recommendedGpuLayers": est_layers,
             "availBytes": avail_phys_bytes,
             "availVramBytes": usable_vram,
             "memoryBreakdown": {
-                "vramBytes": min(vram_budget, estimated_need),
+                "vramBytes": _vram_total,
+                "modelVramBytes": _model_vram,
+                "drafterVramBytes": _drafter_vram,
+                "kvVramBytes": _kv_vram,
                 "ramBytes": spill_bytes,
                 "vramBudgetBytes": vram_budget,
                 "isMoe": moe_active,

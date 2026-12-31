@@ -28,6 +28,7 @@ from app.api.chat import (
 from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
 from app.api.launch import LaunchHelper, launch_commands
+from app.api.model_catalog import chat_context_for_memory, estimate_llama_fit
 from app.api.models import (
     ModelActionError,
     PullJobManager,
@@ -351,27 +352,111 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                     is_llama = hasattr(active, "_probe_live_context")
                     live_ctx = active._probe_live_context() if is_llama else None  # type: ignore[attr-defined]
                     ctx_kw = {"live_ctx": live_ctx, "probe_live": False} if is_llama else {}
+                    def _fit_for(
+                        size_bytes: int | None,
+                        gguf: dict,
+                        model_name: str,
+                        quant: str,
+                        runtime_kind: str,
+                        resolved_profile: dict | None = None,
+                    ) -> dict[str, object]:
+                        mem = services.environment.get("memory") or {}
+                        avail_phys = int(mem.get("availBytes") or mem.get("availableBytes") or 0)
+                        total_phys = int(mem.get("totalBytes") or 0)
+                        is_qairt = runtime_kind.lower() == "qairt"
+                        native_ctx = 4096 if is_qairt else int(gguf.get("contextLength") or 32768)
+                        fit_rt = "llama-cpu" if active.runtime_id == "geniex" else active.runtime_id
+                        gpus = services.environment.get("gpus") or []
+                        nv = next((g for g in gpus if g.get("vendor") == "nvidia"), None)
+                        total_vram = nv.get("totalVramBytes") if nv else None
+                        free_vram = nv.get("freeVramBytes") if nv else None
+                        eff = resolved_profile if isinstance(resolved_profile, dict) else {}
+                        llama_cfg = eff.get("llama") if isinstance(eff.get("llama"), dict) else {}
+                        override_ctx = eff.get("contextSize")
+                        kv_k = llama_cfg.get("kvCacheTypeK") or "q8_0"
+                        kv_v = llama_cfg.get("kvCacheTypeV") or "q8_0"
+                        drafter_bytes = 0
+                        if active.runtime_id != "geniex" and hasattr(active, "hf_cache_dir"):
+                            d_choice, _ = drafters.selected(
+                                {"name": model_name, "ggufMeta": gguf},
+                                active.hf_cache_dir,  # type: ignore[attr-defined]
+                                llama_cfg.get("drafter"),
+                            )
+                            drafter_bytes = int((d_choice or {}).get("memoryBytes") or 0)
+
+                        def _fit_at(ctx_len: int) -> dict[str, object]:
+                            return estimate_llama_fit(
+                                size_bytes,
+                                runtime_id=fit_rt,
+                                avail_phys_bytes=avail_phys,
+                                total_phys_bytes=total_phys,
+                                total_vram_bytes=total_vram,
+                                free_vram_bytes=free_vram,
+                                context_length=ctx_len,
+                                model_name=model_name,
+                                quant=quant,
+                                layer_count=gguf.get("layerCount"),
+                                architecture=str(gguf.get("architecture") or ""),
+                                head_count_kv=gguf.get("headCountKv"),
+                                head_dim_k=gguf.get("headDimK"),
+                                head_dim_v=gguf.get("headDimV"),
+                                kv_type_k=kv_k,
+                                kv_type_v=kv_v,
+                                attention_layers=gguf.get("attentionLayers"),
+                                extra_vram_bytes=drafter_bytes,
+                                is_moe=bool(int(gguf.get("expertCount") or 0) > 0),
+                            )
+
+                        auto_ctx = chat_context_for_memory(native_ctx, _fit_at)
+                        target_ctx = override_ctx if isinstance(override_ctx, int) and override_ctx > 0 else auto_ctx
+                        fit = _fit_at(target_ctx)
+                        fit["autoContext"] = auto_ctx
+                        return fit
+
                     for item in installed:
                         base_target = str(item.get("externalModelId") or item.get("name") or "")
+                        base_resolved = services.profiles.resolve(base_target)["effective"]
                         item["profileSummary"] = services.profiles.summarize(base_target)
                         item["effectiveContextTokens"] = active.effective_context_tokens(
                             services.environment,
                             model=base_target,
-                            profile=services.profiles.resolve(base_target)["effective"],
+                            profile=base_resolved,
                             **ctx_kw,
                         )
                         variants = item.get("variants")
+                        first_gguf = {}
+                        if isinstance(variants, dict) and variants:
+                            first_v = next(iter(variants.values()))
+                            if isinstance(first_v, dict):
+                                first_gguf = first_v.get("ggufMeta") or {}
+                        item["memoryFit"] = _fit_for(
+                            item.get("sizeBytes"),
+                            item.get("ggufMeta") or first_gguf,
+                            str(item.get("name") or ""),
+                            str((item.get("precisions") or [""])[0]),
+                            str(item.get("runtime") or ""),
+                            resolved_profile=base_resolved,
+                        )
                         if isinstance(variants, dict):
                             for prec, vmeta in variants.items():
                                 if not isinstance(vmeta, dict):
                                     continue
                                 target = str(vmeta.get("id") or f"{item.get('name')}:{prec}")
+                                v_resolved = services.profiles.resolve(target)["effective"]
                                 vmeta["profileSummary"] = services.profiles.summarize(target)
                                 vmeta["effectiveContextTokens"] = active.effective_context_tokens(
                                     services.environment,
                                     model=target,
-                                    profile=services.profiles.resolve(target)["effective"],
+                                    profile=v_resolved,
                                     **ctx_kw,
+                                )
+                                vmeta["memoryFit"] = _fit_for(
+                                    vmeta.get("sizeBytes") or item.get("sizeBytes"),
+                                    vmeta.get("ggufMeta") or {},
+                                    str(item.get("name") or ""),
+                                    str(prec),
+                                    str(item.get("runtime") or ""),
+                                    resolved_profile=v_resolved,
                                 )
                     self._send_json(HTTPStatus.OK, {"models": installed})
                 except ModelActionError as exc:

@@ -245,6 +245,19 @@
                 </div>
               </div>
               <dl class="panel-facts" id="modelFacts"></dl>
+              <div id="profMemWrap" class="hf-quant-detail hidden" style="margin-bottom:10px">
+                <div class="hf-detail-head">
+                  <strong>Memory estimate on this computer</strong>
+                  <span class="badge" id="profMemFit"></span>
+                </div>
+                <div class="hf-mem-track">
+                  <div class="hf-mem-vram" id="profMemVram" style="width:0%"></div>
+                  <div class="hf-mem-drafter" id="profMemDrafter" style="width:0%"></div>
+                  <div class="hf-mem-kv" id="profMemKv" style="width:0%"></div>
+                  <div class="hf-mem-ram" id="profMemRam" style="width:0%"></div>
+                </div>
+                <div class="hf-mem-legend" id="profMemLegend"></div>
+              </div>
               <form class="runtime-config-form model-settings-box" id="profileEditorForm">
                 <h4>Settings</h4>
                 <div class="form-grid">
@@ -267,7 +280,7 @@
                   </div>
                 </label>
                 <div class="form-grid">
-                  <label class="field"><span>Context Length</span><input type="number" id="profContextSize" min="1024" step="1024" placeholder="Inherit" /></label>
+                  <label class="field"><span>Context Length</span><select id="profContextSize" aria-label="Context Length"></select></label>
                   <label class="field"><span>Max Response Tokens</span><input type="number" id="profMaxTokens" min="128" step="128" placeholder="Inherit" /></label>
                   <label class="field"><span>Think Support</span>
                     <select id="profThinkSupported">

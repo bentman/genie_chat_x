@@ -1010,6 +1010,8 @@ tbody tr:last-child td { border-bottom: none; }
   overflow: hidden;
 }
 .hf-mem-vram { background: var(--accent); height: 100%; transition: width 0.2s; }
+.hf-mem-drafter { background: #a78bfa; height: 100%; transition: width 0.2s; }
+.hf-mem-kv { background: var(--ok); height: 100%; transition: width 0.2s; }
 .hf-mem-ram { background: var(--warn); height: 100%; transition: width 0.2s; }
 .hf-mem-legend {
   display: flex;
@@ -1021,6 +1023,8 @@ tbody tr:last-child td { border-bottom: none; }
 }
 .hf-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
 .hf-dot-vram { background: var(--accent); }
+.hf-dot-drafter { background: #a78bfa; }
+.hf-dot-kv { background: var(--ok); }
 .hf-dot-ram { background: var(--warn); }
 .hf-detail-meta { display: flex; flex-wrap: wrap; gap: 6px; }
 .hf-drafter-box { display: flex; flex-direction: column; gap: 6px; }
