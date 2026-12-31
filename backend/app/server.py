@@ -407,7 +407,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                                 kv_type_k=llama_cfg.get("kvCacheTypeK"),
                                 kv_type_v=llama_cfg.get("kvCacheTypeV"),
                                 attention_layers=gguf.get("attentionLayers"),
-                                geniex_compute=(eff.get("geniex") or {}).get("compute") if active.runtime_id == "geniex" else None,
+                                geniex_compute=((eff.get("geniex") or {}).get("compute") or "npu") if active.runtime_id == "geniex" else None,
                                 extra_vram_bytes=drafter_bytes,
                                 is_moe=bool(int(gguf.get("expertCount") or 0) > 0),
                             )

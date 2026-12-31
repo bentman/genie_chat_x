@@ -671,6 +671,11 @@ def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smalles
         lo, hi = (mid, hi) if ok(mid * 256) else (lo, mid - 1)
     return lo * 256
 
+# The Adreno X1-85 allocates at most 1996 MB at once, and GenieX puts the KV cache in one piece: Granite 4.2 3B loads
+# with 1920 MiB of it (24K context) and fails with 2240 MiB, however much memory is free.
+_ADRENO_LARGEST_KV_BYTES = 1920 * 1024**2
+
+
 def estimate_llama_fit(
     estimated_model_bytes: int | None,
     *,
@@ -756,11 +761,13 @@ def estimate_llama_fit(
         runtime_overhead = 512 * vocab * 4 + 144 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
     else:
         runtime_overhead = 384 * 1024 * 1024
-        # GenieX's other "Run on" choices work in more memory (Granite 4.2 3B on a Snapdragon X, 4K to 32K context).
+        # GenieX by its "Run on" setting, measured on a Snapdragon X with Granite 4.2 3B, Ministral 3 3B and Qwen3.5 2B.
         if geniex_compute == "gpu":
-            runtime_overhead = 288 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 96 * 1024
+            runtime_overhead = 512 * 1024 * 1024 + kv_bytes  # its working space holds the KV cache once more
         elif geniex_compute == "cpu":
             runtime_overhead = 1843 * 1024 * 1024
+        elif geniex_compute:
+            runtime_overhead = 320 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 2048
     extra_vram = max(0, int(extra_vram_bytes or 0))
     moe_active = bool(is_moe or shape.get("isMoe"))
     # llama's own figure for a downloaded model replaces the estimate.
@@ -835,7 +842,10 @@ def estimate_llama_fit(
         }
 
     if runtime_id == "llama-cpu":
-        if estimated_need <= int(ram_headroom * 0.85):
+        if geniex_compute == "gpu" and kv_bytes > _ADRENO_LARGEST_KV_BYTES:
+            tier = "exceeds"
+            label = f"{context_length} context is too long for this model on the graphics chip: choose a shorter one, or run on the NPU"
+        elif estimated_need <= int(ram_headroom * 0.85):
             tier = "comfortable"
             label = f"CPU fit: fits in available RAM at {context_length} ctx (expect CPU token speeds)"
         elif estimated_need <= avail_phys_bytes:
@@ -1171,6 +1181,7 @@ def _geniex_gguf_fit(
             param_billions=param_billions,
             model_shape=model_shape,
             slots=1,
+            geniex_compute="npu",
         )
 
     context = chat_context_for_memory(model_context_length or 8192, fit_at)

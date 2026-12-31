@@ -383,6 +383,11 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                     for unit in ("npu", "gpu", "cpu")
                 }
                 self.assertGreater(need["gpu"], need["npu"])
+                # The graphics chip cannot hold a KV cache over about 2 GB, so the automatic context stays below that.
+                granite = {"architecture": "granite", "blockCount": 40, "headCountKv": 8, "headDimK": 64, "contextLength": 131072}
+                with patch("app.runtimes.geniex_adapter.read_gguf_metadata", return_value=granite):
+                    self.assertEqual(gx_fit._fit_context("org/M-GGUF:Q4_0", {"geniex": {"compute": "gpu"}}), 24576)
+                    self.assertEqual(gx_fit._fit_context("org/M-GGUF:Q4_0"), 131072)
                 self.assertGreater(need["cpu"], need["npu"])
                 # So does a drafter: its file plus working space.
                 drafter = Path(tmp) / "hf" / "models--org--M-MTP-GGUF" / "snapshots" / "a" / "M-MTP-Q8_0.gguf"

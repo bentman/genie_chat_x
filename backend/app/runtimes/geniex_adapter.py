@@ -387,7 +387,7 @@ class GenieXAdapter(RuntimeAdapter):
                 head_dim_k=meta.get("headDimK"),
                 head_dim_v=meta.get("headDimV"),
                 attention_layers=meta.get("attentionLayers"),
-                geniex_compute=((profile or {}).get("geniex") or {}).get("compute"),
+                geniex_compute=((profile or {}).get("geniex") or {}).get("compute") or "npu",
             )
 
         return chat_context_for_memory(int(model_max), fit_at)
