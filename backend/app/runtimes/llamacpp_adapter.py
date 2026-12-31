@@ -591,6 +591,9 @@ class LlamaCppAdapter(RuntimeAdapter):
             options["cpu-moe"] = "true"
         elif not explicit_moe and self._llama_sizes_moe(binary, moe_cache_fit, drafter):
             options["moe-cache-fit"] = "true"
+            if not ctx_len:
+                # moe-cache-fit gives up when the model's whole context does not fit, which leaves llama's 4K minimum.
+                options["ctx-size"] = min(32768, self._flags_context(entry, 0))
         if drafter:
             options["spec-type"] = drafter["specType"]
             options["spec-draft-n-max"] = drafter["draftMax"]
@@ -598,7 +601,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                 options["spec-draft-model"] = Path(drafter["path"]).as_posix()
                 options["spec-draft-ngl"] = "all" if (self.mode in {"cuda", "opencl"} and gpu_layers != 0) else 0
             # Keep llama from shrinking the conversation below what fits on GPU beside the drafter.
-            if not ctx_len:
+            if not ctx_len and "ctx-size" not in options:
                 target_fit_ctx = min(32768, self._flags_context(entry, 0)) if fit_ctx is None else fit_ctx
                 if target_fit_ctx > 0:
                     options["fit-ctx"] = target_fit_ctx

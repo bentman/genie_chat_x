@@ -803,6 +803,8 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 )
                 self.assertEqual("moe-cache-fit = true" in preset_moe_fit, not reserved, version)
                 self.assertEqual("cpu-moe = true" in preset_moe_fit, reserved, version)
+                # llama only sizes the expert cache around a context that can fit, so it is given one.
+                self.assertEqual("\nctx-size = 8192\n" in preset_moe_fit, not reserved, version)
 
             _, preset_draft_measured, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
