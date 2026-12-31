@@ -865,6 +865,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         ):
             # Part of the model runs from system RAM whatever the context, so do not let llama shrink it to 4K as well.
             ctx_len = split_context(native_ctx, is_moe)
+        elif self.mode == "opencl":
+            # Every layer is asked for on the GPU, so the context has to fit the Adreno's own limit from the start.
+            ctx_len = gpu_chat_context(native_ctx, fit_at, is_moe)
         elif model_context or self.mode == "cuda":
             # llama serve fits the model's own context to free GPU memory (its --fit default).
             ctx_len = 0

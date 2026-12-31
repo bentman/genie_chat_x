@@ -415,7 +415,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
 
                         auto_ctx = (
                             gpu_chat_context(native_ctx, _fit_at, bool(gguf.get("expertCount")))
-                            if fit_rt == "llama-cuda" else chat_context_for_memory(native_ctx, _fit_at)
+                            if fit_rt in ("llama-cuda", "llama-opencl") else chat_context_for_memory(native_ctx, _fit_at)
                         )
                         target_ctx = override_ctx if isinstance(override_ctx, int) and override_ctx > 0 else auto_ctx
                         fit = _fit_at(target_ctx)

@@ -584,6 +584,22 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
                 fit_16g["estimatedNeedBytes"],
             )
 
+            # The Adreno may use half of system RAM less 1 GiB, however much is free. Measured on a 15.6 GiB Snapdragon X:
+            # Granite 4.2 3B (2030 MiB, 80 KiB per token) fails at 64K, Ministral 3 3B (2360 MiB, 104 KiB) loads at 32K.
+            def on_adreno(size_mib: int, kv_kib: int, layers: int, profile: dict) -> tuple:
+                model = dict(entry, sizeBytes=size_mib * 1024**2, ggufMeta={
+                    "architecture": "llama", "blockCount": layers, "contextLength": 131072,
+                    "headCountKv": kv_kib * 1024 // (layers * 4 * 64), "headDimK": 64})
+                env = {"memory": {"availBytes": int(9.8 * 1024**3), "totalBytes": int(15.6 * 1024**3)}, "gpus": []}
+                return adapter._compute_launch_params(model, env, profile=profile)[:2]
+            self.assertEqual(on_adreno(2030, 80, 40, {}), (49152, "all"))
+            self.assertEqual(on_adreno(2360, 104, 26, {}), (32768, "all"))
+            self.assertEqual(on_adreno(4822, 160, 40, {}), (8192, "all"))
+            # A longer context the user asked for moves layers to the CPU instead of failing to load.
+            context, layers = on_adreno(2030, 80, 40, {"contextSize": 65536})
+            self.assertEqual(context, 65536)
+            self.assertIn(layers, range(20, 40))
+
             # Prefer Q4_0 for Adreno OpenCL performance, then Q4_K_M
             variants = [
                 {"precision": "Q4_K_M", "modelBytes": 4_500_000_000, "memoryFit": {"tier": "comfortable"}},

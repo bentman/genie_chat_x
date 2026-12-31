@@ -640,7 +640,7 @@ def choose_fitting_context(
         tier = str(fit.get("tier"))
         if tier == "comfortable":
             return context, tier
-        if tier == "tight" and fit.get("offloadMode") != "partial_offload" and (tight_limit is None or context <= tight_limit):
+        if tier == "tight" and fit.get("offloadMode") not in ("partial_offload", "partial_gpu") and (tight_limit is None or context <= tight_limit):
             return context, tier
     return options[-1], "exceeds"
 
@@ -667,7 +667,11 @@ def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> in
 def gpu_chat_context(model_max: int, fit_at: Callable[[int], dict], is_moe: bool) -> int:
     """The most context that keeps the model on the GPU; a useful one when it has to be split with system RAM anyway."""
     context = chat_context_for_memory(model_max, fit_at)
-    return context if fit_at(context).get("offloadMode") in ("full_gpu", "unknown") else split_context(model_max, is_moe)
+    split = split_context(model_max, is_moe)
+    # On Adreno "cpu_only" means free RAM is too short as well, so a longer context would only make that worse.
+    if fit_at(context).get("offloadMode") in ("full_gpu", "unknown", "cpu_only") or fit_at(split).get("offloadMode") == "cpu_only":
+        return context
+    return split
 
 
 def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smallest: int = 4096) -> int | None:
@@ -687,6 +691,15 @@ def largest_fitting_context(largest: int, fit_at: Callable[[int], dict], smalles
 # The Adreno X1-85 allocates at most 1996 MB at once, and GenieX puts the KV cache in one piece: Granite 4.2 3B loads
 # with 1920 MiB of it (24K context) and fails with 2240 MiB, however much memory is free.
 _ADRENO_LARGEST_KV_BYTES = 1920 * 1024**2
+
+
+def adreno_gpu_bytes(total_phys_bytes: int) -> int:
+    """GPU memory llama.cpp counts as free on Adreno OpenCL: half of system RAM, less the 1 GiB it sets aside.
+
+    A 15.6 GiB Snapdragon X lists 7987 MiB, 6963 free: Granite 4.2 3B failed to load with 7150 MiB (64K context) while
+    9.8 GiB of RAM was free. Worked out here because some builds list nothing when their output is captured.
+    """
+    return max(0, total_phys_bytes // 2 - 1024**3)
 
 
 def gpu_reserve_bytes(total_vram_bytes: int | None) -> int:
@@ -802,12 +815,15 @@ def estimate_llama_fit(
         ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
         need_text = f"~{estimated_need / gib:.1f} GiB"
         # Adreno OpenCL on ARM64 shares system memory; never double-count VRAM + RAM.
-        if estimated_need <= ram_headroom:
+        gpu_limit = adreno_gpu_bytes(total_phys_bytes)
+        gpu_budget = min(avail_phys_bytes, gpu_limit)
+        gpu_ratio = 0.0
+        if estimated_need <= min(ram_headroom, gpu_limit):
             tier = "comfortable"
             offload_mode = "full_gpu"
             rec_ngl = 99
             label = f"Fits in shared memory on Adreno OpenCL with {ctx_text} context ({need_text})"
-        elif estimated_need <= avail_phys_bytes:
+        elif estimated_need <= gpu_budget:
             tier = "tight"
             offload_mode = "full_gpu"
             rec_ngl = 99
@@ -815,9 +831,11 @@ def estimate_llama_fit(
         elif int(weight_bytes * 0.5) + kv_bytes <= avail_phys_bytes:
             tier = "tight"
             offload_mode = "partial_gpu"
-            ratio = max(0.25, min(0.75, (avail_phys_bytes - kv_bytes) / max(1, weight_bytes)))
+            # Each layer on the GPU brings its share of the conversation with it.
+            ratio = max(0.0, min(0.95, (gpu_budget - runtime_overhead - extra_vram) / max(1, weight_bytes + kv_bytes)))
             total_layers = int(layer_count) if isinstance(layer_count, int) and layer_count > 0 else 32
             rec_ngl = max(1, int(total_layers * ratio))
+            gpu_ratio = rec_ngl / total_layers
             label = f"Partial Adreno OpenCL offload (~{rec_ngl}/{total_layers} layers) in shared memory ({need_text})"
         else:
             tier = "exceeds"
@@ -830,10 +848,9 @@ def estimate_llama_fit(
             gpu_kv_bytes = kv_bytes
             spill_ram_bytes = 0
         elif offload_mode == "partial_gpu":
-            gpu_ratio = rec_ngl / max(1, total_layers)
             gpu_model_bytes = int(weight_bytes * gpu_ratio) + runtime_overhead
             gpu_drafter_bytes = extra_vram
-            gpu_kv_bytes = kv_bytes
+            gpu_kv_bytes = int(kv_bytes * gpu_ratio)
             spill_ram_bytes = max(0, estimated_need - gpu_model_bytes - gpu_drafter_bytes - gpu_kv_bytes)
         else:
             gpu_model_bytes = 0
@@ -858,7 +875,7 @@ def estimate_llama_fit(
                 "ramBytes": spill_ram_bytes,
                 "sharedBytes": estimated_need,
                 "unifiedMemory": True,
-                "vramBudgetBytes": avail_phys_bytes,
+                "vramBudgetBytes": gpu_budget,
                 "isMoe": moe_active,
                 "drafterBytes": extra_vram,
             },
@@ -1346,7 +1363,10 @@ def analyze_hf_siblings(
                 )
             else:
                 largest = model_context_length or 32_768
-                mem_fit = fit_at(chat_context_for_memory(largest, fit_at))
+                mem_fit = fit_at(
+                    gpu_chat_context(largest, fit_at, is_moe) if runtime_id == "llama-opencl"
+                    else chat_context_for_memory(largest, fit_at)
+                )
             coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
             usable_fit = fit_at(usable)
         else:
