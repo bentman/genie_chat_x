@@ -740,6 +740,22 @@ def estimate_llama_fit(
             offload_mode = "cpu_only"
             rec_ngl = 0
             label = f"Exceeds shared memory ({need_text} needed at {ctx_text} context)"
+        if offload_mode == "full_gpu":
+            gpu_model_bytes = max(0, estimated_need - extra_vram - kv_bytes)
+            gpu_drafter_bytes = extra_vram
+            gpu_kv_bytes = kv_bytes
+            spill_ram_bytes = 0
+        elif offload_mode == "partial_gpu":
+            gpu_ratio = rec_ngl / max(1, total_layers)
+            gpu_model_bytes = int(weight_bytes * gpu_ratio) + runtime_overhead
+            gpu_drafter_bytes = extra_vram
+            gpu_kv_bytes = kv_bytes
+            spill_ram_bytes = max(0, estimated_need - gpu_model_bytes - gpu_drafter_bytes - gpu_kv_bytes)
+        else:
+            gpu_model_bytes = 0
+            gpu_drafter_bytes = 0
+            gpu_kv_bytes = 0
+            spill_ram_bytes = estimated_need
         return {
             "tier": tier,
             "offloadMode": offload_mode,
@@ -751,14 +767,14 @@ def estimate_llama_fit(
             "availBytes": avail_phys_bytes,
             "availVramBytes": None,
             "memoryBreakdown": {
-                "vramBytes": 0,
-                "modelVramBytes": 0,
-                "drafterVramBytes": 0,
-                "kvVramBytes": 0,
-                "ramBytes": estimated_need,
+                "vramBytes": gpu_model_bytes + gpu_drafter_bytes + gpu_kv_bytes,
+                "modelVramBytes": gpu_model_bytes,
+                "drafterVramBytes": gpu_drafter_bytes,
+                "kvVramBytes": gpu_kv_bytes,
+                "ramBytes": spill_ram_bytes,
                 "sharedBytes": estimated_need,
                 "unifiedMemory": True,
-                "vramBudgetBytes": 0,
+                "vramBudgetBytes": avail_phys_bytes,
                 "isMoe": moe_active,
                 "drafterBytes": extra_vram,
             },

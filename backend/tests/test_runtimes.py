@@ -532,7 +532,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             adapter = LlamaCppAdapter(mode="opencl", gguf_store=store, binary_path=str(srv))
             entry = {"name": "test-model", "precision": "Q4_0", "entryPath": str(gguf), "sizeBytes": 4 * 1024**3}
 
-            # 16 GB shared memory fit: no double counting (vramBytes == 0, unifiedMemory == True)
+            # 16 GB shared memory fit: breaks out shared GPU model/KV without double counting (ramBytes == 0, unifiedMemory == True)
             fit_16g = estimate_llama_fit(
                 4 * 1024**3,
                 runtime_id="llama-opencl",
@@ -544,7 +544,13 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             self.assertEqual(fit_16g["tier"], "comfortable")
             self.assertEqual(fit_16g["offloadMode"], "full_gpu")
             self.assertTrue(fit_16g["memoryBreakdown"]["unifiedMemory"])
-            self.assertEqual(fit_16g["memoryBreakdown"]["vramBytes"], 0)
+            self.assertGreater(fit_16g["memoryBreakdown"]["modelVramBytes"], 0)
+            self.assertGreater(fit_16g["memoryBreakdown"]["kvVramBytes"], 0)
+            self.assertEqual(fit_16g["memoryBreakdown"]["ramBytes"], 0)
+            self.assertEqual(
+                fit_16g["memoryBreakdown"]["vramBytes"] + fit_16g["memoryBreakdown"]["ramBytes"],
+                fit_16g["estimatedNeedBytes"],
+            )
 
             # Prefer Q4_0 for Adreno OpenCL performance, then Q4_K_M
             variants = [

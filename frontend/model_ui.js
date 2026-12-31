@@ -491,11 +491,12 @@ export function createModelUi(context) {
     const { vramSeg, drafterSeg, kvSeg, ramSeg } = segs;
     const mb = (mf && mf.memoryBreakdown) || {};
     const isCuda = runtimeId === 'llama-cuda';
+    const isUnified = Boolean(mb.unifiedMemory);
     const rawVram = Number(mb.vramBytes || 0);
     const kvVram = Number(mb.kvVramBytes ?? mf?.estimatedKvBytes ?? 0);
-    const drafterVram = Number(mb.drafterVramBytes ?? 0) + (isCuda && !mb.drafterVramBytes ? drafterMem : 0);
+    const drafterVram = Number(mb.drafterVramBytes ?? 0) + ((isCuda || isUnified) && !mb.drafterVramBytes ? drafterMem : 0);
     const modelVram = mb.modelVramBytes != null ? Number(mb.modelVramBytes) : Math.max(0, rawVram - kvVram - drafterVram);
-    const ramUsed = Number(mb.ramBytes || 0) + (!isCuda ? drafterMem : 0);
+    const ramUsed = Number(mb.ramBytes || 0) + (!(isCuda || isUnified) ? drafterMem : 0);
     const vramBudget = Number(mb.vramBudgetBytes || mf?.availVramBytes || mf?.availBytes || 0);
     const totalScale = Math.max(vramBudget, modelVram + drafterVram + kvVram + ramUsed, 1);
 
@@ -517,12 +518,12 @@ export function createModelUi(context) {
     }
     if (legendEl) {
       const parts = [];
-      if (modelVram > 0) parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(modelVram)} Model VRAM`);
+      if (modelVram > 0) parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(modelVram)} ${isUnified ? 'Model (Shared GPU)' : 'Model VRAM'}`);
       if (drafterVram > 0) parts.push(`<span class="hf-dot hf-dot-drafter"></span>${formatSize(drafterVram)} Drafter`);
       if (kvVram > 0) parts.push(`<span class="hf-dot hf-dot-kv"></span>${formatSize(kvVram)} Context`);
       if (ramUsed > 0) parts.push(`<span class="hf-dot hf-dot-ram"></span>${formatSize(ramUsed)} ${mb.isMoe ? 'MoE/RAM spill' : 'System RAM'}`);
-      const usedVram = modelVram + drafterVram + kvVram;
-      if (vramBudget > usedVram) parts.push(`${formatSize(vramBudget - usedVram)} free margin`);
+      const usedBudget = modelVram + drafterVram + kvVram + (isUnified ? ramUsed : 0);
+      if (vramBudget > usedBudget) parts.push(`${formatSize(vramBudget - usedBudget)} free margin`);
       legendEl.innerHTML = parts.join(' · ');
     }
   }
