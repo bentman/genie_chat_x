@@ -1299,6 +1299,12 @@ input[type="checkbox"] { accent-color: var(--accent); }
   gap: 8px;
   min-width: 0;
 }
+.panel-row-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.panel-row-badges:empty { display: none; }
 .panel-row strong {
   min-width: 0;
   font-weight: 600;

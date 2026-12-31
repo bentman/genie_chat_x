@@ -34,6 +34,7 @@ from app.api.models import (
     PullJobManager,
     inspect_hf_repo,
     list_aihub_models,
+    recommend_hf_model,
     search_hf_gguf,
 )
 from app.api.search import SearchConfigStore, SearchError, run_search
@@ -510,6 +511,24 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                 sort = (qs.get("sort") or ["trending_score"])[0]
                 try:
                     self._send_json(HTTPStatus.OK, {"results": search_hf_gguf(q, sort=sort)})
+                except ModelActionError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/models/hf/recommend":
+                active = services.runtimes.get_active()
+                try:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "recommendation": recommend_hf_model(
+                                (qs.get("family") or [""])[0],
+                                runtime_id=active.runtime_id,
+                                env_report=services.environment,
+                                hf_cache_dir=getattr(active, "hf_cache_dir", None),
+                            )
+                        },
+                    )
                 except ModelActionError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return

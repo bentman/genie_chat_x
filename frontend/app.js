@@ -1511,26 +1511,39 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
       }
       hfExploreSplit?.classList.remove('hidden');
       const firstRepo = rows.find((r) => !r.gated) || rows[0];
-      for (const r of rows) {
+      let userPicked = false;
+      const selectRow = (row, repo) => {
+        for (const el of hfResults.querySelectorAll('.panel-row[aria-pressed="true"]')) {
+          el.setAttribute('aria-pressed', 'false');
+        }
+        row.setAttribute('aria-pressed', 'true');
+        void inspectHfRepo(repo);
+      };
+      const addBadge = (row, text, state, title) => {
+        const badge = document.createElement('span');
+        badge.className = 'status-badge';
+        if (state) badge.dataset.state = state;
+        if (title) badge.title = title;
+        badge.textContent = text;
+        row.querySelector('.panel-row-badges').prepend(badge);
+      };
+      const buildRow = (r) => {
         const isSelected = r === firstRepo;
         const shortName = r.id.split('/').pop();
         const owner = r.id.split('/')[0];
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'panel-row';
+        row.dataset.repo = r.id;
         row.setAttribute('aria-pressed', String(isSelected));
 
         const head = document.createElement('span');
         head.className = 'panel-row-head';
         const name = document.createElement('strong');
         name.textContent = shortName;
+        const badges = document.createElement('span');
+        badges.className = 'panel-row-badges';
         head.appendChild(name);
-        if (r.gated) {
-          const gated = document.createElement('span');
-          gated.className = 'status-badge';
-          gated.textContent = 'Needs sign-in';
-          head.appendChild(gated);
-        }
 
         const meta = document.createElement('span');
         meta.className = 'subtitle';
@@ -1541,18 +1554,42 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
           `${hfCompactFmt.format(r.downloads || 0)} downloads`,
         ].filter(Boolean).join(' · ');
 
-        row.append(head, meta);
+        row.append(head, badges, meta);
+        // GenieX has no use for a drafter, so the badge is for llama only.
+        if (r.hasDrafter && currentStatus && currentStatus.activeRuntime !== 'geniex') {
+          addBadge(row, 'Drafter included', '', 'Comes with a small helper model that can make answers faster.');
+        }
+        if (r.gated) addBadge(row, 'Needs sign-in');
         row.addEventListener('click', () => {
-          for (const el of hfResults.querySelectorAll('.panel-row[aria-pressed="true"]')) {
-            el.setAttribute('aria-pressed', 'false');
-          }
-          row.setAttribute('aria-pressed', 'true');
-          void inspectHfRepo(r.id);
+          userPicked = true;
+          selectRow(row, r.id);
           row.focus({ preventScroll: true });
         });
-        hfResults.appendChild(row);
-      }
+        return row;
+      };
+      for (const r of rows) hfResults.appendChild(buildRow(r));
       void inspectHfRepo(firstRepo.id);
+
+      if (!hfSelectedFamily || typed) return;
+      const found = hfSearchStatus?.textContent || '';
+      if (hfSearchStatus) hfSearchStatus.textContent = `${found} Checking which one suits this PC…`;
+      let pick = null;
+      try {
+        pick = (await apiJson(`/api/models/hf/recommend?family=${encodeURIComponent(hfSelectedFamily)}`)).recommendation;
+      } catch { /* The list is still useful without a recommendation. */ }
+      if (req !== hfSearchRequest) return;
+      if (!pick?.model) {
+        if (hfSearchStatus) hfSearchStatus.textContent = [found, pick?.reason].filter(Boolean).join(' ');
+        return;
+      }
+      const best = [...hfResults.children].find((el) => el.dataset.repo === pick.model.id) || buildRow(pick.model);
+      addBadge(best, 'Recommended', 'ready', `This is ${pick.reason}`);
+      hfResults.prepend(best);
+      if (hfSearchStatus) hfSearchStatus.textContent = `${found} Recommended: ${pick.model.id.split('/').pop()}, ${pick.reason}`;
+      if (!userPicked) {
+        hfResults.scrollTop = 0;
+        if (pick.model.id !== firstRepo.id) selectRow(best, pick.model.id);
+      }
     } catch (err) {
       if (req !== hfSearchRequest) return;
       hfExploreSplit?.classList.add('hidden');

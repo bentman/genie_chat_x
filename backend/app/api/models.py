@@ -18,6 +18,7 @@ from app.api.model_catalog import (
     inspect_hf_repo,
     list_aihub_models,
     parse_aihub_table,
+    recommend_hf_model,
     search_hf_gguf,
 )
 from app.api.model_support import ModelActionError, _ANSI_RE, _path_size_bytes, _resolve_hf_token

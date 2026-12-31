@@ -29,6 +29,7 @@ from app.api.model_catalog import (
     _classify_gguf_compatibility,
     _classify_llama_gguf_compatibility,
     _detect_quant_tag,
+    recommend_hf_model,
     search_hf_gguf,
 )
 from app.api.models import (
@@ -438,12 +439,20 @@ class ModelAdvisorTests(unittest.TestCase):
 
         # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
-                  (("Q3_K_M", 8), ("Q4_K_M", 9), ("Q6_K", 8), ("Q8_0", 11))]
+                  (("Q3_K_M", 7), ("Q4_K_M", 6), ("Q6_K", 7), ("Q8_0", 11))]
         card = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
         def suggested(measured: dict | None = None) -> dict:
             return analyze_hf_siblings(quants, avail_bytes=32 * 1024**3, total_bytes=64 * 1024**3,
                                        runtime_id="llama-cuda", env_report=card, measured=measured)
         self.assertEqual([v["precision"] for v in suggested()["variants"] if v["recommended"]], ["Q6_K"])
+        # Not when the vision file or too little context leaves no room, nor for old formats; removed ones are not listed.
+        def picked(files: tuple, context: int = 32768) -> list[str]:
+            res = analyze_hf_siblings([{"rfilename": f"{n}.gguf", "size": int(gib * 1024**3)} for n, gib in files],
+                                      avail_bytes=32 * 1024**3, total_bytes=64 * 1024**3, runtime_id="llama-cuda",
+                                      env_report=card, model_context_length=context)
+            return [v["precision"] for v in res["variants"] if v["recommended"]]
+        self.assertEqual(picked((("M-Q4_K_M", 5), ("M-Q8_0", 7.5), ("mmproj-F16", 1))), ["Q4_K_M"])
+        self.assertEqual(picked((("M-Q4_K_M", 5), ("M-Q4_1", 6), ("M-Q4_0_4_4", 5), ("M-Q4_0_8_8", 5))), ["Q4_K_M"])
         # llama's measured memory replaces the estimate for a downloaded version.
         q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
         self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))
@@ -489,6 +498,36 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(rows[0]["architecture"], "qwen3moe")
         with self.assertRaises(ModelActionError):
             search_hf_gguf("qwen", sort="bogus")
+
+        # Choosing a family recommends its largest official model that fits, not a bigger or more popular remix.
+        def repo(repo_id: str, base: str, billions: float, downloads: int, *files: str) -> dict:
+            return {
+                "id": repo_id, "downloads": downloads, "gated": False, "private": False, "createdAt": "2026-04-01T00:00:00.000Z",
+                "pipeline_tag": "text-generation", "tags": [f"base_model:quantized:{base}"],
+                "gguf": {"architecture": "gemma4", "total": int(billions * 1e9), "context_length": 131072},
+                "siblings": [{"rfilename": f} for f in files],
+            }
+        family = [
+            repo("someone/gemma-4-12b-remix-GGUF", "someone/gemma-4-12b-remix", 12, 900_000, "g-Q4_K_M.gguf"),
+            repo("unsloth/gemma-4-31B-it-GGUF", "google/gemma-4-31B-it", 31, 500_000, "g-Q4_K_M.gguf"),
+            repo("unsloth/gemma-4-12b-it-GGUF", "google/gemma-4-12b-it", 12, 400_000, "g-Q4_K_M.gguf", "mtp-gemma-4-12b-it.gguf"),
+            repo("unsloth/gemma-4-E2B-it-GGUF", "google/gemma-4-E2B-it", 5, 450_000, "g-Q4_K_M.gguf"),
+        ]
+        variant = {"precision": "Q4_K_M", "recommended": True,
+                   "memoryFit": {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 65536}}
+        def recommend(rows: list[dict], gib: int) -> dict:
+            env = {"gpus": [{"vendor": "nvidia", "totalVramBytes": gib * 1024**3}]}
+            with (
+                patch("app.api.model_catalog._hf_get_json", return_value=rows),
+                patch("app.api.model_catalog.inspect_hf_repo", return_value={"variants": [variant]}),
+            ):
+                return recommend_hf_model("gemma", runtime_id="llama-cuda", env_report=env)
+        best = recommend(family, 12)
+        self.assertEqual((best["model"]["id"], best["model"]["hasDrafter"]), ("unsloth/gemma-4-12b-it-GGUF", True))
+        self.assertIn("12 GB graphics card", best["reason"])
+        nothing = recommend(family[:2], 12)
+        self.assertIsNone(nothing["model"])
+        self.assertIn("No current official Gemma model fits well", nothing["reason"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):

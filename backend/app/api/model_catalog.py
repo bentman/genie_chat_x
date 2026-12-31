@@ -173,6 +173,35 @@ _SEARCH_RESULT_MAX = 60
 _COMPANION_ARCHES = frozenset({"dflash", "eagle3", "clip"})
 _MOE_NAME_RE = re.compile(r"-A\d+B\b|moe", re.IGNORECASE)
 
+# Who makes each model family on the Explore tab. A model is official when its maker published it,
+# or a repackager converted it to GGUF from the maker's own model.
+_FAMILY_MAKERS = {
+    "qwen": ("Qwen",), "deepseek": ("deepseek-ai",), "gemma": ("google",), "llama": ("meta-llama",),
+    "mistral": ("mistralai",), "glm": ("zai-org",), "nemotron": ("nvidia",), "lfm": ("LiquidAI",),
+    "muse": ("meta-models",), "granite": ("ibm-granite",), "minicpm": ("openbmb",),
+}
+_MAKERS = frozenset(org for orgs in _FAMILY_MAKERS.values() for org in orgs)
+_REPACKAGERS = frozenset({"unsloth", "ggml-org", "bartowski", "lmstudio-community"})
+_CHAT_PIPELINES = frozenset({"", "text-generation", "image-text-to-text", "any-to-any"})
+_NOT_GENERAL_CHAT_RE = re.compile(
+    r"(?:^|[-_.])(?:ocr|audio|asr|speech|voice|tts|embed\w*|rerank\w*|guard\w*|safeguard|docling|math|base|mobile)(?=[-_.]|$)",
+    re.IGNORECASE,
+)
+
+
+def _official_maker(item: dict[str, object]) -> str | None:
+    """The maker of a general chat model published by them or converted from their own model, else None."""
+    owner, _, name = str(item.get("id") or "").partition("/")
+    if str(item.get("pipeline_tag") or "") not in _CHAT_PIPELINES or _NOT_GENERAL_CHAT_RE.search(name):
+        return None
+    if owner in _MAKERS:
+        return owner
+    if owner not in _REPACKAGERS:
+        return None
+    prefix = "base_model:quantized:"
+    bases = {str(t)[len(prefix):].split("/")[0] for t in item.get("tags") or [] if str(t).startswith(prefix)}
+    return next(iter(bases)) if len(bases) == 1 and bases <= _MAKERS else None
+
 
 def _is_chat_hf_item(item: dict[str, object]) -> bool:
     gguf = item.get("gguf") if isinstance(item.get("gguf"), dict) else {}
@@ -221,6 +250,9 @@ def search_hf_gguf(
         ("expand", "gguf"),
         ("expand", "lastModified"),
         ("expand", "siblings"),
+        ("expand", "tags"),
+        ("expand", "createdAt"),
+        ("expand", "pipeline_tag"),
     ]
     if clean:
         params.append(("search", clean))
@@ -251,6 +283,12 @@ def search_hf_gguf(
                 "parameters": int(total_params) if isinstance(total_params, (int, float)) and total_params > 0 else None,
                 "contextLength": int(ctx_len) if isinstance(ctx_len, int) and ctx_len > 0 else None,
                 "isMoe": bool(_MOE_NAME_RE.search(repo_id)),
+                "hasDrafter": any(
+                    str(s.get("rfilename") or "").lower().endswith(".gguf") and is_draft_gguf(str(s["rfilename"]))
+                    for s in item.get("siblings") or [] if isinstance(s, dict)
+                ),
+                "createdAt": str(item.get("createdAt") or "") or None,
+                "officialMaker": _official_maker(item),
             }
         )
         if len(out) >= limit:
@@ -1017,11 +1055,19 @@ def measured_gpu_need(binary: str, model_path: str, model_context: int) -> Calla
 # Below four bits answers get noticeably worse, so a smaller version is offered but never suggested.
 _LOW_BITS_RE = re.compile(r"Q[1-3]_")
 _UNCOMPRESSED = frozenset({"F32", "F16", "BF16"})
+# Older or special formats: bigger than Q4_K_M without being closer to the original.
+_SIMPLE_FORMATS = frozenset({"Q4_0", "Q4_1", "Q5_0", "Q5_1", "NVFP4", "MXFP4"})
+# llama.cpp removed these ("use Q4_0 with runtime repacking"), so files in them no longer load.
+_REMOVED_FORMATS_RE = re.compile(r"Q4_0_[48]_[48]", re.IGNORECASE)
 # Room for the conversation beside the model on the GPU.
 _CONVERSATION_BYTES = 2 * 1024**3
+# Less context than this runs out quickly with web pages or files in the chat.
+_USABLE_CONTEXT = 16_384
 
 
-def recommended_precision(variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None) -> str | None:
+def recommended_precision(
+    variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None, model_context: int | None = None
+) -> str | None:
     """The version to try first: the closest to the original that stays quick here (from JARVISv7)."""
     usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds"]
     if runtime_id == "llama-cuda" and gpu_total_bytes:
@@ -1029,8 +1075,9 @@ def recommended_precision(variants: list[dict[str, object]], *, runtime_id: str,
         room = gpu_total_bytes - 2 * 1024**3 - _CONVERSATION_BYTES
         on_gpu = [
             v for v in usual
-            if v["modelBytes"] <= room
-            and v["precision"] not in _UNCOMPRESSED
+            if v["modelBytes"] + int(v.get("projectorBytes") or 0) <= room
+            and int(v["memoryFit"].get("recommendedContext") or 0) >= min(_USABLE_CONTEXT, model_context or _USABLE_CONTEXT)
+            and v["precision"] not in _UNCOMPRESSED | _SIMPLE_FORMATS
             and not _LOW_BITS_RE.search(v["precision"])
         ]
         if on_gpu:
@@ -1144,7 +1191,7 @@ def analyze_hf_siblings(
         if not isinstance(sib, dict):
             continue
         rfilename = str(sib.get("rfilename") or "")
-        if not rfilename.lower().endswith(".gguf"):
+        if not rfilename.lower().endswith(".gguf") or _REMOVED_FORMATS_RE.search(rfilename):
             continue
         lfs = sib.get("lfs") if isinstance(sib.get("lfs"), dict) else {}
         size = int(sib.get("size") or lfs.get("size") or 0)
@@ -1287,7 +1334,8 @@ def analyze_hf_siblings(
         )
     )
     best = recommended_precision(
-        variants, runtime_id=runtime_id, gpu_total_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None
+        variants, runtime_id=runtime_id, gpu_total_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
+        model_context=model_context_length,
     )
     for variant in variants:
         variant["recommended"] = variant["precision"] == best
@@ -1441,4 +1489,86 @@ def inspect_hf_repo(
         "drafters": repo_drafters,
         "memory": mem,
         "runtimeAdvisorNote": advisor_note,
+    }
+
+
+# Without a graphics card of its own, a PC runs bigger models than this too slowly for everyday chat.
+_SHARED_MEMORY_MAX_PARAMS = 9_500_000_000
+_RECOMMEND_TRIES = 4
+
+
+def recommend_hf_model(
+    family: str,
+    *,
+    runtime_id: str,
+    env_report: dict[str, object] | None = None,
+    hf_cache_dir: Path | None = None,
+) -> dict[str, object] | None:
+    """The family's model to try first here: official, current, widely used, and the largest that fits.
+
+    Returns {"model": search row or None, "precision", "reason"}, or None when nothing can be said.
+    """
+    makers = _FAMILY_MAKERS.get(family)
+    if not makers:
+        return None
+    gpus = (env_report or {}).get("gpus") or []
+    gpu_total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
+    on_gpu = runtime_id == "llama-cuda"
+    if on_gpu and not gpu_total:
+        return None
+    # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
+    room = gpu_total - 2 * 1024**3 if on_gpu else get_memory_info()["availBytes"]
+    official = [
+        r for r in search_hf_gguf(family, sort="downloads", limit=_SEARCH_FETCH_LIMIT)
+        if r["officialMaker"] in makers and r["parameters"] and not r["gated"] and not r["private"]
+    ]
+    if not official:
+        return None
+    fitting = [
+        r for r in official
+        if r["parameters"] * 0.55 <= room and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
+    ]
+    # Leave out earlier generations and little-used ones: within a year of the newest, a tenth of the most downloads.
+    newest = max((str(r["createdAt"] or "") for r in fitting), default="")
+    year_before = f"{int(newest[:4]) - 1}{newest[4:]}" if newest[:4].isdigit() else ""
+    current = [r for r in fitting if str(r["createdAt"] or "") >= year_before]
+    popular = max((r["downloads"] for r in current), default=0) / 10
+    # Sizes within 5% are the same model packaged by different publishers: the most downloaded goes first.
+    ranked: list[dict[str, object]] = []
+    for row in sorted((r for r in current if r["downloads"] >= popular), key=lambda r: (-r["parameters"], -r["downloads"])):
+        same = [i for i, r in enumerate(ranked) if r["parameters"] <= row["parameters"] * 1.05 and r["downloads"] < row["downloads"]]
+        ranked.insert(same[0] if same else len(ranked), row)
+
+    label = family.upper() if family in ("glm", "lfm") else {"deepseek": "DeepSeek", "minicpm": "MiniCPM"}.get(family, family.title())
+    place = f"your {gpu_total / 1024**3:.0f} GB graphics card" if on_gpu else "this PC's free memory"
+    unsure = False
+    tried: set[int] = set()
+    for row in ranked:
+        size = round(row["parameters"] / 5e8)
+        if size in tried:
+            continue
+        if len(tried) == _RECOMMEND_TRIES:
+            break
+        tried.add(size)
+        try:
+            details = inspect_hf_repo(row["id"], runtime_id=runtime_id, env_report=env_report, hf_cache_dir=hf_cache_dir)
+        except ModelActionError:
+            unsure = True
+            continue
+        best = next((v for v in details["variants"] if v["recommended"] and _QUANT_RE.search(v["precision"])), None)
+        fit = best["memoryFit"] if best else {}
+        context = int(fit.get("recommendedContext") or 0)
+        enough = min(_USABLE_CONTEXT, row["contextLength"] or _USABLE_CONTEXT)
+        if fit.get("tier") != "comfortable" or (on_gpu and (fit.get("offloadMode") != "full_gpu" or context < enough)):
+            continue
+        reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
+        if runtime_id != "llama-cpu":
+            reason += f", with room for long chats (about {round(context / 1000)}K tokens)"
+        return {"model": row, "precision": best["precision"], "reason": f"{reason}."}
+    if unsure:
+        return None
+    return {
+        "model": None,
+        "precision": None,
+        "reason": f"No current official {label} model fits well in {place}. Bigger ones may still run, but slowly.",
     }
