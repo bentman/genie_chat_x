@@ -1583,9 +1583,9 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         return;
       }
       const best = [...hfResults.children].find((el) => el.dataset.repo === pick.model.id) || buildRow(pick.model);
-      addBadge(best, 'Recommended', 'ready', `This is ${pick.reason}`);
+      addBadge(best, 'Suggested', 'ready', `This is ${pick.reason}`);
       hfResults.prepend(best);
-      if (hfSearchStatus) hfSearchStatus.textContent = `${found} Recommended: ${pick.model.id.split('/').pop()}, ${pick.reason}`;
+      if (hfSearchStatus) hfSearchStatus.textContent = `${found} Suggested: ${pick.model.id.split('/').pop()}, ${pick.reason}`;
       if (!userPicked) {
         hfResults.scrollTop = 0;
         if (pick.model.id !== firstRepo.id) selectRow(best, pick.model.id);
