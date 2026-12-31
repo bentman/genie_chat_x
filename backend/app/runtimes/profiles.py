@@ -17,7 +17,9 @@ BUILTIN_PRESETS_PATH = Path(__file__).resolve().with_name("builtin_profiles.json
 MAX_TOKENS_SETTING = 16_777_216
 PROFILE_TOP_KEYS = ("systemPrompt", "contextSize", "maxTokens", "sampling", "think", "llama", "geniex")
 SAMPLER_KEYS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty")
-THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "thinkSampling")
+THINK_KEYS = ("supported", "defaultEnabled", "reasoningBudget", "reasoningEffort", "thinkSampling")
+# The levels `llama serve --reasoning-effort` names; "default" keeps the model's own.
+REASONING_EFFORTS = ("default", "minimal", "low", "medium", "high", "xhigh", "max")
 LLAMA_KEYS = (
     "gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "noKvOffload", "drafter",
     "moeMode", "moeCacheMib", "nCpuMoe",
@@ -236,6 +238,10 @@ def validate_profile_patch(raw: object) -> dict[str, Any]:
                             low=-1,
                             high=MAX_TOKENS_SETTING,
                         )
+                    elif tkey == "reasoningEffort":
+                        if tval not in (None, "", *REASONING_EFFORTS):
+                            raise ValueError(f"think.reasoningEffort must be one of: {', '.join(REASONING_EFFORTS)}.")
+                        t_clean["reasoningEffort"] = tval or None
                     elif tkey == "thinkSampling":
                         t_clean["thinkSampling"] = _validate_sampling_dict(tval, prefix="think.thinkSampling")
                 cleaned["think"] = t_clean

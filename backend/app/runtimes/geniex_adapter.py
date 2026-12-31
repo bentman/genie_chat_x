@@ -338,8 +338,9 @@ class GenieXAdapter(RuntimeAdapter):
                     + ")."
                 )
             think_cfg = profile.get("think") if isinstance(profile.get("think"), dict) else {}
-            if think_cfg.get("reasoningBudget") is not None:
-                disclosures.append("Qualcomm GenieX does not support reasoningBudget; ignored.")
+            for field in ("reasoningBudget", "reasoningEffort"):
+                if think_cfg.get(field) is not None:
+                    disclosures.append(f"Qualcomm GenieX does not support {field}; ignored.")
             if profile.get("contextSize") is not None and not is_gguf:
                 disclosures.append(
                     f"QAIRT model '{model}' uses a fixed 4096 context on GenieX; profile contextSize ({profile['contextSize']}) applies only to GGUF models."

@@ -1674,6 +1674,7 @@ import { formatStatsText, renderFormattedText, renderMessageSteps, renderSources
         supported: boolOrNull(profThinkSupported),
         defaultEnabled: boolOrNull(profThinkDefault),
         reasoningBudget: profReasoningBudgetField.classList.contains('hidden') ? null : numOrNull(profReasoningBudget),
+        reasoningEffort: profReasoningBudgetField.classList.contains('hidden') ? null : strOrNull(document.getElementById('profReasoningEffort')),
       },
       llama: profGpuLayersField.classList.contains('hidden')
         ? { drafter: strOrNull(document.getElementById('profDrafter')) }

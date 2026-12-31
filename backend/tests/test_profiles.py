@@ -159,6 +159,7 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
 
             invalid_cases = [
                 ("openbmb/MiniCPM5-2B-GGUF", {"sampling": {"temperature": 3.5}}),
+                ("openbmb/MiniCPM5-2B-GGUF", {"think": {"reasoningEffort": "extreme"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"flashAttn": "off", "kvCacheTypeV": "q8_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"kvCacheTypeK": "q4_0"}}),
                 ("openbmb/MiniCPM5-2B-GGUF", {"llama": {"noKvOffload": "yes"}}),
@@ -219,6 +220,7 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             adapter._supports_flash_attn = True
             adapter._supports_kv_type_k = True
             adapter._supports_kv_type_v = True
+            adapter._help_text = "--reasoning-effort LEVEL"
 
             # kvCacheTypeV='q8_0' with unset flashAttn auto-enables -fa on
             _, preset, _ = adapter._build_launch_command(
@@ -231,11 +233,11 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 threads=8,
                 model="openbmb/MiniCPM5-2B-GGUF:Q8_0",
                 profile={
-                    "think": {"reasoningBudget": 1024},
+                    "think": {"reasoningBudget": 1024, "reasoningEffort": "low"},
                     "llama": {"kvCacheTypeK": "q8_0", "kvCacheTypeV": "q8_0"},
                 },
             )
-            for line in ("flash-attn = on", "cache-type-k = q8_0", "cache-type-v = q8_0", "reasoning-budget = 1024",
+            for line in ("flash-attn = on", "cache-type-k = q8_0", "cache-type-v = q8_0", "reasoning-budget = 1024", "reasoning-effort = low",
                          "ctx-size = 8192", "gpu-layers = 99"):
                 self.assertIn(f"\n{line}\n", preset)
             cmd_server, preset_server, _ = adapter._build_launch_command(

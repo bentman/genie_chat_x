@@ -561,7 +561,7 @@ export function createModelUi(context) {
   function populateProfileFormFromResolved(resolved) {
     state.editingResolved = resolved;
     const isGeniex = getCurrentStatus() && getCurrentStatus().activeRuntime === 'geniex';
-    for (const el of [profReasoningBudgetField, profGpuLayersField, profFlashAttnField, profKvKField, profKvVField]) {
+    for (const el of [profReasoningBudgetField, document.getElementById('profReasoningEffortField'), profGpuLayersField, profFlashAttnField, profKvKField, profKvVField]) {
       el.classList.toggle('hidden', isGeniex);
     }
     serverFields.classList.toggle('hidden', isGeniex);
@@ -668,6 +668,9 @@ export function createModelUi(context) {
     profThinkDefault.value = lThink.defaultEnabled === true ? 'true' : (lThink.defaultEnabled === false ? 'false' : '');
     profReasoningBudget.value = numVal(lThink.reasoningBudget);
     profReasoningBudget.placeholder = phVal(iThink.reasoningBudget, 'Inherit (-1 = unrestricted)');
+    const effort = document.getElementById('profReasoningEffort');
+    effort.value = lThink.reasoningEffort || '';
+    effort.options[0].textContent = phVal(iThink.reasoningEffort, "Inherit (model's default)");
 
     profGpuLayers.value = numVal(lLlama.gpuLayers);
     profGpuLayers.placeholder = phVal(iLlama.gpuLayers, 'Inherit auto-fit');

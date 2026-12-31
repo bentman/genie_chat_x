@@ -297,6 +297,18 @@
                     </select>
                   </label>
                   <label class="field" id="profReasoningBudgetField"><span>Reasoning Budget (tokens)</span><input type="number" id="profReasoningBudget" min="-1" step="128" placeholder="Inherit (-1 = unrestricted)" /></label>
+                  <label class="field" id="profReasoningEffortField" title="How hard the model thinks before it answers. Works only for models that offer effort levels."><span>Reasoning Effort</span>
+                    <select id="profReasoningEffort">
+                      <option value="">Inherit (model's default)</option>
+                      <option value="default">Model's default</option>
+                      <option value="minimal">Minimal</option>
+                      <option value="low">Low (quicker answers)</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="xhigh">Extra high</option>
+                      <option value="max">Max (slowest)</option>
+                    </select>
+                  </label>
                   <label class="field hidden" id="profMoeModeField"><span>Model split (MoE)</span>
                     <select id="profMoeMode">
                       <option value="">Automatic (recommended)</option>

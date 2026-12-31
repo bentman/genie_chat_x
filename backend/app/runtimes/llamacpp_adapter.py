@@ -470,6 +470,19 @@ class LlamaCppAdapter(RuntimeAdapter):
                 f"Installed llama.exe does not support --reasoning-budget; custom budget ({prof_budget}) was not applied."
             )
 
+        reasoning_effort = think_cfg.get("reasoningEffort")
+        if reasoning_effort:
+            if think_supported is False:
+                disclosures.append(f"reasoningEffort ({reasoning_effort}) ignored because Think is unsupported for this model.")
+                reasoning_effort = None
+            elif "--reasoning-effort" in self._help_text:
+                extra.extend(["--reasoning-effort", str(reasoning_effort)])
+            else:
+                disclosures.append(
+                    f"Installed llama.exe does not support --reasoning-effort; reasoning effort ({reasoning_effort}) was not applied."
+                )
+                reasoning_effort = None
+
         flash_cfg = llama_cfg.get("flashAttn")
         kv_k_cfg = llama_cfg.get("kvCacheTypeK")
         kv_v_cfg = llama_cfg.get("kvCacheTypeV")
@@ -531,7 +544,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             else:
                 disclosures.append("Installed llama.exe does not support --no-kv-offload; KV cache remains on GPU.")
 
-        sig_part = (reasoning_fmt_eff, reasoning_budget_eff, flash_eff, kv_k_eff, kv_v_eff, no_kvo_eff)
+        sig_part = (reasoning_fmt_eff, reasoning_budget_eff, reasoning_effort, flash_eff, kv_k_eff, kv_v_eff, no_kvo_eff)
         return extra, sig_part, disclosures
 
     def _llama_process_env(self, binary: str, env_report: dict[str, Any] | None) -> tuple[dict[str, str] | None, str | None]:
@@ -1021,8 +1034,9 @@ class LlamaCppAdapter(RuntimeAdapter):
         if profile.get("contextSize") is not None:
             unapplied.append("contextSize")
         think_cfg = profile.get("think") if isinstance(profile.get("think"), dict) else {}
-        if think_cfg.get("reasoningBudget") is not None:
-            unapplied.append("reasoningBudget")
+        for field in ("reasoningBudget", "reasoningEffort"):
+            if think_cfg.get(field) is not None:
+                unapplied.append(field)
         llama_cfg = profile.get("llama") if isinstance(profile.get("llama"), dict) else {}
         for field in ("gpuLayers", "flashAttn", "kvCacheTypeK", "kvCacheTypeV", "noKvOffload", "drafter", "moeMode", *LLAMA_SERVER_KEYS, "extraOptions"):
             if llama_cfg.get(field) is not None:
