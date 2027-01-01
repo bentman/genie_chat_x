@@ -1154,23 +1154,34 @@ export function createModelUi(context) {
               ? `Download ${selected.precision} + drafter (${formatSize(dlBytes)})`
               : `Download ${selected.precision} (${formatSize(dlBytes)})`);
           btn.addEventListener('click', () => {
-            const pullModel = () => startPull({
-              model: data.repo,
-              precision: selected.precision,
-              modelHub: 'hf',
-              expectedBytes: selected.totalBytes || 0,
-            });
-            if (installedKey && needsDrafterDl) {
-              void startPull({ id: selectedDrafter.id, sizeBytes: selectedDrafter.sizeBytes }, '/api/drafters/download', () => inspectHfRepo(repoId));
-            } else if (needsDrafterDl) {
-              void startPull(
-                { id: selectedDrafter.id, sizeBytes: selectedDrafter.sizeBytes },
-                '/api/drafters/download',
-                pullModel,
-              );
-            } else {
-              void pullModel();
+            const { precision, totalBytes } = selected;
+            const drafter = selectedDrafter;
+            // The drafter picked here becomes this version's choice; Automatic would pass over most of them.
+            const useDrafter = async () => {
+              await apiJson('/api/profiles', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key: installedKey || variantTarget, profile: { llama: { drafter: drafter.id } } }),
+              });
+              await refreshStatusAndInstalled();
+            };
+            const pullModel = (hasDrafter) => startPull(
+              { model: data.repo, precision, modelHub: 'hf', expectedBytes: totalBytes || 0 },
+              '/api/models/pull',
+              async (ok) => { if (ok && hasDrafter) await useDrafter(); },
+            );
+            if (!needsDrafterDl) {
+              void pullModel(Boolean(drafter));
+              return;
             }
+            void startPull({ id: drafter.id, sizeBytes: drafter.sizeBytes, model: drafter.file }, '/api/drafters/download', async (ok) => {
+              if (!installedKey) {
+                await pullModel(ok);
+                return;
+              }
+              if (ok) await useDrafter();
+              await inspectHfRepo(repoId);
+            });
           });
           actionRow.append(info, btn);
         }
@@ -1301,7 +1312,7 @@ export function createModelUi(context) {
             ? `Completed: ${st.target}`
             : `Failed: ${st.target}`;
           await refreshStatusAndInstalled();
-          if (onDone) await onDone();
+          if (onDone) await onDone(st.status === 'completed');
         } catch (err) {
           pullMsg.textContent = err.message;
         }
