@@ -468,14 +468,14 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual((on_4gb(3.5)["tier"], on_4gb(3.5)["memoryBreakdown"]["vramBudgetBytes"]), ("comfortable", 3 * 1024**3))
         self.assertEqual(on_4gb(0.5)["memoryBreakdown"]["vramBudgetBytes"], int(2.5 * 1024**3))  # another model loaded
 
-        # One version is suggested: the largest that leaves conversation room on the GPU, never a low-bit one.
+        # One version is suggested: Q4, or Q5 or Q6 when a long chat still fits beside it; never Q8 or a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
                   (("Q3_K_M", 7), ("Q4_K_M", 6), ("Q6_K", 7), ("Q8_0", 11))]
         card = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
         def suggested(measured: dict | None = None) -> dict:
             return analyze_hf_siblings(quants, avail_bytes=32 * 1024**3, total_bytes=64 * 1024**3,
                                        runtime_id="llama-cuda", env_report=card, measured=measured)
-        self.assertEqual([v["precision"] for v in suggested()["variants"] if v["recommended"]], ["Q6_K"])
+        self.assertEqual([v["precision"] for v in suggested()["variants"] if v["recommended"]], ["Q4_K_M"])
         # Not when the vision file or too little context leaves no room, nor for old formats; removed ones are not listed.
         def picked(files: tuple, context: int = 32768) -> list[str]:
             res = analyze_hf_siblings([{"rfilename": f"{n}.gguf", "size": int(gib * 1024**3)} for n, gib in files],
@@ -484,6 +484,11 @@ class ModelAdvisorTests(unittest.TestCase):
             return [v["precision"] for v in res["variants"] if v["recommended"]]
         self.assertEqual(picked((("M-Q4_K_M", 5), ("M-Q8_0", 7.5), ("mmproj-F16", 1))), ["Q4_K_M"])
         self.assertEqual(picked((("M-Q4_K_M", 5), ("M-Q4_1", 6), ("M-Q4_0_4_4", 5), ("M-Q4_0_8_8", 5))), ["Q4_K_M"])
+        # Too little room for a long chat beside Q6 or Q5 keeps it at Q4; the dynamic XL only when about the same size.
+        many = (("M-Q4_K_S", 4.8), ("M-Q4_K_M", 5), ("M-UD-Q4_K_XL", 5.3), ("M-Q5_K_M", 5.8), ("M-Q6_K", 6.7),
+                ("M-UD-Q6_K_XL", 7.9), ("M-Q8_0", 8.5), ("M-UD-Q8_K_XL", 9))
+        self.assertEqual(picked(many, 131072), ["UD-Q4_K_XL"])
+        self.assertEqual(picked(tuple((n, gib / 4) for n, gib in many), 131072), ["Q6_K"])
         # llama's measured memory replaces the estimate for a downloaded version.
         q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
         self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))

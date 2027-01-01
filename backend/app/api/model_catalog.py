@@ -1129,9 +1129,10 @@ def measured_gpu_need(binary: str, model_path: str, model_context: int) -> Calla
 
 # Below four bits answers get noticeably worse, so a smaller version is offered but never suggested.
 _LOW_BITS_RE = re.compile(r"Q[1-3]_")
-_UNCOMPRESSED = frozenset({"F32", "F16", "BF16"})
-# Older or special formats: bigger than Q4_K_M without being closer to the original.
-_SIMPLE_FORMATS = frozenset({"Q4_0", "Q4_1", "Q5_0", "Q5_1", "NVFP4", "MXFP4"})
+# Q4 already scores about as well as Q5, Q6 or Q8 on tasks, so a larger level is suggested only when it still leaves
+# room for a long chat and a drafter. Q8 is slower for no measured gain: (level, context it must leave), in this order.
+_GPU_LEVELS = (("6", 65_536), ("5", 65_536), ("4", 24_576), ("4", 16_384))
+_K_QUANT_RE = re.compile(r"(?:UD-)?Q([456])_K(?:_(S|M|L|XL))?")
 # llama.cpp removed these ("use Q4_0 with runtime repacking"), so files in them no longer load.
 _REMOVED_FORMATS_RE = re.compile(r"Q4_0_[48]_[48]", re.IGNORECASE)
 # Less context than this runs out quickly with web pages or files in the chat.
@@ -1141,20 +1142,22 @@ _USABLE_CONTEXT = 16_384
 def recommended_precision(
     variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None, model_context: int | None = None
 ) -> str | None:
-    """The version to try first: the closest to the original that stays quick here (from JARVISv7)."""
+    """The version to try first: on an NVIDIA card Q4, or Q5 or Q6 when there is plenty of room; else the usual Q4."""
     usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds"]
     if runtime_id == "llama-cuda" and gpu_total_bytes:
-        # The fit already counts the conversation, so the largest version that keeps a long one on the GPU is best.
-        for wanted in (24_576, _USABLE_CONTEXT):
-            on_gpu = [
-                v for v in usual
-                if v["memoryFit"]["tier"] == "comfortable"
+        for level, wanted in _GPU_LEVELS:
+            at_level = {
+                match[2] or "M": v for v in usual
+                if (match := _K_QUANT_RE.fullmatch(v["precision"])) and match[1] == level
+                and v["memoryFit"]["tier"] == "comfortable"
                 and int(v["memoryFit"].get("recommendedContext") or 0) >= min(wanted, model_context or wanted)
-                and v["precision"] not in _UNCOMPRESSED | _SIMPLE_FORMATS
-                and not _LOW_BITS_RE.search(v["precision"])
-            ]
-            if on_gpu:
-                return max(on_gpu, key=lambda v: v["modelBytes"])["precision"]
+            }
+            standard, dynamic = at_level.get("M"), at_level.get("XL")
+            # Unsloth's dynamic XL is a little closer to the original, but at Q6 it is much bigger for almost nothing.
+            if dynamic and (not standard or dynamic["modelBytes"] <= standard["modelBytes"] * 1.1):
+                return dynamic["precision"]
+            if at_level:
+                return (standard or max(at_level.values(), key=lambda v: v["modelBytes"]))["precision"]
     names = [v["precision"] for v in usual]
     order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
     if runtime_id in {"geniex", "llama-opencl"}:
