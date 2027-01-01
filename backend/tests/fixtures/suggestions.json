@@ -34,7 +34,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q6_K 224000 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q4_K_M 28160 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 51200 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 68864 full_gpu"
   }
  },
  {
@@ -53,7 +53,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q6_K 262144 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q6_K 42240 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 93952 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 111360 full_gpu"
   }
  },
  {
@@ -62,13 +62,13 @@
   "ramGb": 32,
   "freeRamGb": 24,
   "suggested": {
-   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 52992 partial_offload + qwen3.6-35b-a3b-dflash2-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 117504 partial_offload",
    "deepseek": "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF:Q4_K_M 33536 full_gpu",
    "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 88320 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
    "llama": "bartowski/Llama-3.2-3B-Instruct-GGUF:Q6_K 90368 full_gpu",
    "mistral": "mistralai/Ministral-3-3B-Instruct-2512-GGUF:Q4_K_M 30720 full_gpu",
    "glm": null,
-   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload + DFlash2-Cascade-3-30B-A3B-SWIM-VRAMfree-M-GGUF.gguf",
+   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload",
    "lfm": "unsloth/LFM2.5-24B-A2B-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q6_K 42240 full_gpu",
@@ -81,13 +81,13 @@
   "ramGb": 32,
   "freeRamGb": 24,
   "suggested": {
-   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 131072 partial_offload + qwen3.6-35b-a3b-dflash2-Q4_K_M.gguf",
-   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:UD-Q4_K_XL 27392 full_gpu + deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 131072 partial_offload",
+   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:UD-Q4_K_XL 39424 full_gpu",
    "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 131072 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M 56832 full_gpu",
    "mistral": "mistralai/Ministral-3-8B-Instruct-2512-GGUF:Q4_K_M 34560 full_gpu",
    "glm": "unsloth/GLM-4.6V-Flash-GGUF:UD-Q4_K_XL 72192 full_gpu",
-   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload + DFlash2-Cascade-3-30B-A3B-SWIM-VRAMfree-M-GGUF.gguf",
+   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload",
    "lfm": "unsloth/LFM2.5-24B-A2B-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 33280 full_gpu",
@@ -101,12 +101,12 @@
   "freeRamGb": 42,
   "suggested": {
    "qwen": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL 131072 partial_offload + MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
-   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:UD-Q4_K_XL 27392 full_gpu + deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf",
+   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:UD-Q4_K_XL 39424 full_gpu",
    "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 131072 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M 56832 full_gpu",
    "mistral": "mistralai/Ministral-3-8B-Instruct-2512-GGUF:Q4_K_M 34560 full_gpu",
    "glm": "unsloth/GLM-4.6V-Flash-GGUF:UD-Q4_K_XL 72192 full_gpu",
-   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload + DFlash2-Cascade-3-30B-A3B-SWIM-VRAMfree-M-GGUF.gguf",
+   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload",
    "lfm": "unsloth/LFM2.5-24B-A2B-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 33280 full_gpu",
@@ -119,13 +119,13 @@
   "ramGb": 32,
   "freeRamGb": 24,
   "suggested": {
-   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 131072 partial_offload + qwen3.6-35b-a3b-dflash2-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "deepseek": "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF:Q4_K_M 32256 full_gpu",
    "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 131072 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q6_K 83200 full_gpu",
    "mistral": "mistralai/Ministral-3-14B-Instruct-2512-GGUF:Q4_K_M 37376 full_gpu",
    "glm": "unsloth/GLM-4.6V-Flash-GGUF:UD-Q6_K_XL 114432 full_gpu",
-   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload + DFlash2-Cascade-3-30B-A3B-SWIM-VRAMfree-M-GGUF.gguf",
+   "nemotron": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF:Q4_K_M 131072 partial_offload",
    "lfm": "unsloth/LFM2.5-24B-A2B-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 59392 full_gpu",
@@ -167,7 +167,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q4_0 262144 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q4_0 49152 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 98304 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 98304 full_gpu"
   }
  },
  {
@@ -176,8 +176,8 @@
   "ramGb": 32,
   "freeRamGb": 22,
   "suggested": {
-   "qwen": "unsloth/Qwen3.5-9B-GGUF:Q4_0 196608 full_gpu + qwen3.5-9b-zlab-dflash-Q4_0-raw-d2t98k-Q4_0.gguf",
-   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_0 49152 full_gpu + deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.5-9B-GGUF:Q4_0 262144 full_gpu",
+   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_0 65536 full_gpu",
    "gemma": "unsloth/gemma-4-E4B-it-qat-GGUF:UD-Q4_K_XL 131072 full_gpu + MTP/mtp-gemma-4-E4B-it-Q4_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M 98304 full_gpu",
    "mistral": "mistralai/Ministral-3-8B-Instruct-2512-GGUF:Q4_K_M 65536 full_gpu",
@@ -186,7 +186,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q4_0 262144 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_0 49152 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 full_gpu"
   }
  },
  {
@@ -234,7 +234,7 @@
   "freeRamGb": 10,
   "suggested": {
    "qwen": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M 32768 cpu_only",
-   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_K_M 16384 cpu_only + deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf",
+   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_K_M 32768 cpu_only",
    "gemma": "unsloth/gemma-4-E4B-it-qat-GGUF:UD-Q4_K_XL 65536 cpu_only + MTP/mtp-gemma-4-E4B-it-Q4_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M 32768 cpu_only",
    "mistral": "mistralai/Ministral-3-3B-Instruct-2512-GGUF:Q4_K_M 49152 cpu_only",
@@ -243,7 +243,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q4_K_M 262144 cpu_only",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 24576 cpu_only",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 cpu_only + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 cpu_only"
   }
  },
  {
@@ -252,8 +252,8 @@
   "ramGb": 32,
   "freeRamGb": 24,
   "suggested": {
-   "qwen": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M 262144 cpu_only + qwen3.5-9b-zlab-dflash-Q4_0-raw-d2t98k-Q4_0.gguf",
-   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_K_M 65536 cpu_only + deepseek-r1-0528-qwen3-8b-dflash2-5l-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.5-9B-GGUF:Q4_K_M 262144 cpu_only",
+   "deepseek": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF:Q4_K_M 98304 cpu_only",
    "gemma": "unsloth/gemma-4-E4B-it-qat-GGUF:UD-Q4_K_XL 131072 cpu_only + MTP/mtp-gemma-4-E4B-it-Q4_0.gguf",
    "llama": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M 131072 cpu_only",
    "mistral": "mistralai/Ministral-3-8B-Instruct-2512-GGUF:Q4_K_M 98304 cpu_only",
@@ -262,7 +262,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q4_K_M 262144 cpu_only",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 65536 cpu_only",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 cpu_only + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 cpu_only"
   }
  }
 ]

@@ -135,9 +135,9 @@ def known(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
     for item in downloaded(cache_dir):
         if item["repo"].casefold() == name.casefold():
             found.append(make(cache_dir, item["repo"], item["file"], 0, "model"))
-        # A drafter repository is named after its model: <model>-<method>-GGUF.
+        # A drafter repository is named after its model: <model>-<method>-GGUF. Once downloaded, Automatic uses it.
         elif re.match(rf"{re.escape(stem)}-(?:dflash\d*|dspark\d*|eagle-?3|lilicorr|mtp|draft)", _stem(item["repo"])):
-            found.append(item)
+            found.append({**item, "source": "declared", "automatic": True})
     if stem in _REVIEWED:
         repo, file, size, tokens = _REVIEWED[stem]
         item = make(cache_dir, repo, file, size, "reviewed")

@@ -440,8 +440,9 @@ class ModelAdvisorTests(unittest.TestCase):
         def starts_with(context: int, mode: str = "full_gpu", **drafter: object) -> str | None:
             fit = {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 48 * 1024}
             other = dict(fit, offloadMode=mode, recommendedContext=context)
-            return recommended_drafter({"memoryFit": fit, "withDrafter": {"d": {"memoryFit": other}}}, [{"id": "d", **drafter}])
+            return recommended_drafter({"memoryFit": fit, "withDrafter": {"d": {"memoryFit": other}}}, [{"id": "d", "source": "model", **drafter}])
         self.assertEqual(starts_with(16 * 1024), "d")
+        self.assertIsNone(starts_with(16 * 1024, source="declared", installed=True, automatic=True))  # not the model's own
         self.assertIsNone(starts_with(6 * 1024))
         self.assertIsNone(starts_with(16 * 1024, "partial_offload"))
         self.assertEqual(starts_with(6 * 1024, installed=True, automatic=True), "d")

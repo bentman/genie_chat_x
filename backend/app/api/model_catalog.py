@@ -1202,7 +1202,8 @@ def recommended_precision(
 
 
 def recommended_drafter(variant: dict[str, object], drafters: list[dict[str, object]]) -> str | None:
-    """The drafter to start with beside this version: what Auto would load, else the first if it leaves the model room."""
+    """The drafter from the model's own repository to start with: what Auto would load, else the first if it leaves room."""
+    drafters = [d for d in drafters if d.get("source") == "model"]  # others are listed, not recommended
     auto = next((d for d in drafters if d.get("installed") and d.get("automatic")), None)
     if auto or not drafters:
         return str(auto["id"]) if auto else None

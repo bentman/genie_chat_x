@@ -237,6 +237,9 @@ export function createModelUi(context) {
     const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
     const noAuto = isGeniex ? 'Auto (no drafter; on GenieX one can slow replies down)'
       : (drafters.some((d) => d.installed && d.repo) ? 'Auto (no drafter; choose one below to use it)' : 'Auto (none downloaded)');
+    // The saved choice would leave too little room on the graphics card, so the model is loaded without it.
+    const dropped = Boolean(installedItemById[state.editingProfileTarget || '']?.memoryFit?.drafterDropped);
+    const noRoom = 'Not used: it leaves too little room for longer chats on this graphics card';
     const options = [
       ['', auto ? `Auto (now: ${drafterName(auto)})` : noAuto, null],
       ['off', 'Off (model answers on its own)', null],
@@ -281,12 +284,13 @@ export function createModelUi(context) {
         copy.appendChild(title);
         const noteParts = d
           ? [
-            d.automatic && d.source !== 'base' ? 'Suggested' : '',
+            d.automatic && ['model', 'built-in'].includes(d.source) ? 'Recommended' : '',
             d.repo ? DRAFTER_SOURCE[d.source] || '' : '',
             d.sizeBytes ? formatSize(d.sizeBytes) : '',
             d.repo && d.installed ? 'On this computer' : '',
+            active && dropped ? noRoom : '',
           ].filter(Boolean)
-          : [id === '' ? (auto ? `Uses ${drafterName(auto)}` : noAuto) : (id === 'off' ? 'The model answers on its own' : '')].filter(Boolean);
+          : [id === '' ? (auto ? `${active && dropped ? 'Found' : 'Uses'} ${drafterName(auto)}` : noAuto) : (id === 'off' ? 'The model answers on its own' : ''), active && dropped ? noRoom : ''].filter(Boolean);
         if (noteParts.length) {
           const note = document.createElement('span');
           note.className = 'subtitle';
@@ -346,6 +350,7 @@ export function createModelUi(context) {
       });
       if (result.resolved) state.editingResolved = result.resolved;
       await refreshStatusAndInstalled(); // the memory estimate counts the drafter
+      fillDrafterSelect(savedDrafter);
       drafterStatus.textContent = id === 'off'
         ? 'Saved: no drafter.'
         : (id ? 'Saved. Applies on the next reply or model reload.' : 'Saved: automatic drafter.');
@@ -1156,8 +1161,10 @@ export function createModelUi(context) {
           btn.addEventListener('click', () => {
             const { precision, totalBytes } = selected;
             const drafter = selectedDrafter;
-            // The drafter picked here becomes this version's choice; Automatic would pass over most of them.
+            // The drafter picked here is the one to use: saved as this version's choice, unless Automatic uses it anyway.
             const useDrafter = async () => {
+              const { drafters: found = [] } = await apiJson(`/api/drafters?model=${encodeURIComponent(installedKey || variantTarget)}`);
+              if (found.find((d) => d.installed && d.automatic)?.id === drafter.id) return;
               await apiJson('/api/profiles', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

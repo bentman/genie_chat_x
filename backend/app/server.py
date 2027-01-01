@@ -379,7 +379,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         eff = resolved_profile if isinstance(resolved_profile, dict) else {}
                         llama_cfg = eff.get("llama") if isinstance(eff.get("llama"), dict) else {}
                         override_ctx = eff.get("contextSize")
-                        drafter_bytes = 0
+                        drafter_bytes, drafter_dropped = 0, False
                         if active.runtime_id != "geniex" and hasattr(active, "hf_cache_dir"):
                             d_choice, _ = drafters.selected(
                                 {"name": model_name, "ggufMeta": gguf},
@@ -416,7 +416,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             )
 
                         if fit_rt == "llama-cuda" and drafter_bytes and not override_ctx and drafter_crowds(native_ctx, _fit_at):
-                            drafter_bytes = 0  # the load drops it too
+                            drafter_bytes, drafter_dropped = 0, True  # the load drops it too
                         auto_ctx = None
                         if fit_rt == "llama-cuda" and llama_cfg.get("noKvOffload") is not True:
                             auto_ctx = largest_fitting_context(native_ctx, _fit_at)  # as llama serve fits it
@@ -427,6 +427,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         target_ctx = override_ctx if isinstance(override_ctx, int) and override_ctx > 0 else auto_ctx
                         fit = _fit_at(target_ctx)
                         fit["autoContext"] = auto_ctx
+                        fit["drafterDropped"] = drafter_dropped
                         if active.runtime_id == "geniex":  # sized like llama.cpp on the CPU, but it runs on the NPU or GPU
                             fit["label"] = (
                                 str(fit["label"]).replace("CPU fit: fits", "Fits").replace("CPU tight: close", "Close")
