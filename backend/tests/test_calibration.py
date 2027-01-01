@@ -93,8 +93,16 @@ class CalibrationTests(unittest.TestCase):
             drafter = None
             if row["drafterBytes"]:  # It had one. What it needs is worked out by the app now, not taken from the record.
                 own = (row["profile"].get("llama") or {}).get("drafter")
-                offered = drafters.search({"name": repo, "source": "hf_cache"}, self.root)
-                drafter = next(d for d in offered if (d["id"] == own if own else d["automatic"]))
+                if own:
+                    # Replay the saved choice even when today's search would no longer offer it.
+                    draft_repo, file_name = drafters.parse_id(own)
+                    sizes, _ = drafters._gguf_sizes(draft_repo)
+                    drafter = drafters.make(self.root, draft_repo, file_name, sizes[file_name], "declared")
+                    self.assertIsNotNone(drafter)
+                else:
+                    # Historical Auto also used reviewed third-party drafters.
+                    offered = drafters.search({"name": repo, "source": "hf_cache"}, self.root)
+                    drafter = next(d for d in offered if d["source"] in ("model", "reviewed"))
             svc.environment.update(memory=row["memory"], gpus=row["gpus"])
             adapter = svc.runtimes.get(row["runtime"])
             with (

@@ -445,7 +445,7 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertIsNone(starts_with(16 * 1024, source="declared", installed=True, automatic=True))  # not the model's own
         self.assertIsNone(starts_with(6 * 1024))
         self.assertIsNone(starts_with(16 * 1024, "partial_offload"))
-        self.assertEqual(starts_with(6 * 1024, installed=True, automatic=True), "d")
+        self.assertIsNone(starts_with(6 * 1024, installed=True, automatic=True))
         # llama serve sets the vision projector's memory aside first, so a bigger one leaves less context.
         def cuda_fit(files: list[dict]) -> dict:
             res = analyze_hf_siblings(files, avail_bytes=9_000_000_000, total_bytes=16_000_000_000,

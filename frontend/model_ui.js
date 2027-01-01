@@ -216,8 +216,7 @@ export function createModelUi(context) {
   let pickedDrafter = false;
 
   const DRAFTER_SOURCE = {
-    model: 'from the model itself', reviewed: 'checked', 'built-in': 'built into the model',
-    declared: 'made for this model', base: 'made for a related model',
+    model: 'Included in the model repository', reviewed: 'Compatible', declared: 'Compatible',
   };
 
   function drafterName(d) {
@@ -284,7 +283,6 @@ export function createModelUi(context) {
         copy.appendChild(title);
         const noteParts = d
           ? [
-            d.automatic && ['model', 'built-in'].includes(d.source) ? 'Recommended' : '',
             d.repo ? DRAFTER_SOURCE[d.source] || '' : '',
             d.sizeBytes ? formatSize(d.sizeBytes) : '',
             d.repo && d.installed ? 'On this computer' : '',
@@ -375,7 +373,7 @@ export function createModelUi(context) {
       drafters = data.drafters || [];
       fillDrafterSelect(pickedDrafter ? drafterSelect.value : savedDrafter);
       if (search && !drafters.some((d) => d.repo)) {
-        drafterStatus.textContent = 'No drafter is published for this model yet.';
+        drafterStatus.textContent = 'No matching drafter found for this model.';
       } else if (search) {
         drafterStatus.textContent = '';
       }
@@ -945,7 +943,6 @@ export function createModelUi(context) {
       if (hfInspectSummary) {
         const parts = [`By ${owner}`];
         if (tags.length) parts.push(tags.join(' · '));
-        if (best && best.recommended) parts.push(`Suggested: ${best.precision} (${formatSize(best.totalBytes)})`);
         hfInspectSummary.textContent = parts.join(' · ');
       }
       hfInspectNote.textContent = data.gated
@@ -974,7 +971,9 @@ export function createModelUi(context) {
 
       let selected = best;
       const availableDrafters = data.drafters || [];
-      let selectedDrafter = availableDrafters.find((d) => d.recommended) || null;
+      const recommendedDrafter = () => availableDrafters.find((d) => d.id === selected.recommendedDrafter) || null;
+      let selectedDrafter = recommendedDrafter();
+      let drafterPicked = false;
       const isPrimaryQuant = (v) => v === best || !/^(?:UD-)?(?:I?Q[1-3]_|BF16$|F16$|F32$)/i.test(v.precision);
       const primaryVariants = variants.filter(isPrimaryQuant);
       let showAllQuants = primaryVariants.length === 0 || variants.length <= 6;
@@ -1073,6 +1072,7 @@ export function createModelUi(context) {
             radio.name = 'hfInspectDrafter';
             radio.checked = selectedDrafter === d;
             radio.addEventListener('change', () => {
+              drafterPicked = true;
               selectedDrafter = d;
               renderList();
               renderDetail();
@@ -1085,7 +1085,7 @@ export function createModelUi(context) {
               const strong = document.createElement('strong');
               strong.textContent = `${d.method} by ${d.repo.split('/')[0]}`;
               heading.appendChild(strong);
-              if (d.recommended) {
+              if (d === recommendedDrafter()) {
                 const rec = document.createElement('span');
                 rec.className = 'badge badge-ok';
                 rec.textContent = 'Recommended';
@@ -1094,7 +1094,7 @@ export function createModelUi(context) {
               copy.appendChild(heading);
               const meta = document.createElement('span');
               meta.className = 'subtitle';
-              meta.textContent = formatSize(d.sizeBytes);
+              meta.textContent = [DRAFTER_SOURCE[d.source], formatSize(d.sizeBytes)].filter(Boolean).join(' · ');
               copy.appendChild(meta);
             } else {
               const strong = document.createElement('strong');
@@ -1241,6 +1241,7 @@ export function createModelUi(context) {
           row.append(left, right);
           row.addEventListener('click', () => {
             selected = v;
+            if (!drafterPicked) selectedDrafter = recommendedDrafter();
             renderList();
             renderDetail();
           });
@@ -1261,6 +1262,7 @@ export function createModelUi(context) {
         showAllQuants = !showAllQuants;
         if (!showAllQuants && !primaryVariants.includes(selected)) {
           selected = best;
+          if (!drafterPicked) selectedDrafter = recommendedDrafter();
           renderDetail();
         }
         renderList();

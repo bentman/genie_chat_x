@@ -825,7 +825,7 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertNotIn("cpu-moe = true", preset_ncpu)
             self.assertNotIn("moe-cache-fit", preset_ncpu)
 
-            # A drafter from the checked list is picked by itself.
+            # A checked third-party drafter is available only by explicit choice.
             checked_repo = "magnitudedev/Qwen3.5-4B-DFlash-GGUF"
             checked_dir = cache_dir / f"models--{checked_repo.replace('/', '--')}"
             (checked_dir / "snapshots" / "a").mkdir(parents=True)
@@ -834,27 +834,36 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             own, _ = drafters.selected(entry, cache_dir, None)
             self.assertEqual(own["source"], "model")
             self.assertEqual([d["source"] for d in drafters.known(entry, cache_dir)], ["model", "reviewed"])
+            self.assertFalse(next(d for d in drafters.known(entry, cache_dir) if d["id"] == checked_id)["automatic"])
+            self.assertFalse(drafters.known({"name": "other/Qwen3.5-4B-GGUF"}, cache_dir))
             drafter, note = drafters.selected(entry, cache_dir, checked_id)
             self.assertEqual((drafter["source"], note), ("reviewed", None))
             self.assertEqual(drafters.selected(entry, cache_dir, "off"), (None, None))
-            # So is any other downloaded one that is named after this very model, but not one for a model like it.
+            # A downloaded file with a matching name alone is neither offered nor loaded.
             named_dir = cache_dir / "models--org--MiniCPM5-2B-DSpark-GGUF" / "snapshots" / "a"
             named_dir.mkdir(parents=True)
             _build_synthetic_gguf(named_dir / "minicpm5-2b-dspark-Q4_0.gguf", arch="dspark")
-            for name, picked in (("openbmb/MiniCPM5-2B-GGUF", "declared"), ("openbmb/MiniCPM5-2B-Base-GGUF", None), ("openbmb/MiniCPM5-GGUF", None)):
-                own, _ = drafters.selected({"name": name}, cache_dir, None)
-                self.assertEqual(own and own["source"], picked)
+            for name in ("openbmb/MiniCPM5-2B-GGUF", "openbmb/MiniCPM5-2B-Base-GGUF", "openbmb/MiniCPM5-GGUF"):
+                self.assertFalse(drafters.known({"name": name}, cache_dir))
+                self.assertEqual(drafters.selected({"name": name}, cache_dir, None), (None, None))
             self.assertIn("not downloaded", drafters.selected(entry, cache_dir, "org/x/x-mtp-Q8_0.gguf")[1])
 
             def fake_hf(url: str, timeout: float = 10.0) -> object:
                 if "filter=" in url:
-                    return [{"id": "org/Qwen3.5-4B-MTP-GGUF", "tags": []}, {"id": "org/old-GGUF", "tags": ["superseded"]}]
+                    return [{"id": "org/Qwen3.5-4B-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B"]},
+                            {"id": "org/other-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B-Base"]}]
                 if "MTP" in url:
-                    return {"siblings": [{"rfilename": "Qwen3.5-4B-MTP-Q8_0.gguf", "size": 5}]}
+                    return {"siblings": [{"rfilename": "mtp-Qwen3.5-4B-Q8_0.gguf", "size": 5}]}
                 return {"siblings": [], "cardData": {"base_model": "Qwen/Qwen3.5-4B"}}
 
             with patch("app.api.drafters._hf_get_json", side_effect=fake_hf):
                 found = drafters.search(entry, cache_dir)
+                self.assertFalse(drafters.search(dict(entry, name="org/Qwen3.5-4B-Finetune-GGUF"), cache_dir))
+                self.assertFalse(drafters._published_for("Qwen/Qwen3.5-4B-GGUF", {}))
+                self.assertFalse(drafters._published_for("org/Qwen3.5-4B-GGUF", {"cardData": {
+                    "base_model": "Qwen/Qwen3.5-4B", "base_model_relation": "finetune",
+                }}))
+            self.assertFalse(any(d["automatic"] for d in found if d["source"] != "model"))
             self.assertEqual([(d["source"], d["installed"]) for d in found], [("model", True), ("reviewed", True), ("declared", False)])
 
             _, preset_draft, _ = adapter._build_launch_command(

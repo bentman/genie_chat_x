@@ -32,13 +32,13 @@ _METHODS = (
     ("MTP", re.compile(r"(?:^|[-_.])mtp(?=[-_.]|$)", re.IGNORECASE), "draft-mtp", 2, 256 * _MIB),
 )
 _SOURCES = ("model", "reviewed", BUILT_IN, "declared", "base")
-_AUTOMATIC = frozenset({"model", "reviewed", BUILT_IN})
+_AUTOMATIC = frozenset({"model", BUILT_IN})
 # Drafters checked against their publisher's instructions: model -> (repository, file, bytes, tokens).
 _REVIEWED = {
-    "qwen3-4b": ("oneiron-dev/Qwen3-4B-DFlash2-GGUF", "qwen3-4b-dflash2-v2-swa-Q4_0-mix-d2t98k-Q4_0.gguf", 552_000_000, 11),
-    "qwen3-8b": ("oneiron-dev/Qwen3-8B-DFlash2-GGUF", "qwen3-8b-dflash2-Q4_K_M.gguf", 693_000_000, 15),
-    "qwen3.5-4b": ("magnitudedev/Qwen3.5-4B-DFlash-GGUF", "Qwen3.5-4B-DFlash-Q8_0.gguf", 685_000_000, 15),
-    "qwen3.5-9b": ("oneiron-dev/Qwen3.5-9B-DFlash-GGUF", "qwen3.5-9b-zlab-dflash-Q4_0-raw-d2t98k-Q4_0.gguf", 965_000_000, 7),
+    "qwen/qwen3-4b-gguf": ("oneiron-dev/Qwen3-4B-DFlash2-GGUF", "qwen3-4b-dflash2-v2-swa-Q4_0-mix-d2t98k-Q4_0.gguf", 552_000_000, 11),
+    "qwen/qwen3-8b-gguf": ("oneiron-dev/Qwen3-8B-DFlash2-GGUF", "qwen3-8b-dflash2-Q4_K_M.gguf", 693_000_000, 15),
+    "unsloth/qwen3.5-4b-gguf": ("magnitudedev/Qwen3.5-4B-DFlash-GGUF", "Qwen3.5-4B-DFlash-Q8_0.gguf", 685_000_000, 15),
+    "unsloth/qwen3.5-9b-gguf": ("oneiron-dev/Qwen3.5-9B-DFlash-GGUF", "qwen3.5-9b-zlab-dflash-Q4_0-raw-d2t98k-Q4_0.gguf", 965_000_000, 7),
 }
 _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
 _FILE_RE = re.compile(r"^(?:[\w.+-]+/)*[\w.+-]+\.gguf$", re.IGNORECASE)
@@ -130,19 +130,15 @@ def downloaded(cache_dir: Path) -> list[dict[str, Any]]:
 def known(entry: dict[str, Any], cache_dir: Path) -> list[dict[str, Any]]:
     """The drafters for a model that this computer knows of without asking Hugging Face, best first."""
     name = str(entry.get("name") or "").split(":")[0]
-    stem = _stem(name)
     found: list[dict[str, Any] | None] = []
     for item in downloaded(cache_dir):
         if item["repo"].casefold() == name.casefold():
             found.append(make(cache_dir, item["repo"], item["file"], 0, "model"))
-        # A drafter repository is named after its model: <model>-<method>-GGUF. Once downloaded, Automatic uses it.
-        elif re.match(rf"{re.escape(stem)}-(?:dflash\d*|dspark\d*|eagle-?3|lilicorr|mtp|draft)", _stem(item["repo"])):
-            found.append({**item, "source": "declared", "automatic": True})
-    if stem in _REVIEWED:
-        repo, file, size, tokens = _REVIEWED[stem]
+    # Only the exact reviewed model repositories qualify, never an arbitrary same-named fork.
+    if name.casefold() in _REVIEWED:
+        repo, file, size, tokens = _REVIEWED[name.casefold()]
         item = make(cache_dir, repo, file, size, "reviewed")
         if item:
-            found = [d for d in found if not d or d["id"] != item["id"]]
             found.append({**item, "draftMax": tokens})
     if (entry.get("ggufMeta") or {}).get("draftLayers"):
         found.append({
@@ -212,10 +208,19 @@ def _published_for(repo: str, info: dict[str, Any]) -> list[tuple[str, str, int,
         lfs = s.get("lfs") if isinstance(s.get("lfs"), dict) else {}
         items.append((repo, file, int(s.get("size") or lfs.get("size") or 0), "model"))
 
-    base = (info.get("cardData") or {}).get("base_model")
-    raw_target = str((base[0] if isinstance(base, list) and base else base) or "") or re.sub(r"-gguf$", "", repo, flags=re.I)
-    exact = _stem(repo) in {_stem(raw_target), raw_target.replace("/", "_").casefold()}
-    target = _canonical_repo_id(raw_target)
+    card = info.get("cardData") or {}
+    base = card.get("base_model")
+    if isinstance(base, list):
+        if len(base) != 1:
+            return items
+        base = base[0]
+    if card.get("base_model_relation") not in (None, "quantized"):
+        return items
+    # Without a declared parent, only a drafter targeting this repository itself qualifies.
+    raw_target = str(base or repo)
+    if not _REPO_RE.fullmatch(raw_target) or _stem(repo) not in {_stem(raw_target), raw_target.replace("/", "_").casefold()}:
+        return items
+    target = _canonical_repo_id(raw_target) if base else repo
     query = urllib.parse.urlencode(
         [("filter", f"base_model:drafter:{target}"), ("filter", "gguf"), ("sort", "downloads"),
          ("expand[]", "tags"), ("limit", "6")]
@@ -226,14 +231,14 @@ def _published_for(repo: str, info: dict[str, Any]) -> list[tuple[str, str, int,
         return items
     for item in declared if isinstance(declared, list) else []:
         other = str(item.get("id") or "")
-        if not _REPO_RE.match(other) or "superseded" in (item.get("tags") or []):
+        tags = item.get("tags") or []
+        if not _REPO_RE.match(other) or "superseded" in tags or f"base_model:drafter:{target}" not in tags:
             continue
         try:
             files, _ = _gguf_sizes(other)
         except ModelActionError:
             continue
-        source = "declared" if exact else "base"
-        items.extend((other, f, n, source) for f, n in files.items())
+        items.extend((other, f, n, "declared") for f, n in files.items() if _is_drafter_name(f))
     return items
 
 

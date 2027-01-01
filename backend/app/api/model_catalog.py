@@ -1202,16 +1202,18 @@ def recommended_precision(
 
 
 def recommended_drafter(variant: dict[str, object], drafters: list[dict[str, object]]) -> str | None:
-    """The drafter from the model's own repository to start with: what Auto would load, else the first if it leaves room."""
+    """Only recommend a bundled drafter that leaves room for this variant."""
     drafters = [d for d in drafters if d.get("source") == "model"]  # others are listed, not recommended
     auto = next((d for d in drafters if d.get("installed") and d.get("automatic")), None)
-    if auto or not drafters:
-        return str(auto["id"]) if auto else None
-    first = str(drafters[0]["id"])
+    if not drafters:
+        return None
+    first = str((auto or drafters[0])["id"])
     alone, beside = variant["memoryFit"], variant["withDrafter"][first]["memoryFit"]
     # A drafter that moves layers off the GPU, or leaves little room to chat, costs more than it gains.
     enough = min(_USABLE_CONTEXT, int(alone["recommendedContext"] or 0))
-    keeps = all(beside[key] == alone[key] for key in ("tier", "offloadMode")) and int(beside["recommendedContext"] or 0) >= enough
+    keeps = enough > 0 and beside["tier"] in ("comfortable", "tight") and all(
+        beside[key] == alone[key] for key in ("tier", "offloadMode")
+    ) and int(beside["recommendedContext"] or 0) >= enough
     return first if keeps else None
 
 
@@ -1589,11 +1591,11 @@ def inspect_hf_repo(
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")
-    # Judged beside the version Explore opens on.
+    for variant in analyzed["variants"]:
+        variant["recommendedDrafter"] = recommended_drafter(variant, repo_drafters)
     opens_on = next((v for v in analyzed["variants"] if v["recommended"]), analyzed["variants"][0])
-    suggested_drafter = recommended_drafter(opens_on, repo_drafters)
     for drafter in repo_drafters:
-        drafter["recommended"] = drafter["id"] == suggested_drafter
+        drafter["recommended"] = drafter["id"] == opens_on["recommendedDrafter"]
 
     if runtime_id == "llama-cuda":
         gpus = (env_report or {}).get("gpus") or []
