@@ -1641,6 +1641,10 @@ def inspect_hf_repo(
 # Without a graphics card of its own, a PC runs bigger models than this too slowly for everyday chat.
 _SHARED_MEMORY_MAX_PARAMS = 9_500_000_000
 _RECOMMEND_TRIES = 4
+# The 3 in "LFM3-1.7B", "Ministral-3-3B" or "granite-3.2-2b"; not a size (1.7B, E4B) or a date (2512).
+_GENERATION_RE = re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?(?!\d|[\d.]*[BbMm](?![a-z]))")
+# MiniCPM-o's model card runs it with its maker's own llama.cpp-omni, not the standard llama.cpp.
+_OWN_BUILD_RE = re.compile(r"MiniCPM-o-", re.IGNORECASE)
 # Models under this lose 8-19% of their word knowledge even at four bits (arXiv 2610.04403).
 _RECOMMEND_MIN_PARAMS = 1_000_000_000
 
@@ -1681,6 +1685,7 @@ def recommend_hf_model(
         if r["parameters"] * 0.55 <= room + (ram if on_gpu and r["isMoe"] else 0)
         and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
         and r["parameters"] >= _RECOMMEND_MIN_PARAMS
+        and not _OWN_BUILD_RE.search(str(r["id"]))
     ]
     # Leave out earlier generations and little-used ones: within a year of the newest, a tenth of the most downloads.
     newest = max((str(r["createdAt"] or "") for r in fitting), default="")
@@ -1697,9 +1702,19 @@ def recommend_hf_model(
                 return days[0] > days[1]
         return row["downloads"] > other["downloads"]
 
+    # A new generation (LFM3 after LFM2.5) goes before a bigger model of an earlier one: LFM3 1.7B outscores LFM2.5 2.6B on
+    # its model card; LFM3 Omni 2B beat LFM2.5 8B-A1B in our bench on a 4 GB card. Not when both came out together.
+    def newer_generation(row: dict[str, object], other: dict[str, object]) -> bool:
+        new, old = (_GENERATION_RE.search(str(r["id"]).split("/")[-1]) for r in (row, other))
+        days = [date.fromisoformat(str(r["createdAt"] or "1970-01-01")[:10]).toordinal() for r in (row, other)]
+        return bool(new and old and int(new[1]) > int(old[1]) and days[0] - days[1] > 60 and row["downloads"] * 10 >= other["downloads"])
+
     ranked: list[dict[str, object]] = []
     for row in sorted((r for r in current if not little_used(r)), key=lambda r: (-r["parameters"], -r["downloads"])):
-        same = [i for i, r in enumerate(ranked) if r["parameters"] <= row["parameters"] * 1.05 and before(row, r)]
+        same = [
+            i for i, r in enumerate(ranked)
+            if newer_generation(row, r) or (r["parameters"] <= row["parameters"] * 1.05 and before(row, r))
+        ]
         ranked.insert(same[0] if same else len(ranked), row)
 
     label = family.upper() if family in ("glm", "lfm") else {"deepseek": "DeepSeek", "minicpm": "MiniCPM"}.get(family, family.title())
@@ -1735,9 +1750,11 @@ def recommend_hf_model(
                 fits = best["codingFit"]["tier"] == "comfortable"
         if not fits:
             continue
-        reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
+        # A smaller model of a new generation is not the largest one that fits.
+        kind = "newest" if any(r["parameters"] > row["parameters"] and newer_generation(row, r) for r in ranked) else "largest current"
+        reason = f"the {kind} official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"
         if split:
-            reason = f"the largest current official {label} model that runs well on {place}, with part of it in system memory"
+            reason = f"the {kind} official {label} model that runs well on {place}, with part of it in system memory"
         if on_gpu:  # Elsewhere long prompts are slow however much fits, so no length is promised.
             reason += f", with room for long chats (about {round(context / 1000)}K tokens)"
         return {"model": row, "precision": best["precision"], "reason": f"{reason}."}

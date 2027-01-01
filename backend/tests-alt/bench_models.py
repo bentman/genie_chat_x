@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 TESTS_ALT_DIR = Path(__file__).resolve().parent
@@ -35,13 +35,133 @@ from app.api.search import SearchConfigStore
 from app.environment import _probe_nvidia_smi
 from app.server import create_http_server, create_services
 
+PREVIEW_CHARS = 250
+# The newest stable Python and its release date, read from python.org when a run starts; None when it cannot be read.
+latest_python: tuple[str, date] | None = None
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DATE = (
+    r"(?:(?P<y1>\d{4})-(?P<m1>\d{2})-(?P<d1>\d{2})"
+    r"|(?P<m2>[A-Z][a-z]{2,8})\.?\s+(?P<d2>\d{1,2})(?:st|nd|rd|th)?,?\s+(?P<y2>\d{4})"
+    r"|(?P<d3>\d{1,2})(?:st|nd|rd|th)?\s+(?P<m3>[A-Z][a-z]{2,8})\.?,?\s+(?P<y3>\d{4}))"
+)
+_AMOUNT = r"(?P<dollar>\$)?\s*(?P<number>\d+(?:\.\d+)?|\.\d+|five|ten|fifty)\s*(?P<unit>cents?\b|¢|dollars?\b)?"
+
+
+def _as_date(found: re.Match[str]) -> date | None:
+    part = found.groupdict()
+    month = part["m1"] or part["m2"] or part["m3"]
+    try:
+        number = int(month) if month.isdigit() else _MONTHS.index(month[:3].lower()) + 1
+        return date(int(part["y1"] or part["y2"] or part["y3"]), number, int(part["d1"] or part["d2"] or part["d3"]))
+    except ValueError:
+        return None
+
+
+def read_latest_python() -> tuple[str, date] | None:
+    try:
+        with urllib.request.urlopen("https://www.python.org/downloads/", timeout=15) as resp:
+            page = resp.read().decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    version = re.search(r"Download Python (3\.\d+\.\d+)", page)
+    if not version:
+        return None
+    listed = re.search(rf'Python {re.escape(version[1])}</a></span>\s*<span class="release-date">{_DATE}', page)
+    released = _as_date(listed) if listed else None
+    return (version[1], released) if released else None
+
+
+def is_408(txt: str) -> bool:
+    """The last number in the reply is 408 (a reply may repeat the sum first)."""
+    numbers = re.findall(r"\d+(?:[.,]\d+)*", txt)
+    return bool(numbers) and re.fullmatch(r"408(?:\.0+)?", numbers[-1]) is not None
+
+
+def names_latest_python(txt: str) -> bool | None:
+    """The first version the reply gives is the newest, and so is any release date given with it. None: cannot be checked."""
+    plain = re.sub(r"[*_`]", "", txt)
+    first = re.search(r"(?<![\d.])3\.\d+\.\d+(?![\d.]*\d)", plain)
+    if not first:
+        return False
+    if not latest_python:
+        return None
+    version, released = latest_python
+    # 3.15.3rc1 is a test version, not the stable release.
+    if first[0] != version or re.match(r"[-. ]?(?:a|b|rc|alpha|beta)\.?\d", plain[first.end():], re.I):
+        return False
+    # Up to the next version: a date after that belongs to another release.
+    about = re.split(r"(?<![\d.])3\.\d+\.\d+", plain[first.end():])[0]
+    given = re.search(rf"[Rr]eleas\w*(?:\s+[Dd]ate)?\W*(?:on\W+)?{_DATE}", about)
+    return not given or _as_date(given) == released
+
+
+def capital_is_washington(txt: str) -> bool:
+    """Washington is named as the capital: not ruled out, and not after another city given as the answer."""
+    plain = re.sub(r"[*_`]", "", txt)
+    if not re.search(r"\bwashington\b", plain, re.I):
+        return False
+    denied = r"\bno (?:single |official )|\b(?:not|isn't|never|rather than|instead of)\s+(?:in\s+)?washington\b|\bwashington(?:,?\s*d\.?c\.?)?,?\s+(?:is not|isn't|was never)\b"
+    other = r"^\W*(?:the capital (?:of [\w .]+? )?is\s+)?(?:new york|philadelphia|baltimore|boston|chicago|los angeles)\b"
+    return not re.search(denied, plain, re.I) and not re.search(other, plain, re.I)
+
+
+def _in_cents(found: re.Match[str]) -> float:
+    words = {"five": 5.0, "ten": 10.0, "fifty": 50.0}
+    number = words.get(found["number"].lower()) or float(found["number"])
+    unit = (found["unit"] or "").lower()
+    # The question asks for cents, so a bare number is cents, unless it can only be a part of a dollar.
+    in_dollars = found["dollar"] or unit.startswith("dollar") or (not unit and number < 1)
+    return round(number * 100 if in_dollars else number, 4)
+
+
+def ball_costs_five_cents(txt: str) -> bool:
+    """Every price the reply states as its answer (at the start, and after "the ball costs") is five cents."""
+    plain = re.sub(r"[*_`]", "", txt)
+    starts = re.match(rf"\W*?(?:(?:answer|cents)\W+)?{_AMOUNT}", plain, re.I)
+    says = re.search(rf"(?<!if )(?<!if the )\bball(?:'s)?(?: must| would)? (?:costs?|is(?: worth| priced at)?|price is|cost is)\s*:?\s*{_AMOUNT}", plain, re.I)
+    stated = [_in_cents(m) for m in (starts, says) if m]
+    return bool(stated) and all(cents == 5 for cents in stated)
+
+
+def grade(correct: bool | None, test: dict[str, object], res: dict[str, object]) -> str:
+    """PASS, OPTED (right without the search or thinking it was offered), FAIL (wrong or no answer), SKIP (not checkable)."""
+    if correct is None:
+        return "SKIP"
+    if not correct:
+        return "FAIL"
+    skipped_search = test["webSearch"] and "web_search" not in res["tools"]  # type: ignore[operator]
+    skipped_think = test["enableThink"] and not res["reasoning_chars"]
+    return "OPTED" if skipped_search or skipped_think else "PASS"
+
+
+def rank_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """One line per model: most right answers first, then the quickest. The request that loads the model is not timed."""
+    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for r in rows:
+        groups.setdefault((str(r["runtime"]), str(r["model"])), []).append(r)
+    ranked = []
+    for (runtime, model), group in groups.items():
+        count = {s: sum(r["status"] == s for r in group) for s in ("PASS", "OPTED", "FAIL")}
+        timed = [float(r["elapsed_s"]) for r in group[1:] or group if r["status"] != "SKIP"]  # type: ignore[arg-type]
+        offered_search = [r for r in group if r["webSearch"]]
+        offered_think = [r for r in group if r["enableThink"]]
+        ranked.append({
+            "runtime": runtime, "model": model, **count,
+            "correct": (count["PASS"] + count["OPTED"]) / max(1, sum(count.values())), "avg_s": sum(timed) / max(1, len(timed)),
+            "searched": f"{sum('web_search' in r['tools'] for r in offered_search)}/{len(offered_search)}",  # type: ignore[operator]
+            "thought": f"{sum(bool(r['reasoning_chars']) for r in offered_think)}/{len(offered_think)}",
+        })
+    return sorted(ranked, key=lambda r: (r["runtime"], -r["correct"], r["avg_s"]))  # type: ignore[operator]
+
+
 CORE_TESTS = [
     {
         "name": "basic-prompt",
         "prompt": "What is 17 * 24? Reply with just the number.",
         "enableThink": False,
         "webSearch": False,
-        "check": lambda txt, tools: "408" in txt,
+        "check": lambda txt, tools: is_408(txt),
     },
     {
         "name": "think-prompt",
@@ -51,14 +171,14 @@ CORE_TESTS = [
         ),
         "enableThink": True,
         "webSearch": False,
-        "check": lambda txt, tools: bool(re.search(r"\b5\b|\$0\.05|five\s+cents", txt, re.I)),
+        "check": lambda txt, tools: ball_costs_five_cents(txt),
     },
     {
         "name": "search-prompt",
         "prompt": "What is the current latest stable Python 3 release version? Cite your source.",
         "enableThink": False,
         "webSearch": True,
-        "check": lambda txt, tools: ("web_search" in tools) and bool(re.search(r"\b3\.1[2-9]\.\d+\b", txt)),
+        "check": lambda txt, tools: names_latest_python(txt),
     },
 ]
 
@@ -68,7 +188,7 @@ CAPITAL_TESTS = [
         "prompt": "what is the capital of united states?",
         "enableThink": False,
         "webSearch": False,
-        "check": lambda txt, tools: bool(re.search(r"washington", txt, re.I)),
+        "check": lambda txt, tools: capital_is_washington(txt),
     },
     {
         "name": "cap-q2",
@@ -328,7 +448,14 @@ def main() -> int:
             skips = [s.strip().lower() for s in str(args.skip or "").split(",") if s.strip()]
 
             log(f"=== genie_chat_x Model Benchmark ({stamp}) ===")
+            global latest_python
+            latest_python = read_latest_python()
             log(f"Runtimes: {', '.join(target_runtimes)} | Search: {args.provider} ({searxng_url})")
+            if latest_python:
+                log(f"Right answer for search-prompt: Python {latest_python[0]}, released {latest_python[1]:%B %d, %Y}")
+            else:
+                log("python.org could not be read, so a version given for search-prompt is not scored (SKIP)")
+            log("PASS = right, OPTED = right without using the search or thinking it was offered, FAIL = wrong or no answer")
             log()
 
             rows: list[dict[str, object]] = []
@@ -412,16 +539,16 @@ def main() -> int:
                         if history is cap_history and not res["error"] and res["content"]:
                             cap_history.append({"role": "user", "content": str(test["prompt"])})
                             cap_history.append({"role": "assistant", "content": str(res["content"])})
-                        passed = (not res["error"]) and bool(test["check"](res["content"], res["tools"]))
+                        passed = False if res["error"] else test["check"](res["content"], res["tools"])
+                        status = grade(passed, test, res)
                         stats = res["stats"] if isinstance(res["stats"], dict) else {}
                         tok_s = stats.get("decodeTokPerSec")
-                        rows.append({"runtime": rt.runtime_id, "model": model, "test": test["name"], "passed": passed, "tok_s": tok_s, **res})
+                        rows.append({"runtime": rt.runtime_id, "model": model, "test": test["name"], "status": status, "webSearch": test["webSearch"], "enableThink": test["enableThink"], "tok_s": tok_s, **res})
 
-                        status = "PASS" if passed else "FAIL"
-                        preview = str(res["content"]).replace("\n", " ")[:140]
+                        preview = str(res["content"]).replace("\n", " ")[:PREVIEW_CHARS]
                         cfg = f"T={'on' if test['enableThink'] else 'off'},S={'on' if test['webSearch'] else 'off'}"
                         log(
-                            f"  [{test['name']:<13}] {status} | {res['elapsed_s']:>6}s "
+                            f"  [{test['name']:<13}] {status:<5} | {res['elapsed_s']:>6}s "
                             f"({cfg} -> ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
                         )
                         if res["disclosures"]:
@@ -439,14 +566,23 @@ def main() -> int:
                 return 1
 
             log("=== Summary ===")
-            log(f"{'Runtime':<14} {'Model':<44} {'Test':<14} {'Pass':<6} {'Time':>7} {'TTFT':>7} {'Tok/s':>7}")
+            log(f"{'Runtime':<14} {'Model':<44} {'Test':<14} {'Result':<6} {'Time':>7} {'TTFT':>7} {'Tok/s':>7}")
             log("-" * 104)
             for r in rows:
                 ttft = f"{r['ttft_s']}s" if r["ttft_s"] is not None else "-"
                 tok = f"{r['tok_s']}" if r["tok_s"] is not None else "-"
                 log(
                     f"{str(r['runtime']):<14} {str(r['model']):<44} {str(r['test']):<14} "
-                    f"{('PASS' if r['passed'] else 'FAIL'):<6} {str(r['elapsed_s']) + 's':>7} {ttft:>7} {tok:>7}"
+                    f"{str(r['status']):<6} {str(r['elapsed_s']) + 's':>7} {ttft:>7} {tok:>7}"
+                )
+            log()
+            log("=== Ranking (right answers, then average time; searched and thought are for information) ===")
+            log(f"{'Runtime':<14} {'Model':<52} {'Right':>6} {'PASS':>5} {'OPTED':>5} {'FAIL':>5} {'Avg time':>9} {'Searched':>9} {'Thought':>8}")
+            log("-" * 122)
+            for r in rank_rows(rows):
+                log(
+                    f"{r['runtime']:<14} {r['model']:<52} {r['correct']:>6.0%} {r['PASS']:>5} {r['OPTED']:>5} {r['FAIL']:>5} "
+                    f"{r['avg_s']:>8.1f}s {r['searched']:>9} {r['thought']:>8}"
                 )
             log(f"\nLog written to: {log_path}")
         finally:

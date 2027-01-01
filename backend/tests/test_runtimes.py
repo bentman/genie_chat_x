@@ -599,6 +599,12 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
             self.assertEqual(on_adreno(2030, 80, 40, {}), (49152, "all"))
             self.assertEqual(on_adreno(2360, 104, 26, {}), (32768, "all"))
             self.assertEqual(on_adreno(4822, 160, 40, {}), (8192, "all"))
+            # The drafter's memory comes out of the same half.
+            with_drafter = adapter._compute_launch_params(
+                dict(entry, sizeBytes=2030 * 1024**2, ggufMeta={"architecture": "llama", "blockCount": 40, "contextLength": 131072,
+                                                                "headCountKv": 8, "headDimK": 64}),
+                {"memory": {"availBytes": int(9.8 * 1024**3), "totalBytes": int(15.6 * 1024**3)}, "gpus": []}, drafter_bytes=1536 * 1024**2)
+            self.assertLess(with_drafter[0], 49152)
             # A longer context the user asked for moves layers to the CPU instead of failing to load.
             context, layers = on_adreno(2030, 80, 40, {"contextSize": 65536})
             self.assertEqual(context, 65536)
@@ -940,6 +946,31 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False])
             self.assertIsNone(loaded["drafter"])
             self.assertIn("could not be loaded", loaded["disclosures"][-1])
+            # So is one that leaves too little context; the next load skips it straight away.
+            with (
+                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
+                patch.object(adapter, "_probe_cli_flags"),
+                patch.object(adapter, "_launch", side_effect=[4096, 8192, 8192]) as launch,
+            ):
+                loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False, False])
+            self.assertIn("too little room", loaded["disclosures"][-1])
+            adapter._crowded_by_drafter.clear()
+            # Where the app sizes the context, it is sized again without the drafter, and remembered as what is loaded.
+            with (
+                patch.object(adapter, "mode", "opencl"),
+                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
+                patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
+                patch.object(adapter, "_probe_cli_flags"),
+                patch.object(adapter, "refresh_free_memory"),
+                patch.object(adapter, "_compute_launch_params", side_effect=[(4096, "all", 8, []), (8192, "all", 8, [])]),
+                patch.object(adapter, "_launch", side_effect=[4096, 8192]) as launch,
+            ):
+                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            self.assertEqual([c.kwargs["ctx_len"] for c in launch.call_args_list], [4096, 8192])
+            self.assertEqual(adapter._loaded_launch_signature[1], 8192)
+            adapter._crowded_by_drafter.clear()
             # Running out of time says nothing about the drafter: no second load without it.
             with (
                 patch.object(adapter, "_probe_health", return_value=(False, False, [])),

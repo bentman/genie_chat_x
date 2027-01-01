@@ -155,6 +155,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._last_launch_moe_split: bool = False
         self._last_launch_moe_cache_mib: int = 0
         self._drafter_note: str | None = None
+        self._crowded_by_drafter: set[str] = set()  # models whose automatic drafter left too little context
         self._loaded_device_detail: str | None = None
         self._startup_device_note: str | None = None
 
@@ -845,6 +846,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         entry: dict[str, Any],
         env_report: dict[str, Any] | None,
         profile: dict[str, Any] | None = None,
+        drafter_bytes: int = 0,
     ) -> tuple[int, int | str | None, int, list[str]]:
         """Compute (ctx_len, gpu_layers, threads, disclosures) from hardware, GGUF metadata, and profile.
 
@@ -862,7 +864,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         max_model_ctx = int(meta["contextLength"]) if isinstance(meta.get("contextLength"), int) and meta["contextLength"] > 0 else None
         llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
 
-        def fit_at(context: int, *, extra_vram_bytes: int = 0) -> dict[str, Any]:
+        def fit_at(context: int, *, extra_vram_bytes: int = drafter_bytes) -> dict[str, Any]:
             return estimate_llama_fit(
                 int(entry.get("sizeBytes") or 0),
                 runtime_id=self.runtime_id,
@@ -1116,6 +1118,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             model,
             json.dumps({k: prof.get(k) for k in ("contextSize", "llama")}, sort_keys=True, default=str),
         )
+        drafter, drafter_note = self._select_drafter(binary, entry, profile)
         if self.is_owned_running():
             ready = self._model_state()[0] in ("loaded", "sleeping")
         if self.is_owned_running() and ready and self._loaded_params_key == params_key and self._loaded_params:
@@ -1127,7 +1130,9 @@ class LlamaCppAdapter(RuntimeAdapter):
                 self.stop_owned()
                 self.refresh_free_memory(env_report, settle=running)
             ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(
-                entry, env_report, profile=profile
+                entry, env_report, profile=profile,
+                # On an NVIDIA card llama serve makes room for the drafter itself.
+                drafter_bytes=int(drafter["memoryBytes"]) if drafter and self.mode != "cuda" else 0,
             )
         _, sig_part, flag_disclosures = self._resolve_launch_flags(
             binary, self._flags_context(entry, ctx_len), profile=profile
@@ -1151,7 +1156,6 @@ class LlamaCppAdapter(RuntimeAdapter):
                 else "MoE experts run from system memory with a GPU expert cache."
             )
 
-        drafter, drafter_note = self._select_drafter(binary, entry, profile)
         server_options = _profile_options(profile)
         if RISKY_OPTIONS & set(server_options):
             launch_disclosures.append("Extra options let this model use tools or other programs on this PC.")
@@ -1181,6 +1185,12 @@ class LlamaCppAdapter(RuntimeAdapter):
         gpu_total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
         failed_note: str | None = None
         attempts = [drafter, None] if drafter else [None]
+        crowded_note = "The drafter left too little room for longer chats, so replies run without it."
+        # Only a drafter the app picked itself, beside a context it sized itself, is dropped for room.
+        automatic = bool(drafter) and llama_cfg.get("drafter") in (None, "", drafters.AUTO) and not (prof.get("contextSize") or self.context_override)
+        enough = min(16_384, self._flags_context(entry, 0))
+        if automatic and model in self._crowded_by_drafter:
+            attempts, failed_note = [None], crowded_note
         for attempt in attempts:
             self._last_launch_moe_split = moe_split_active
             self._last_launch_moe_cache_mib = int(llama_cfg.get("moeCacheMib") or 0) if moe_split_active else 0
@@ -1206,6 +1216,13 @@ class LlamaCppAdapter(RuntimeAdapter):
                 else:
                     failed_note = "The drafter could not be loaded, so replies run without it."
                     continue
+            if attempt and automatic and used_ctx < enough:
+                self._crowded_by_drafter.add(model)
+                failed_note = crowded_note
+                if self.mode != "cuda":
+                    ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(entry, env_report, profile=profile)
+                    launch_sig = (model, ctx_len, gpu_layers, *launch_sig[3:])  # or the next message loads it again
+                continue
             self._loaded_params_key = params_key
             self._loaded_params = (ctx_len, gpu_layers, threads, param_disclosures)
             self._loaded_model = model

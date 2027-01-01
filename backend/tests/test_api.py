@@ -597,6 +597,15 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertIsNone(nothing["model"])
         self.assertIn("No current official Gemma model fits well", nothing["reason"])
 
+        # A new generation goes before a bigger model of an earlier one, unless they came out together or few use it.
+        def generations(new_date: str, new_downloads: int) -> str:
+            old = repo("unsloth/gemma-4.5-8B-A1B-GGUF", "google/gemma-4.5-8B-A1B", 8.5, 200_000, "g-Q4_K_M.gguf")
+            new = dict(repo("unsloth/gemma-5-1.7B-GGUF", "google/gemma-5-1.7B", 1.7, new_downloads, "g-Q4_K_M.gguf"), createdAt=new_date)
+            return recommend([old, new], 12)["model"]["id"]
+        self.assertIn("gemma-5", generations("2026-10-01T00:00:00.000Z", 500_000))
+        self.assertIn("gemma-4.5", generations("2026-04-15T00:00:00.000Z", 500_000))
+        self.assertIn("gemma-4.5", generations("2026-10-01T00:00:00.000Z", 10_000))
+
         # A hit too big for this PC does not hide the ones that fit, and a tiny model is not a suggestion.
         big = repo("unsloth/gemma-5-90b-GGUF", "google/gemma-5-90b", 19, 90_000_000, "g-Q4_K_M.gguf")
         too_big = dict(variant, memoryFit={"tier": "exceeds", "recommendedContext": 4096})
