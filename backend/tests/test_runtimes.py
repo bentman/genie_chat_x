@@ -186,6 +186,10 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         in_ram = long_chat(kv_in_ram=True)
         self.assertEqual((in_ram["tier"], in_ram["offloadMode"]), ("comfortable", "full_gpu"))
         self.assertEqual(in_ram["memoryBreakdown"]["ramBytes"], in_ram["estimatedKvBytes"])
+        # A close fit still says where the conversation is, and counts only what the GPU holds.
+        close = long_chat(kv_in_ram=True, extra_vram_bytes=5 * 1024**3)
+        self.assertEqual(close["tier"], "tight")
+        self.assertIn("Close fit on GPU (~10.2 GiB), with 128K context in system RAM", close["label"])
 
         # Extra drafter VRAM + q8_0 KV scaling with model_shape
         shape = {"kvPerToken": 16384, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 0, "isMoe": 0}

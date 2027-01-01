@@ -928,6 +928,7 @@ def estimate_llama_fit(
     ram_kv = kv_bytes if kv_in_ram else 0
     gpu_kv = kv_bytes - ram_kv
     gpu_need = estimated_need - ram_kv
+    gpu_text = f"~{gpu_need / gib:.1f} GiB"
 
     if usable_vram <= 0:
         return {
@@ -954,7 +955,7 @@ def estimate_llama_fit(
             "tier": "comfortable",
             "offloadMode": "full_gpu",
             "label": (
-                f"Fits on GPU, with {ctx_text} context in system RAM ({need_text}): slower than all on GPU"
+                f"Fits on GPU ({gpu_text}), with {ctx_text} context in system RAM: slower than all on GPU"
                 if kv_in_ram else f"Fits on GPU with {ctx_text} context ({need_text})"
             ),
             "estimatedNeedBytes": estimated_need,
@@ -980,6 +981,9 @@ def estimate_llama_fit(
             "tier": "tight",
             "offloadMode": "full_gpu",
             "label": (
+                f"Close fit on GPU ({gpu_text}), with {ctx_text} context in system RAM: slower than all on GPU, "
+                "close other GPU apps for best speed"
+                if kv_in_ram else
                 f"Nearly fits with {ctx_text} context ({need_text}): a few layers may run from system RAM "
                 "unless other GPU apps are closed"
             ),
