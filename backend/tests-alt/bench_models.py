@@ -42,7 +42,13 @@ from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
 from app.runtimes.registry import RuntimeConfigStore
 from app.server import create_http_server, create_services
 
-PREVIEW_CHARS = 250
+SUMMARY_CHARS = 250
+# Added to every question, so all models reply in the same shape.
+REPLY_FORMAT = (
+    "\n\nReply in exactly this format, with nothing before or after it:\n"
+    "Final answer: <the answer alone, as short as possible>\n"
+    f"Final summary: <why, in plain sentences, at most {SUMMARY_CHARS} characters>"
+)
 # The newest stable Python and its release date, read from python.org when a run starts; None when it cannot be read.
 latest_python: tuple[str, date] | None = None
 
@@ -174,30 +180,38 @@ def serving_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     return sorted(out, key=lambda r: (r["runtime"], -(r["tok_s"] or 0)))  # type: ignore[operator]
 
 
+def split_reply(txt: str) -> tuple[str, str] | None:
+    """The final answer and final summary of a reply; None when it does not keep to the format."""
+    plain = re.sub(r"[*_`#]", "", txt)
+    found = re.search(r"final answer\s*:\s*(.+?)\s*final summary\s*:\s*(.+)", plain, re.I | re.S)
+    return (found[1].strip(), " ".join(found[2].split())) if found else None
+
+
+# Each check gets the final answer and the whole reply; both are the whole reply when it is not in the format.
 CORE_TESTS = [
     {
         "name": "basic-prompt",
-        "prompt": "What is 17 * 24? Reply with just the number.",
+        "prompt": "What is 17 * 24?",
         "enableThink": False,
         "webSearch": False,
-        "check": lambda txt, tools: is_408(txt),
+        "check": lambda answer, reply: is_408(answer),
     },
     {
         "name": "think-prompt",
         "prompt": (
             "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. "
-            "How much does the ball cost in cents? Reply with the number and a one-sentence explanation."
+            "How much does the ball cost in cents?"
         ),
         "enableThink": True,
         "webSearch": False,
-        "check": lambda txt, tools: ball_costs_five_cents(txt),
+        "check": lambda answer, reply: ball_costs_five_cents(answer),
     },
     {
         "name": "search-prompt",
-        "prompt": "What is the current latest stable Python 3 release version? Cite your source.",
+        "prompt": "What is the current latest stable Python 3 release version? Name your source in the summary.",
         "enableThink": False,
         "webSearch": True,
-        "check": lambda txt, tools: names_latest_python(txt),
+        "check": lambda answer, reply: names_latest_python(reply),
     },
 ]
 
@@ -207,15 +221,15 @@ CAPITAL_TESTS = [
         "prompt": "what is the capital of united states?",
         "enableThink": False,
         "webSearch": False,
-        "check": lambda txt, tools: capital_is_washington(txt),
+        "check": lambda answer, reply: capital_is_washington(answer),
     },
     {
         "name": "cap-q2",
         "prompt": "what other locations were considered as the capital for the united states?",
         "enableThink": False,
         "webSearch": True,
-        "check": lambda txt, tools: bool(
-            re.search(r"philadelphia|new york|baltimore|lancaster|annapolis|trenton|princeton|york", txt, re.I)
+        "check": lambda answer, reply: bool(
+            re.search(r"philadelphia|new york|baltimore|lancaster|annapolis|trenton|princeton|york", answer, re.I)
         ),
     },
     {
@@ -223,7 +237,7 @@ CAPITAL_TESTS = [
         "prompt": "what could the united states look like if philadelphia had been selected instead?",
         "enableThink": True,
         "webSearch": True,
-        "check": lambda txt, tools: bool(re.search(r"philadelphia", txt, re.I)) and len(txt.strip()) >= 80,
+        "check": lambda answer, reply: bool(re.search(r"philadelphia", reply, re.I)) and len(reply.strip()) >= 80,
     },
 ]
 
@@ -584,7 +598,7 @@ def main() -> int:
                     for number, (test, history) in enumerate(runs):
                         payload: dict[str, object] = {
                             "model": model,
-                            "prompt": test["prompt"],
+                            "prompt": str(test["prompt"]) + REPLY_FORMAT,
                             "history": list(history),
                             "attachments": [],
                             "enableThink": test["enableThink"],
@@ -606,7 +620,9 @@ def main() -> int:
                         if history is cap_history and not res["error"] and res["content"]:
                             cap_history.append({"role": "user", "content": str(test["prompt"])})
                             cap_history.append({"role": "assistant", "content": str(res["content"])})
-                        passed = False if res["error"] else test["check"](res["content"], res["tools"])
+                        reply = str(res["content"])
+                        parts = split_reply(reply)
+                        passed = False if res["error"] else test["check"](parts[0] if parts else reply, reply)
                         status = grade(passed, test, res)
                         stats = res["stats"] if isinstance(res["stats"], dict) else {}
                         tok_s = stats.get("decodeTokPerSec")
@@ -618,7 +634,6 @@ def main() -> int:
                             "serving": serving, "tok_s": tok_s, **res,
                         })
 
-                        preview = str(res["content"]).replace("\n", " ")[:PREVIEW_CHARS]
                         cfg = f"T={'on' if test['enableThink'] else 'off'},S={'on' if test['webSearch'] else 'off'}"
                         log(
                             f"  [{test['name']:<13}] {status:<5} | {res['elapsed_s']:>6}s "
@@ -631,8 +646,12 @@ def main() -> int:
                             log(f"    disclosures: {res['disclosures']}")
                         if res["error"]:
                             log(f"    ERROR: {res['error']}")
+                        elif parts:
+                            over = f" (over the limit: {len(parts[1])} characters)" if len(parts[1]) > SUMMARY_CHARS else ""
+                            log(f"    final answer: {' '.join(parts[0].split())}")
+                            log(f"    final summary: {parts[1][:SUMMARY_CHARS]}{over}")
                         else:
-                            log(f"    reply: {preview}")
+                            log(f"    reply (not in the format): {' '.join(reply.split())[:SUMMARY_CHARS]}")
                     log()
 
                 rt.stop_owned()
