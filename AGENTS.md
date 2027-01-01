@@ -5,6 +5,7 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 ## Commands
 - Run app: `GenieChatX.cmd` (creates `backend\.venv` and installs deps on first launch)
 - Tests (from `backend\`): `.venv\Scripts\python.exe -B -m unittest discover -s tests`
+- To include host hardware tests, run `$env:GENIE_TEST_HARDWARE = '1'` in PowerShell before discovery.
 - Frontend syntax check: `node --check frontend/app.js`
 - Do not use bare `python`; use the app's venv.
 
