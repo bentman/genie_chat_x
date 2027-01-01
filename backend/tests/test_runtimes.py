@@ -975,6 +975,17 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False, False])
             self.assertIn("too little room", loaded["disclosures"][-1])
             adapter._crowded_by_drafter.clear()
+            # A drafter the user chose goes the same way, unless they set the context too.
+            chosen = launch.call_args_list[0].kwargs["drafter"]["id"]
+            for own, contexts, tried in (({}, [4096, 8192], [True, False]), ({"contextSize": 4096}, [4096], [True])):
+                with (
+                    patch.object(adapter, "_probe_health", return_value=(False, False, [])),
+                    patch.object(adapter, "_probe_cli_flags"),
+                    patch.object(adapter, "_launch", side_effect=contexts) as launch,
+                ):
+                    adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", profile={"llama": {"drafter": chosen}, **own})
+                self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], tried)
+            adapter._crowded_by_drafter.clear()
             # Where the app sizes the context, it is sized again without the drafter, and remembered as what is loaded.
             with (
                 patch.object(adapter, "mode", "opencl"),

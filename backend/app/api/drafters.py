@@ -26,7 +26,8 @@ _MIB = 1024**2
 _METHODS = (
     ("LiLiCorr", re.compile(r"lilicorr", re.IGNORECASE), "draft-lilicorr", 7, 1024 * _MIB),
     ("DFlash2", re.compile(r"dflash2", re.IGNORECASE), "draft-dflash2", 7, 1024 * _MIB),
-    ("DSpark", re.compile(r"dspark", re.IGNORECASE), "draft-dspark", 7, 1024 * _MIB),
+    # Measured: MiniCPM5 2B with its DSpark drafter on a 4 GB card, 20K context.
+    ("DSpark", re.compile(r"dspark", re.IGNORECASE), "draft-dspark", 7, 512 * _MIB),
     ("DFlash", re.compile(r"dflash", re.IGNORECASE), "draft-dflash", 15, 1024 * _MIB),
     ("MTP", re.compile(r"(?:^|[-_.])mtp(?=[-_.]|$)", re.IGNORECASE), "draft-mtp", 2, 256 * _MIB),
 )

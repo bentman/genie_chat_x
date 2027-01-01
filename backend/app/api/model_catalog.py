@@ -657,16 +657,25 @@ MOE_SPLIT_CONTEXT = 131_072
 _MOE_GPU_SHARE = 0.15
 
 
+def drafter_crowds(model_max: int, fit_at: Callable[[int], dict]) -> bool:
+    """True when a model with its drafter has no room on the GPU for a useful chat: llama serve would cut it to 4K."""
+    fit = fit_at(min(_USABLE_CONTEXT, model_max))
+    return fit.get("offloadMode") == "partial_offload" and fit.get("recommendedGpuLayers") != 99
+
+
 def split_context(model_max: int, is_moe: bool, fit_at: Callable[[int], dict]) -> int:
     """Context the app loads a model with when it is too big for the GPU, so that part of it runs from system RAM.
 
     A mixture-of-experts model keeps its conversation on the GPU, so it gets as much as fits there (as llama sizes it).
     """
     if is_moe:
-        for context in context_steps(min(MOE_SPLIT_CONTEXT, model_max), min(CHAT_SMALLEST_CONTEXT, model_max)):
+        def experts_only(context: int) -> dict:
             fit = fit_at(context)
-            if fit.get("offloadMode") == "partial_offload" and fit.get("recommendedGpuLayers") == 99:
-                return context
+            only = fit.get("offloadMode") == "partial_offload" and fit.get("recommendedGpuLayers") == 99
+            return {"tier": "comfortable" if only else "exceeds"}
+        context = largest_fitting_context(min(MOE_SPLIT_CONTEXT, model_max), experts_only, min(CHAT_SMALLEST_CONTEXT, model_max))
+        if context:
+            return context
     return min(_USABLE_CONTEXT, model_max)
 
 

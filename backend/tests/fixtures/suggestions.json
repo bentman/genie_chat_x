@@ -34,7 +34,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q6_K 224000 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q4_K_M 28160 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 38912 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 51200 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
   }
  },
  {
@@ -53,7 +53,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q6_K 262144 full_gpu",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q6_K 42240 full_gpu",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 81664 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 93952 full_gpu + minicpm5-2b-dspark-Q4_0_DS2.gguf"
   }
  },
  {
@@ -62,9 +62,9 @@
   "ramGb": 32,
   "freeRamGb": 24,
   "suggested": {
-   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 49152 partial_offload + qwen3.6-35b-a3b-dflash2-Q4_K_M.gguf",
+   "qwen": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_XL 52992 partial_offload + qwen3.6-35b-a3b-dflash2-Q4_K_M.gguf",
    "deepseek": "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF:Q4_K_M 33536 full_gpu",
-   "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 65536 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+   "gemma": "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_XL 88320 partial_offload + MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
    "llama": "bartowski/Llama-3.2-3B-Instruct-GGUF:Q6_K 90368 full_gpu",
    "mistral": "mistralai/Ministral-3-3B-Instruct-2512-GGUF:Q4_K_M 30720 full_gpu",
    "glm": null,
@@ -72,7 +72,7 @@
    "lfm": "unsloth/LFM2.5-24B-A2B-GGUF:UD-Q4_K_XL 131072 partial_offload",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-3b-GGUF:Q6_K 42240 full_gpu",
-   "minicpm": "openbmb/MiniCPM-V-4.7-35B-A3B-gguf:Q4_K_M 32768 partial_offload + dspark-MiniCPM-V-4_7-35B-A3B-F16.gguf"
+   "minicpm": "openbmb/MiniCPM-V-4.7-35B-A3B-gguf:Q4_K_M 67584 partial_offload + dspark-MiniCPM-V-4_7-35B-A3B-F16.gguf"
   }
  },
  {
@@ -243,7 +243,7 @@
    "lfm": "LiquidAI/LFM3-1.7B-GGUF:Q4_K_M 262144 cpu_only",
    "muse": null,
    "granite": "ibm-granite/granite-4.2-8b-GGUF:Q4_K_M 24576 cpu_only",
-   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 98304 cpu_only + minicpm5-2b-dspark-Q4_0_DS2.gguf"
+   "minicpm": "openbmb/MiniCPM5-2B-GGUF:Q4_K_M 131072 cpu_only + minicpm5-2b-dspark-Q4_0_DS2.gguf"
   }
  },
  {

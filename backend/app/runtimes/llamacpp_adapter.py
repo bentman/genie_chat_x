@@ -155,7 +155,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         self._last_launch_moe_split: bool = False
         self._last_launch_moe_cache_mib: int = 0
         self._drafter_note: str | None = None
-        self._crowded_by_drafter: set[str] = set()  # models whose automatic drafter left too little context
+        self._crowded_by_drafter: set[tuple[str, str]] = set()  # models and drafters that left too little context
         self._loaded_device_detail: str | None = None
         self._startup_device_note: str | None = None
 
@@ -1186,10 +1186,11 @@ class LlamaCppAdapter(RuntimeAdapter):
         failed_note: str | None = None
         attempts = [drafter, None] if drafter else [None]
         crowded_note = "The drafter left too little room for longer chats, so replies run without it."
-        # Only a drafter the app picked itself, beside a context it sized itself, is dropped for room.
-        automatic = bool(drafter) and llama_cfg.get("drafter") in (None, "", drafters.AUTO) and not (prof.get("contextSize") or self.context_override)
+        # A drafter, chosen or automatic, is dropped for room unless the user set the context as well.
+        automatic = bool(drafter) and not (prof.get("contextSize") or self.context_override)
+        pair = (model, drafter["id"] if drafter else "")
         enough = min(16_384, self._flags_context(entry, 0))
-        if automatic and model in self._crowded_by_drafter:
+        if automatic and pair in self._crowded_by_drafter:
             attempts, failed_note = [None], crowded_note
         for attempt in attempts:
             self._last_launch_moe_split = moe_split_active
@@ -1217,7 +1218,7 @@ class LlamaCppAdapter(RuntimeAdapter):
                     failed_note = "The drafter could not be loaded, so replies run without it."
                     continue
             if attempt and automatic and used_ctx < enough:
-                self._crowded_by_drafter.add(model)
+                self._crowded_by_drafter.add(pair)
                 failed_note = crowded_note
                 if self.mode != "cuda":
                     ctx_len, gpu_layers, threads, param_disclosures = self._compute_launch_params(entry, env_report, profile=profile)
