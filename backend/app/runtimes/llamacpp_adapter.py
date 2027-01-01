@@ -624,7 +624,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             options["moe-cache-fit"] = "true"
             if not ctx_len:
                 # moe-cache-fit gives up when the model's whole context does not fit, which leaves llama's 4K minimum.
-                options["ctx-size"] = min(MOE_SPLIT_CONTEXT, self._flags_context(entry, 0))
+                options["ctx-size"] = self._moe_split_context(binary, entry, llama_cfg, reserve_mib, drafter)
         if drafter:
             options["spec-type"] = drafter["specType"]
             options["spec-draft-n-max"] = drafter["draftMax"]
@@ -699,6 +699,36 @@ class LlamaCppAdapter(RuntimeAdapter):
         total = next((g.get("totalVramBytes") for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), None)
         # llama keeps 1 GiB free and Windows uses about another.
         return bool(self._supports_moe_cache_fit and total and int(entry.get("sizeBytes") or 0) > total - 2 * 1024**3)
+
+    def _moe_split_context(
+        self, binary: str, entry: dict[str, Any], llama_cfg: dict[str, Any], reserve_mib: int, drafter: dict[str, Any] | None
+    ) -> int:
+        """The context llama itself picks beside the GPU part of a split mixture-of-experts model, up to 128K."""
+        most = min(MOE_SPLIT_CONTEXT, self._flags_context(entry, 0))
+        cautious = min(32768, most)  # when llama cannot tell
+        model_path = str(entry.get("entryPath") or "")
+        if not Path(model_path).is_file() or is_standalone_llama_server(binary):
+            return cautious
+        # fit-params does not load the drafter or the vision part, so their memory is set aside.
+        mmproj = Path(str(entry.get("mmprojPath") or ""))
+        aside = int(drafter["memoryBytes"]) if drafter else 0
+        aside += mmproj.stat().st_size if mmproj.is_file() else 0
+        cmd = [
+            *llama_server_command_prefix(binary)[:-1], "fit-params", "--model", model_path, "--cpu-moe",
+            "--fit-target", str(reserve_mib + aside // 1024**2),
+        ]
+        for key, flag in (("kvCacheTypeK", "--cache-type-k"), ("kvCacheTypeV", "--cache-type-v")):
+            if llama_cfg.get(key):
+                cmd.extend([flag, str(llama_cfg[key])])
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+                stdin=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return cautious
+        picked = re.search(r"^-c (\d+)", proc.stdout or "", re.MULTILINE) if proc.returncode == 0 else None
+        return min(most, int(picked.group(1))) if picked and int(picked.group(1)) else cautious
 
     def _fitted_gpu_bytes(
         self,
@@ -876,7 +906,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             and fit_at(min(4096, native_ctx)).get("offloadMode") not in ("full_gpu", "unknown")
         ):
             # Part of the model runs from system RAM whatever the context, so do not let llama shrink it to 4K as well.
-            ctx_len = split_context(native_ctx, is_moe)
+            ctx_len = split_context(native_ctx, is_moe, fit_at)
         elif self.mode == "opencl":
             # Every layer is asked for on the GPU, so the context has to fit the Adreno's own limit from the start.
             ctx_len = gpu_chat_context(native_ctx, fit_at, is_moe)

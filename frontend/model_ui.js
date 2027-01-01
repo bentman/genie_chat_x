@@ -489,16 +489,15 @@ export function createModelUi(context) {
   const profMemRam = document.getElementById('profMemRam');
   const profMemLegend = document.getElementById('profMemLegend');
 
-  function _updateMemoryBar(segs, legendEl, fitPill, mf, { runtimeId = 'llama-cuda', drafterMem = 0 } = {}) {
+  function _updateMemoryBar(segs, legendEl, fitPill, mf) {
     const { vramSeg, drafterSeg, kvSeg, ramSeg } = segs;
     const mb = (mf && mf.memoryBreakdown) || {};
-    const isCuda = runtimeId === 'llama-cuda';
     const isUnified = Boolean(mb.unifiedMemory);
     const rawVram = Number(mb.vramBytes || 0);
     const kvVram = Number(mb.kvVramBytes ?? mf?.estimatedKvBytes ?? 0);
-    const drafterVram = Number(mb.drafterVramBytes ?? 0) + ((isCuda || isUnified) && !mb.drafterVramBytes ? drafterMem : 0);
+    const drafterVram = Number(mb.drafterVramBytes ?? 0);
     const modelVram = mb.modelVramBytes != null ? Number(mb.modelVramBytes) : Math.max(0, rawVram - kvVram - drafterVram);
-    const ramUsed = Number(mb.ramBytes || 0) + (!(isCuda || isUnified) ? drafterMem : 0);
+    const ramUsed = Number(mb.ramBytes || 0);
     const vramBudget = Number(mb.vramBudgetBytes || mf?.availVramBytes || mf?.availBytes || 0);
     const totalScale = Math.max(vramBudget, modelVram + drafterVram + kvVram + ramUsed, 1);
 
@@ -630,7 +629,6 @@ export function createModelUi(context) {
           profMemLegend,
           profMemFit,
           mf,
-          { runtimeId: (getCurrentStatus() || {}).activeRuntime || 'llama-cuda' },
         );
       }
     }
@@ -942,7 +940,7 @@ export function createModelUi(context) {
       if (hfInspectSummary) {
         const parts = [`By ${owner}`];
         if (tags.length) parts.push(tags.join(' · '));
-        if (best) parts.push(`Suggested: ${best.precision} (${formatSize(best.totalBytes)})`);
+        if (best && best.recommended) parts.push(`Suggested: ${best.precision} (${formatSize(best.totalBytes)})`);
         hfInspectSummary.textContent = parts.join(' · ');
       }
       hfInspectNote.textContent = data.gated
@@ -971,7 +969,7 @@ export function createModelUi(context) {
 
       let selected = best;
       const availableDrafters = data.drafters || [];
-      let selectedDrafter = availableDrafters.find((d) => d.recommended) || availableDrafters[0] || null;
+      let selectedDrafter = availableDrafters.find((d) => d.recommended) || null;
       const isPrimaryQuant = (v) => v === best || !/^(?:UD-)?(?:I?Q[1-3]_|BF16$|F16$|F32$)/i.test(v.precision);
       const primaryVariants = variants.filter(isPrimaryQuant);
       let showAllQuants = primaryVariants.length === 0 || variants.length <= 6;
@@ -1023,23 +1021,22 @@ export function createModelUi(context) {
       const advisorWrap = document.createElement('div');
       detailEl.append(top, barTrack, legend, metaRow, drafterWrap, actionWrap, advisorWrap);
 
+      // The fit beside the chosen drafter, which shares the memory; on its own without one.
+      const fitOf = (v) => (selectedDrafter && v.withDrafter?.[selectedDrafter.id]) || v;
+
       const renderDetail = () => {
         if (!selected) return;
-        const mf = selected.memoryFit || {};
-        const drafterMem = selectedDrafter ? Number(selectedDrafter.memoryBytes || 0) : 0;
+        const { memoryFit: mf = {}, codingFit } = fitOf(selected);
         detailTitle.textContent = `How ${selected.precision} runs on your machine`;
-        _updateMemoryBar({ vramSeg, drafterSeg, kvSeg, ramSeg }, legend, fitPill, mf, {
-          runtimeId: data.runtime,
-          drafterMem,
-        });
+        _updateMemoryBar({ vramSeg, drafterSeg, kvSeg, ramSeg }, legend, fitPill, mf);
 
         metaRow.innerHTML = '';
         const ctxChip = document.createElement('span');
         ctxChip.className = 'badge';
         ctxChip.textContent = `Context: Auto (${fmtCtx(mf.recommendedContext)})`;
         const codeChip = document.createElement('span');
-        codeChip.className = badgeClass(selected.codingFit?.tier);
-        codeChip.textContent = `Coding: ${selected.codingFit?.label || 'Unknown'}`;
+        codeChip.className = badgeClass(codingFit?.tier);
+        codeChip.textContent = `Coding: ${codingFit?.label || 'Unknown'}`;
         const compChip = document.createElement('span');
         compChip.className = badgeClass(selected.compatibility?.status);
         compChip.textContent = selected.compatibility?.label || '';
@@ -1072,6 +1069,7 @@ export function createModelUi(context) {
             radio.checked = selectedDrafter === d;
             radio.addEventListener('change', () => {
               selectedDrafter = d;
+              renderList();
               renderDetail();
             });
             const copy = document.createElement('span');
@@ -1207,14 +1205,15 @@ export function createModelUi(context) {
             bestPill.textContent = 'Best';
             left.appendChild(bestPill);
           }
+          const { memoryFit, codingFit } = fitOf(v);
           const fitPill = document.createElement('span');
-          fitPill.className = badgeClass(v.memoryFit?.tier);
-          fitPill.textContent = v.memoryFit?.offloadMode === 'full_gpu'
-            ? `GPU · ${fmtCtx(v.memoryFit?.recommendedContext)}`
-            : (v.memoryFit?.memoryBreakdown?.isMoe && v.memoryFit?.tier === 'tight'
-              ? `GPU + MoE RAM · ${fmtCtx(v.memoryFit?.recommendedContext)}`
-              : (v.memoryFit?.offloadMode === 'partial_offload' ? `GPU + RAM, slower · ${fmtCtx(v.memoryFit?.recommendedContext)}`
-              : v.memoryFit?.tier === 'exceeds' ? 'Too big' : (v.codingFit?.label || v.memoryFit?.tier || '')));
+          fitPill.className = badgeClass(memoryFit?.tier);
+          fitPill.textContent = memoryFit?.offloadMode === 'full_gpu'
+            ? `GPU · ${fmtCtx(memoryFit?.recommendedContext)}`
+            : (memoryFit?.memoryBreakdown?.isMoe && memoryFit?.tier === 'tight'
+              ? `GPU + MoE RAM · ${fmtCtx(memoryFit?.recommendedContext)}`
+              : (memoryFit?.offloadMode === 'partial_offload' ? `GPU + RAM, slower · ${fmtCtx(memoryFit?.recommendedContext)}`
+              : memoryFit?.tier === 'exceeds' ? 'Too big' : (codingFit?.label || memoryFit?.tier || '')));
           left.appendChild(fitPill);
 
           const right = document.createElement('span');

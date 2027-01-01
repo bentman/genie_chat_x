@@ -867,6 +867,17 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                 # llama only sizes the expert cache around a context that can fit, so it is given one.
                 self.assertEqual("\nctx-size = 8192\n" in preset_moe_fit, not reserved, version)
 
+            # A split mixture-of-experts model gets the context llama picks for it, up to 128K.
+            weights = Path(tmp) / "moe.gguf"
+            weights.write_bytes(b"x")
+            split_entry = {**entry, "entryPath": str(weights), "ggufMeta": {"contextLength": 262_144}}
+            for printed, expected in (("-c 262144 -ngl -1", 131_072), ("-c 96256 -ngl -1", 96_256), ("", 32_768)):
+                with patch("app.runtimes.llamacpp_adapter.subprocess.run",
+                           return_value=subprocess.CompletedProcess([], 0, stdout=printed, stderr="")) as run:
+                    picked = adapter._moe_split_context(r"C:\Apps\llama.exe", split_entry, {"kvCacheTypeK": "q8_0"}, 1024, None)
+                self.assertEqual(picked, expected)
+                self.assertIn("--cache-type-k", run.call_args.args[0])
+
             _, preset_draft_measured, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
                 gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",

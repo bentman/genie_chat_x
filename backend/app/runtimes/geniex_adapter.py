@@ -351,9 +351,10 @@ class GenieXAdapter(RuntimeAdapter):
         if drafter_note:
             disclosures.append(drafter_note)
         has_prof_ctx = isinstance(profile, dict) and isinstance(profile.get("contextSize"), int) and profile["contextSize"] > 0
-        if not has_prof_ctx and not self.context_override and is_gguf:
+        if not has_prof_ctx and not self.context_override and is_gguf and model not in self._fitted_ctx:
             # Sized once per model, before it loads, so later requests keep the same context.
-            self._fitted_ctx.setdefault(model, self._fit_context(model, profile))
+            self.get_status()  # takes a new memory reading when no model is loaded
+            self._fitted_ctx[model] = self._fit_context(model, profile)
         return {"ready": True, "model": model, "switched": False, "disclosures": disclosures}
 
     def _fit_context(self, model: str, profile: dict[str, Any] | None = None) -> int:
@@ -369,7 +370,8 @@ class GenieXAdapter(RuntimeAdapter):
         size = geniex_load_bytes(path, str(entry.get("name") or model), str(entry.get("type") or ""))
         drafter, _ = self._select_drafter(model, profile, True)
         size += drafter["memoryBytes"] if drafter else 0
-        memory = get_memory_info()
+        # GenieX unloads the last model for this one, so its memory counts as free.
+        memory = self._idle_memory or get_memory_info()
 
         def fit_at(context: int) -> dict[str, Any]:
             return estimate_llama_fit(

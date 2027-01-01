@@ -405,6 +405,15 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                     gx_fit._fit_context("org/M-GGUF:Q4_0", chosen)
                 self.assertEqual(fit.call_args.args[0], 1024 + 2048 + 512 + 256 * 1024**2)
                 self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0", profile={"contextSize": 16384}), 16384)
+                # Switching models: the one still loaded makes room, so the next is sized by the memory free without it.
+                gx_fit._fitted_ctx.clear()
+                idle = {"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3}
+                with (
+                    patch.object(gx_fit, "get_status", side_effect=lambda: setattr(gx_fit, "_idle_memory", idle)),
+                    patch("app.runtimes.geniex_adapter.get_memory_info", return_value=dict(idle, availBytes=8 * 1024**3)),
+                ):
+                    gx_fit.prepare_model("org/M-GGUF:Q4_0")
+                self.assertEqual(gx_fit.effective_context_tokens(model="org/M-GGUF:Q4_0"), 131072)
             # Each installed quant reports its own file size (the Models panel shows one row per quant).
             listed = [{"name": "org/M-GGUF", "type": "vlm", "precisions": ["Q4_0"], "sizeBytes": 3072}]
             with (

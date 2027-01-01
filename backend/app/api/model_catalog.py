@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -650,15 +651,23 @@ def choose_fitting_context(
 
 
 CHAT_SMALLEST_CONTEXT = 4096
-# Context the app asks for when a mixture-of-experts model is split between the GPU and system memory.
-MOE_SPLIT_CONTEXT = 32768
+# The most context a split mixture-of-experts model starts with: Qwen's model cards advise at least 128K for thinking.
+MOE_SPLIT_CONTEXT = 131_072
 # Measured with `llama fit-params --cpu-moe`: what stays on the GPU is 4% of Qwen3 30B-A3B and 15% of Gemma 4 26B-A4B.
 _MOE_GPU_SHARE = 0.15
 
 
-def split_context(model_max: int, is_moe: bool) -> int:
-    """Context the app loads a model with when it is too big for the GPU, so that part of it runs from system RAM."""
-    return min(MOE_SPLIT_CONTEXT if is_moe else _USABLE_CONTEXT, model_max)
+def split_context(model_max: int, is_moe: bool, fit_at: Callable[[int], dict]) -> int:
+    """Context the app loads a model with when it is too big for the GPU, so that part of it runs from system RAM.
+
+    A mixture-of-experts model keeps its conversation on the GPU, so it gets as much as fits there (as llama sizes it).
+    """
+    if is_moe:
+        for context in context_steps(min(MOE_SPLIT_CONTEXT, model_max), min(CHAT_SMALLEST_CONTEXT, model_max)):
+            fit = fit_at(context)
+            if fit.get("offloadMode") == "partial_offload" and fit.get("recommendedGpuLayers") == 99:
+                return context
+    return min(_USABLE_CONTEXT, model_max)
 
 
 def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> int:
@@ -671,7 +680,7 @@ def chat_context_for_memory(model_max: int, fit_at: Callable[[int], dict]) -> in
 def gpu_chat_context(model_max: int, fit_at: Callable[[int], dict], is_moe: bool) -> int:
     """The most context that keeps the model on the GPU; a useful one when it has to be split with system RAM anyway."""
     context = chat_context_for_memory(model_max, fit_at)
-    split = split_context(model_max, is_moe)
+    split = split_context(model_max, is_moe, fit_at)
     # On Adreno "cpu_only" means free RAM is too short as well, so a longer context would only make that worse.
     if fit_at(context).get("offloadMode") in ("full_gpu", "unknown", "cpu_only") or fit_at(split).get("offloadMode") == "cpu_only":
         return context
@@ -1132,6 +1141,10 @@ _LOW_BITS_RE = re.compile(r"Q[1-3]_")
 # Q4 already scores about as well as Q5, Q6 or Q8 on tasks, so a larger level is suggested only when it still leaves
 # room for a long chat and a drafter. Q8 is slower for no measured gain: (level, context it must leave), in this order.
 _GPU_LEVELS = (("6", 65_536), ("5", 65_536), ("4", 24_576), ("4", 16_384))
+# Small models lose more at Q4 (arXiv 2612.47715: 3% of answers at 1.5B, 1% at 8B, under 1% at Q6), so they step up
+# sooner; and Q4_K_S costs several of them 3-6% that Q4_K_M does not (arXiv 2610.04403).
+_SMALL_MODEL_BILLIONS = 5
+_SMALL_MODEL_LEVELS = (("6", 32_768), ("5", 32_768), *_GPU_LEVELS[2:])
 _K_QUANT_RE = re.compile(r"(?:UD-)?Q([456])_K(?:_(S|M|L|XL))?")
 # llama.cpp removed these ("use Q4_0 with runtime repacking"), so files in them no longer load.
 _REMOVED_FORMATS_RE = re.compile(r"Q4_0_[48]_[48]", re.IGNORECASE)
@@ -1140,15 +1153,20 @@ _USABLE_CONTEXT = 16_384
 
 
 def recommended_precision(
-    variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None, model_context: int | None = None
+    variants: list[dict[str, object]], *, runtime_id: str, gpu_total_bytes: int | None, model_context: int | None = None,
+    param_billions: float | None = None,
 ) -> str | None:
-    """The version to try first: on an NVIDIA card Q4, or Q5 or Q6 when there is plenty of room; else the usual Q4."""
-    usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds"]
+    """The version to try first: on an NVIDIA card Q4, or Q5 or Q6 when there is plenty of room; else the usual Q4.
+
+    None when only low-bit versions fit."""
+    usual = [v for v in variants if v["memoryFit"]["tier"] != "exceeds" and not _LOW_BITS_RE.search(v["precision"])]
+    small = bool(param_billions and param_billions < _SMALL_MODEL_BILLIONS)
     if runtime_id == "llama-cuda" and gpu_total_bytes:
-        for level, wanted in _GPU_LEVELS:
+        for level, wanted in _SMALL_MODEL_LEVELS if small else _GPU_LEVELS:
             at_level = {
                 match[2] or "M": v for v in usual
                 if (match := _K_QUANT_RE.fullmatch(v["precision"])) and match[1] == level
+                and not (small and match[2] == "S")
                 and v["memoryFit"]["tier"] == "comfortable"
                 and int(v["memoryFit"].get("recommendedContext") or 0) >= min(wanted, model_context or wanted)
             }
@@ -1165,8 +1183,20 @@ def recommended_precision(
     for name in order:
         if name in names:
             return name
-    by_size = sorted(usual, key=lambda v: v["modelBytes"])
-    return next((v["precision"] for v in by_size if not _LOW_BITS_RE.search(v["precision"])), names[0] if names else None)
+    return min(usual, key=lambda v: v["modelBytes"])["precision"] if usual else None
+
+
+def recommended_drafter(variant: dict[str, object], drafters: list[dict[str, object]]) -> str | None:
+    """The drafter to start with beside this version: what Auto would load, else the first if it leaves the model room."""
+    auto = next((d for d in drafters if d.get("installed") and d.get("automatic")), None)
+    if auto or not drafters:
+        return str(auto["id"]) if auto else None
+    first = str(drafters[0]["id"])
+    alone, beside = variant["memoryFit"], variant["withDrafter"][first]["memoryFit"]
+    # A drafter that moves layers off the GPU, or leaves little room to chat, costs more than it gains.
+    enough = min(_USABLE_CONTEXT, int(alone["recommendedContext"] or 0))
+    keeps = all(beside[key] == alone[key] for key in ("tier", "offloadMode")) and int(beside["recommendedContext"] or 0) >= enough
+    return first if keeps else None
 
 
 def _coding_fit(
@@ -1267,8 +1297,9 @@ def analyze_hf_siblings(
     model_shape: dict[str, int] | None = None,
     model_context_length: int | None = None,
     measured: dict[str, Callable[[int], int]] | None = None,
+    drafters: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Group GGUF files (including split shards and projectors) and score quant fit."""
+    """Group GGUF files (including split shards and projectors) and score quant fit, alone and with each drafter."""
     projectors: list[dict[str, object]] = []
     by_dir_quant: dict[tuple[str, str], dict[str, object]] = {}
 
@@ -1344,7 +1375,8 @@ def analyze_hf_siblings(
             batch_scores = 512 * 4 * int((model_shape or {}).get("vocabSize") or 0)
             is_moe = bool((model_shape and model_shape.get("isMoe")) or re.search(r"-A\d+B\b|moe", repo_name, re.IGNORECASE))
             def fit_at(
-                context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes, need=need_at
+                context: int, size: int = total_download_bytes, q: str = quant, mb: int = model_bytes, need=need_at,
+                drafter_bytes: int = 0,
             ) -> dict[str, object]:
                 return estimate_llama_fit(
                     size,
@@ -1362,26 +1394,34 @@ def analyze_hf_siblings(
                     # Embedding share applies to the weights only, not the vision projector.
                     param_count=int(param_billions * 1e9 * size / mb) if param_billions and mb else None,
                     measured_need_bytes=need(context) - batch_scores + projector_bytes if need else None,
+                    extra_vram_bytes=drafter_bytes,
                     is_moe=is_moe,
                 )
 
-            if runtime_id == "llama-cuda":
-                # Rate at the largest context that keeps the model on the GPU, up to the model's own maximum,
-                # as llama serve fits it.
-                largest = model_context_length or 262_144
-                mem_fit = fit_at(
-                    largest_fitting_context(largest, fit_at) or split_context(largest, is_moe)
-                )
-            else:
-                largest = model_context_length or 32_768
-                mem_fit = fit_at(
-                    gpu_chat_context(largest, fit_at, is_moe) if runtime_id == "llama-opencl"
-                    else chat_context_for_memory(largest, fit_at)
-                )
-            coding_fit = _coding_fit(mem_fit, model_context_length, is_llama=True, fit_at=fit_at)
+            def rate(at: Callable[[int], dict[str, object]]) -> tuple[dict[str, object], dict[str, str]]:
+                if runtime_id == "llama-cuda":
+                    # Rate at the largest context that keeps the model on the GPU, up to the model's own maximum,
+                    # as llama serve fits it.
+                    largest = model_context_length or 262_144
+                    fit = at(largest_fitting_context(largest, at) or split_context(largest, is_moe, at))
+                else:
+                    largest = model_context_length or 32_768
+                    fit = at(
+                        gpu_chat_context(largest, at, is_moe) if runtime_id == "llama-opencl"
+                        else chat_context_for_memory(largest, at)
+                    )
+                return fit, _coding_fit(fit, model_context_length, is_llama=True, fit_at=at)
+
+            mem_fit, coding_fit = rate(fit_at)
+            # A drafter takes memory from the conversation, so the fit beside it is worked out again.
+            with_drafter = {}
+            for drafter in drafters or []:
+                fit, coding = rate(partial(fit_at, drafter_bytes=int(drafter.get("memoryBytes") or 0)))
+                with_drafter[str(drafter["id"])] = {"memoryFit": fit, "codingFit": coding}
             usable_fit = fit_at(usable)
         else:
             compat = _classify_gguf_compatibility(quant)
+            with_drafter = {}
             # GenieX loads a vision model's projector with the weights.
             mem_fit = _geniex_gguf_fit(
                 total_download_bytes, avail_bytes, total_bytes, model_context_length, repo_name, quant, architecture,
@@ -1414,6 +1454,7 @@ def analyze_hf_siblings(
                 "compatibility": compat,
                 "memoryFit": mem_fit,
                 "codingFit": coding_fit,
+                "withDrafter": with_drafter,
                 # Even if the longest context that fits is a tight one, a usable context may fit with room to spare.
                 "fitsUsableContext": usable_fit["tier"] == "comfortable" and usable_fit["recommendedContext"] == usable,
                 "measured": bool(measured and quant in measured),
@@ -1430,7 +1471,7 @@ def analyze_hf_siblings(
     )
     best = recommended_precision(
         variants, runtime_id=runtime_id, gpu_total_bytes=(nv_gpu or {}).get("totalVramBytes") if nv_gpu else None,
-        model_context=model_context_length,
+        model_context=model_context_length, param_billions=param_billions,
     )
     for variant in variants:
         variant["recommended"] = variant["precision"] == best
@@ -1503,6 +1544,19 @@ def inspect_hf_repo(
         _measure_downloaded(clean_repo, siblings, env_report, gguf_ctx)
         if runtime_id == "llama-cuda" else {}
     )
+    repo_drafters: list[dict[str, object]] = []
+    if runtime_id in {"llama-cuda", "llama-opencl", "llama-cpu"}:
+        from app.api import drafters as drafters_api
+        from app.runtimes.llamacpp_store import llama_hf_cache_dir
+
+        cache_dir = hf_cache_dir or llama_hf_cache_dir()
+        hub_entry = {"name": clean_repo, "source": "hf_cache"}
+        try:
+            all_drafters = drafters_api.search(hub_entry, cache_dir, repo_info=data)
+        except ModelActionError:
+            all_drafters = drafters_api.known(hub_entry, cache_dir)
+        repo_drafters = [dict(d) for d in all_drafters if d.get("repo") and d.get("file")]
+
     analyzed = analyze_hf_siblings(
         siblings,
         avail_bytes=mem["availBytes"],
@@ -1515,9 +1569,15 @@ def inspect_hf_repo(
         model_shape=model_shape,
         model_context_length=int(gguf_ctx) if isinstance(gguf_ctx, int) and gguf_ctx > 0 else None,
         measured=measured,
+        drafters=repo_drafters,
     )
     if not analyzed["variants"]:
         raise ModelActionError(f"No .gguf files found in '{clean_repo}'.")
+    # Judged beside the version Explore opens on.
+    opens_on = next((v for v in analyzed["variants"] if v["recommended"]), analyzed["variants"][0])
+    suggested_drafter = recommended_drafter(opens_on, repo_drafters)
+    for drafter in repo_drafters:
+        drafter["recommended"] = drafter["id"] == suggested_drafter
 
     if runtime_id == "llama-cuda":
         gpus = (env_report or {}).get("gpus") or []
@@ -1550,20 +1610,6 @@ def inspect_hf_repo(
             "Q4_0 is recommended as the starting point for Hexagon NPU."
         )
 
-    repo_drafters: list[dict[str, object]] = []
-    if runtime_id in {"llama-cuda", "llama-opencl", "llama-cpu"}:
-        from app.api import drafters as drafters_api
-        from app.runtimes.llamacpp_store import llama_hf_cache_dir
-
-        cache_dir = hf_cache_dir or llama_hf_cache_dir()
-        hub_entry = {"name": clean_repo, "source": "hf_cache"}
-        try:
-            all_drafters = drafters_api.search(hub_entry, cache_dir, repo_info=data)
-        except ModelActionError:
-            all_drafters = drafters_api.known(hub_entry, cache_dir)
-        filtered_drafters = [d for d in all_drafters if d.get("repo") and d.get("file")]
-        repo_drafters = [{**d, "recommended": idx == 0} for idx, d in enumerate(filtered_drafters)]
-
     card = data.get("cardData") if isinstance(data.get("cardData"), dict) else {}
     raw_base = card.get("base_model")
     base_models = [raw_base] if isinstance(raw_base, str) else [str(b) for b in (raw_base or []) if isinstance(b, str)]
@@ -1595,6 +1641,8 @@ def inspect_hf_repo(
 # Without a graphics card of its own, a PC runs bigger models than this too slowly for everyday chat.
 _SHARED_MEMORY_MAX_PARAMS = 9_500_000_000
 _RECOMMEND_TRIES = 4
+# Models under this lose 8-19% of their word knowledge even at four bits (arXiv 2610.04403).
+_RECOMMEND_MIN_PARAMS = 1_000_000_000
 
 
 def recommend_hf_model(
@@ -1632,12 +1680,15 @@ def recommend_hf_model(
         # A mixture-of-experts model runs well with its experts in system RAM.
         if r["parameters"] * 0.55 <= room + (ram if on_gpu and r["isMoe"] else 0)
         and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
+        and r["parameters"] >= _RECOMMEND_MIN_PARAMS
     ]
     # Leave out earlier generations and little-used ones: within a year of the newest, a tenth of the most downloads.
     newest = max((str(r["createdAt"] or "") for r in fitting), default="")
     year_before = f"{int(newest[:4]) - 1}{newest[4:]}" if newest[:4].isdigit() else ""
     current = [r for r in fitting if str(r["createdAt"] or "") >= year_before]
-    popular = max((r["downloads"] for r in current), default=0) / 10
+    # Only models of its size or smaller count: a hit too big for this PC must not hide the ones that fit.
+    def little_used(row: dict[str, object]) -> bool:
+        return row["downloads"] < max(r["downloads"] for r in current if r["parameters"] <= row["parameters"] * 1.05) / 10
     # Within 5% in size: the most downloaded copy of the same model goes first, but a newer model before an older one.
     def before(row: dict[str, object], other: dict[str, object]) -> bool:
         if not row["baseModel"] or row["baseModel"] != other["baseModel"]:
@@ -1647,7 +1698,7 @@ def recommend_hf_model(
         return row["downloads"] > other["downloads"]
 
     ranked: list[dict[str, object]] = []
-    for row in sorted((r for r in current if r["downloads"] >= popular), key=lambda r: (-r["parameters"], -r["downloads"])):
+    for row in sorted((r for r in current if not little_used(r)), key=lambda r: (-r["parameters"], -r["downloads"])):
         same = [i for i, r in enumerate(ranked) if r["parameters"] <= row["parameters"] * 1.05 and before(row, r)]
         ranked.insert(same[0] if same else len(ranked), row)
 
@@ -1679,6 +1730,9 @@ def recommend_hf_model(
             fits = (split or (fit.get("tier") == "comfortable" and fit.get("offloadMode") == "full_gpu")) and context >= enough
         else:
             fits = bool(best and best["fitsUsableContext"])
+            if fits and runtime_id == "geniex":
+                # By GenieX's own estimate: a model with room for 32K goes before a bigger one that only just fits.
+                fits = best["codingFit"]["tier"] == "comfortable"
         if not fits:
             continue
         reason = f"the largest current official {label} model that fits {'fully on' if on_gpu else 'in'} {place}"

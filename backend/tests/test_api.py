@@ -30,6 +30,8 @@ from app.api.model_catalog import (
     _classify_llama_gguf_compatibility,
     _detect_quant_tag,
     recommend_hf_model,
+    recommended_drafter,
+    recommended_precision,
     search_hf_gguf,
 )
 from app.api.models import (
@@ -424,6 +426,25 @@ class ModelAdvisorTests(unittest.TestCase):
             model_context_length=65_536,
         )
         self.assertEqual(next(v for v in cuda_long["variants"] if v["precision"] == "Q4_0")["codingFit"]["tier"], "comfortable")
+        # A drafter takes its memory from the conversation: the fit beside it says so, and the one without it stays as it was.
+        drafted = analyze_hf_siblings(
+            siblings, avail_bytes=9_000_000_000, total_bytes=16_000_000_000, runtime_id="llama-cuda", env_report={"gpus": [gpu]},
+            model_context_length=262_144, drafters=[{"id": "d", "memoryBytes": 1024**3}],
+        )
+        alone = next(v for v in drafted["variants"] if v["precision"] == "Q4_0")
+        beside = alone["withDrafter"]["d"]["memoryFit"]
+        self.assertEqual(beside["memoryBreakdown"]["drafterVramBytes"], 1024**3)
+        self.assertEqual(beside["tier"], "comfortable")
+        self.assertLess(beside["recommendedContext"], alone["memoryFit"]["recommendedContext"])
+        # Explore starts with a drafter only if the model keeps its place on the GPU and room to chat, or Auto would load it.
+        def starts_with(context: int, mode: str = "full_gpu", **drafter: object) -> str | None:
+            fit = {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 48 * 1024}
+            other = dict(fit, offloadMode=mode, recommendedContext=context)
+            return recommended_drafter({"memoryFit": fit, "withDrafter": {"d": {"memoryFit": other}}}, [{"id": "d", **drafter}])
+        self.assertEqual(starts_with(16 * 1024), "d")
+        self.assertIsNone(starts_with(6 * 1024))
+        self.assertIsNone(starts_with(16 * 1024, "partial_offload"))
+        self.assertEqual(starts_with(6 * 1024, installed=True, automatic=True), "d")
         # llama serve sets the vision projector's memory aside first, so a bigger one leaves less context.
         def cuda_fit(files: list[dict]) -> dict:
             res = analyze_hf_siblings(files, avail_bytes=9_000_000_000, total_bytes=16_000_000_000,
@@ -435,7 +456,7 @@ class ModelAdvisorTests(unittest.TestCase):
         split = analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": 17 * 1024**3}], avail_bytes=40 * 1024**3,
                                     total_bytes=64 * 1024**3, runtime_id="llama-cuda", repo_name="org/M-26B-A4B-GGUF", architecture="gemma4",
                                     env_report={"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]})
-        self.assertEqual(split["variants"][0]["memoryFit"]["recommendedContext"], 32768)
+        self.assertEqual(split["variants"][0]["memoryFit"]["recommendedContext"], 131_072)
         # So is an ordinary model that has to run partly from system RAM.
         dense = analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": 14 * 1024**3}], avail_bytes=40 * 1024**3,
                                     total_bytes=64 * 1024**3, runtime_id="llama-cuda", repo_name="org/M-24B-GGUF",
@@ -489,6 +510,16 @@ class ModelAdvisorTests(unittest.TestCase):
                 ("M-UD-Q6_K_XL", 7.9), ("M-Q8_0", 8.5), ("M-UD-Q8_K_XL", 9))
         self.assertEqual(picked(many, 131072), ["UD-Q4_K_XL"])
         self.assertEqual(picked(tuple((n, gib / 4) for n, gib in many), 131072), ["Q6_K"])
+        # When only low-bit versions fit, none is suggested.
+        self.assertEqual(picked((("M-UD-IQ2_XXS", 7), ("M-Q4_K_M", 60))), [])
+        # A small model steps up sooner than a big one, and never down to Q4_K_S.
+        def level(precision: str, context: int) -> dict:
+            return {"precision": precision, "modelBytes": 1, "memoryFit": {"tier": "comfortable", "recommendedContext": context}}
+        sizes = [level("Q6_K", 48_000), level("Q4_K_M", 69_000)]
+        short = [level("Q4_K_S", 25_000), level("Q4_K_M", 23_000)]
+        for billions, wanted in ((2, ["Q6_K", "Q4_K_M"]), (8, ["Q4_K_M", "Q4_K_S"])):
+            self.assertEqual([recommended_precision(v, runtime_id="llama-cuda", gpu_total_bytes=4 * 1024**3,
+                                                    model_context=131072, param_billions=billions) for v in (sizes, short)], wanted)
         # llama's measured memory replaces the estimate for a downloaded version.
         q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
         self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))
@@ -566,6 +597,19 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertIsNone(nothing["model"])
         self.assertIn("No current official Gemma model fits well", nothing["reason"])
 
+        # A hit too big for this PC does not hide the ones that fit, and a tiny model is not a suggestion.
+        big = repo("unsloth/gemma-5-90b-GGUF", "google/gemma-5-90b", 19, 90_000_000, "g-Q4_K_M.gguf")
+        too_big = dict(variant, memoryFit={"tier": "exceeds", "recommendedContext": 4096})
+        with (
+            patch("app.api.model_catalog._hf_get_json", return_value=[big, family[2]]),
+            patch("app.api.model_catalog.inspect_hf_repo",
+                  side_effect=lambda repo_id, **_: {"variants": [too_big if repo_id == big["id"] else variant]}),
+        ):
+            pick = recommend_hf_model("gemma", runtime_id="llama-cuda", memory={"availBytes": 40 * 1024**3, "totalBytes": 64 * 1024**3},
+                                      env_report={"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]})
+        self.assertEqual(pick["model"]["id"], family[2]["id"])
+        self.assertIsNone(recommend([repo("unsloth/gemma-4-270m-GGUF", "google/gemma-4-270m", 0.27, 900_000, "g-Q4_K_M.gguf")], 12)["model"])
+
         # A mixture-of-experts model may keep its experts in system RAM; an ordinary model split in two is not suggested.
         moe = repo("unsloth/gemma-4-26B-A4B-it-GGUF", "google/gemma-4-26B-A4B-it", 26, 400_000, "g-Q4_K_M.gguf")
         def split(layers: int) -> dict:
@@ -587,6 +631,15 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(on_cpu(True)["model"]["id"], "unsloth/gemma-4-4b-GGUF")
         self.assertTrue(on_cpu(True)["reason"].endswith("fits in this PC's free memory."))
         self.assertIsNone(on_cpu(False)["model"])
+        # On GenieX a model with room for 32K goes before a bigger one that only just fits.
+        bigger = repo("unsloth/gemma-4-9b-GGUF", "google/gemma-4-9b", 9, 800_000, "g-Q4_K_M.gguf")
+        with (
+            patch("app.api.model_catalog._hf_get_json", return_value=[bigger, newer]),
+            patch("app.api.model_catalog.inspect_hf_repo", side_effect=lambda repo_id, **_: {"variants": [
+                dict(variant, fitsUsableContext=True, codingFit={"tier": "tight" if repo_id == bigger["id"] else "comfortable"})]}),
+        ):
+            pick = recommend_hf_model("gemma", runtime_id="geniex", memory={"availBytes": 9 * 1024**3, "totalBytes": 16 * 1024**3})
+        self.assertEqual(pick["model"]["id"], newer["id"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):
