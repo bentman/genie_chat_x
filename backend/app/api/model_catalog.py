@@ -1646,8 +1646,8 @@ def inspect_hf_repo(
 
 # Without a graphics card of its own, a PC runs bigger models than this too slowly for everyday chat.
 _SHARED_MEMORY_MAX_PARAMS = 9_500_000_000
-# GenieX on a Snapdragon X NPU: Qwen3.5 9B ran at 11 tokens/s and left 2.7 of 15.6 GiB free; Gemma 4 E4B (7.5B) ran well.
-_GENIEX_MAX_PARAMS = 8_000_000_000
+# Any model on GenieX with 16 GB of RAM installed or less; Snapdragon PCs with more have 32 GB and up.
+_GENIEX_16GB_MAX_PARAMS = 8_500_000_000
 _RECOMMEND_TRIES = 4
 # The 3 in "LFM3-1.7B", "Ministral-3-3B" or "granite-3.2-2b"; not a size (1.7B, E4B) or a date (2512).
 _GENERATION_RE = re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?(?!\d|[\d.]*[BbMm](?![a-z]))")
@@ -1679,9 +1679,11 @@ def recommend_hf_model(
     if on_gpu and not gpu_total:
         return None
     # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
-    ram = (memory or get_memory_info())["availBytes"]
+    memory = memory or get_memory_info()
+    ram = memory["availBytes"]
     room = usable_gpu_bytes(gpu) - gpu_reserve_bytes(gpu_total) if on_gpu else ram
-    max_params = _GENIEX_MAX_PARAMS if runtime_id == "geniex" else _SHARED_MEMORY_MAX_PARAMS
+    small_geniex = runtime_id == "geniex" and memory["totalBytes"] <= 16 * 1024**3
+    max_params = _GENIEX_16GB_MAX_PARAMS if small_geniex else _SHARED_MEMORY_MAX_PARAMS
     official = [
         r for r in search_hf_gguf(family, sort="downloads", limit=_SEARCH_FETCH_LIMIT)
         if r["officialMaker"] in makers and r["parameters"] and not r["gated"] and not r["private"]

@@ -642,14 +642,16 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertIsNone(on_cpu(False)["model"])
         # On GenieX a model with room for 32K goes before a bigger one that only just fits.
         bigger = repo("unsloth/gemma-4-9b-GGUF", "google/gemma-4-9b", 7.5, 800_000, "g-Q4_K_M.gguf")
-        too_slow = repo("unsloth/gemma-4-9b-it-GGUF", "google/gemma-4-9b-it", 9, 800_000, "g-Q4_K_M.gguf")  # on the NPU
-        with (
-            patch("app.api.model_catalog._hf_get_json", return_value=[too_slow, bigger, newer]),
-            patch("app.api.model_catalog.inspect_hf_repo", side_effect=lambda repo_id, **_: {"variants": [
-                dict(variant, fitsUsableContext=True, codingFit={"tier": "tight" if repo_id == bigger["id"] else "comfortable"})]}),
-        ):
-            pick = recommend_hf_model("gemma", runtime_id="geniex", memory={"availBytes": 9 * 1024**3, "totalBytes": 16 * 1024**3})
-        self.assertEqual(pick["model"]["id"], newer["id"])
+        too_slow = repo("unsloth/gemma-4-9b-it-GGUF", "google/gemma-4-9b-it", 9, 800_000, "g-Q4_K_M.gguf")  # with 16 GB of RAM
+        def on_geniex(ram_gb: int) -> dict:
+            with (
+                patch("app.api.model_catalog._hf_get_json", return_value=[too_slow, bigger, newer]),
+                patch("app.api.model_catalog.inspect_hf_repo", side_effect=lambda repo_id, **_: {"variants": [
+                    dict(variant, fitsUsableContext=True, codingFit={"tier": "tight" if repo_id == bigger["id"] else "comfortable"})]}),
+            ):
+                return recommend_hf_model("gemma", runtime_id="geniex", memory={"availBytes": 9 * 1024**3, "totalBytes": ram_gb * 1024**3})
+        self.assertEqual(on_geniex(16)["model"]["id"], newer["id"])
+        self.assertEqual(on_geniex(32)["model"]["id"], too_slow["id"])
 
     def test_variant_only_deletion_guard(self) -> None:
         with self.assertRaises(ModelActionError):

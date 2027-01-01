@@ -1,4 +1,6 @@
-"""Simple model benchmark and accuracy check against cached models.
+"""Benchmark how the app serves each cached model, with that model's settings as saved in the app (or its defaults).
+
+The questions are there to check that the app sends Think and Search; right answers are only a side check.
 
 Usage (from repo root):
     backend\\.venv\\Scripts\\python.exe -B backend\\tests-alt\\bench_models.py
@@ -15,6 +17,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import statistics
 import sys
 import tempfile
 import threading
@@ -30,9 +34,12 @@ BACKEND_DIR = TESTS_ALT_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.api import chat
 from app.api.geniex import get_memory_info
 from app.api.search import SearchConfigStore
 from app.environment import _probe_nvidia_smi
+from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
+from app.runtimes.registry import RuntimeConfigStore
 from app.server import create_http_server, create_services
 
 PREVIEW_CHARS = 250
@@ -135,24 +142,36 @@ def grade(correct: bool | None, test: dict[str, object], res: dict[str, object])
     return "OPTED" if skipped_search or skipped_think else "PASS"
 
 
-def rank_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    """One line per model: most right answers first, then the quickest. The request that loads the model is not timed."""
+def think_and_search_sent(payload: dict[str, object]) -> tuple[bool, bool]:
+    """Whether a request to the model server turned thinking on and offered the web search."""
+    template = payload.get("chat_template_kwargs")
+    think = payload.get("enable_think") or (isinstance(template, dict) and template.get("enable_thinking"))
+    tools = payload.get("tools") or []
+    return bool(think), any((t.get("function") or {}).get("name") == "web_search" for t in tools)  # type: ignore[attr-defined,union-attr]
+
+
+def serving_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """One line per model, quickest first. The first request loads the model, so it gives the load time and no speed."""
     groups: dict[tuple[str, str], list[dict[str, object]]] = {}
     for r in rows:
         groups.setdefault((str(r["runtime"]), str(r["model"])), []).append(r)
-    ranked = []
+
+    def middle(group: list[dict[str, object]], key: str) -> float | None:
+        values = [float(r[key]) for r in group[1:] if not r["error"] and r[key] is not None]  # type: ignore[arg-type]
+        return statistics.median(values) if values else None
+
+    out = []
     for (runtime, model), group in groups.items():
-        count = {s: sum(r["status"] == s for r in group) for s in ("PASS", "OPTED", "FAIL")}
-        timed = [float(r["elapsed_s"]) for r in group[1:] or group if r["status"] != "SKIP"]  # type: ignore[arg-type]
-        offered_search = [r for r in group if r["webSearch"]]
-        offered_think = [r for r in group if r["enableThink"]]
-        ranked.append({
-            "runtime": runtime, "model": model, **count,
-            "correct": (count["PASS"] + count["OPTED"]) / max(1, sum(count.values())), "avg_s": sum(timed) / max(1, len(timed)),
-            "searched": f"{sum('web_search' in r['tools'] for r in offered_search)}/{len(offered_search)}",  # type: ignore[operator]
-            "thought": f"{sum(bool(r['reasoning_chars']) for r in offered_think)}/{len(offered_think)}",
+        asked_think = [r for r in group if r["enableThink"]]
+        asked_search = [r for r in group if r["webSearch"]]
+        out.append({
+            "runtime": runtime, "model": model, **group[0]["serving"],  # type: ignore[dict-item]
+            "load_s": group[0]["ttft_s"], "tok_s": middle(group, "tok_s"), "ttft_s": middle(group, "ttft_s"),
+            "think": f"{sum(bool(r['think_sent']) for r in asked_think)}/{sum(bool(r['reasoning_chars']) for r in asked_think)}/{len(asked_think)}",
+            "search": f"{sum(bool(r['search_sent']) for r in asked_search)}/{sum('web_search' in r['tools'] for r in asked_search)}/{len(asked_search)}",  # type: ignore[operator]
+            "right": f"{sum(r['status'] in ('PASS', 'OPTED') for r in group)}/{sum(r['status'] != 'SKIP' for r in group)}",
         })
-    return sorted(ranked, key=lambda r: (r["runtime"], -r["correct"], r["avg_s"]))  # type: ignore[operator]
+    return sorted(out, key=lambda r: (r["runtime"], -(r["tok_s"] or 0)))  # type: ignore[operator]
 
 
 CORE_TESTS = [
@@ -322,8 +341,8 @@ def _resolve_requested_runtimes(raw: str | None, svc: object) -> list[str]:
     return resolved
 
 
-def describe_serving(rt: object, svc: object, model: str) -> list[str]:
-    """How the model is being served: what the server was started with, and what it reports after loading."""
+def describe_serving(rt: object, svc: object, model: str, payload: dict[str, object]) -> tuple[list[str], dict[str, object]]:
+    """How the model is being served: what the server was started with and sent, and what it reports after loading."""
     status = rt.get_status(svc.environment)  # type: ignore[attr-defined]
     lines: list[str] = []
     if status.get("externalServer"):
@@ -347,6 +366,11 @@ def describe_serving(rt: object, svc: object, model: str) -> list[str]:
                 auto = [name for name in ("ctx-size", "gpu-layers") if name not in sent]
                 if auto:
                     lines.append(f"left to llama: {', '.join(auto)}")
+    request = {k: v for k, v in payload.items() if k not in ("model", "messages", "stream", "stream_options", "tools")}
+    lines.append(f"request sent: {json.dumps(request, ensure_ascii=False)}")
+    if rt.runtime_id == "geniex":  # type: ignore[attr-defined]
+        known = ("nctx", "compute", "power_mode", "spec_type", *GENIEX_SUPPORTED_SAMPLERS)
+        lines.append(f"left to GenieX: {', '.join(k for k in known if k not in request) or 'nothing'}")
 
     profile = svc.profiles.resolve(model)  # type: ignore[attr-defined]
     effective = profile.get("effective") or {}
@@ -382,7 +406,29 @@ def describe_serving(rt: object, svc: object, model: str) -> list[str]:
             if gpu.get("totalVramBytes") and gpu.get("freeVramBytes") is not None:
                 parts.append(f"GPU {gpu['freeVramBytes'] / gib:.1f} of {gpu['totalVramBytes'] / gib:.1f} GiB free")
     lines.append("memory now: " + ", ".join(parts))
-    return lines
+    return lines, {"context": context, "free": " / ".join(p.split()[1] for p in parts)}
+
+
+def fixture_row(rt: object, svc: object, model: str, context: object, url: str, headers: dict[str, str]) -> dict[str, object]:
+    """What the app knew before it loaded the model, its estimate, and the result: a line for tests/fixtures/bench_runs.jsonl."""
+    with urllib.request.urlopen(urllib.request.Request(f"{url}/api/models/installed", headers=headers), timeout=60) as resp:
+        installed = json.loads(resp.read())["models"]
+    versions = [(model in (v.get("id"), item.get("name")), v) for item in installed for v in (item.get("variants") or {}).values()]
+    file = next(v for match, v in versions if match)
+    fit = file["memoryFit"]
+    gpu = next((g for g in svc.environment.get("gpus") or [] if g.get("vendor") == "nvidia"), None)  # type: ignore[attr-defined]
+    profile = svc.profiles.resolve(model)["effective"]  # type: ignore[attr-defined]
+    left = _probe_nvidia_smi()[0] if gpu else []
+    return {
+        "runtime": rt.runtime_id, "model": model,  # type: ignore[attr-defined]
+        "profile": {k: profile[k] for k in ("contextSize", "llama", "geniex") if profile.get(k)},
+        "memory": {k: rt.memory_without_model(svc.environment)[k] for k in ("availBytes", "totalBytes")},  # type: ignore[attr-defined]
+        "gpus": [{k: gpu.get(k) for k in ("vendor", "totalVramBytes", "freeVramBytes")}] if gpu else [],
+        "sizeBytes": file.get("loadBytes") or file["sizeBytes"], "ggufMeta": file["ggufMeta"],
+        "drafterBytes": (fit.get("memoryBreakdown") or {}).get("drafterBytes") or 0,
+        "estimate": {k: fit.get(k) for k in ("autoContext", "estimatedNeedBytes", "tier", "offloadMode")},
+        "real": {"context": context, "freeRamBytes": get_memory_info()["availBytes"], "freeVramBytes": left[0]["freeVramBytes"] if left else None},
+    }
 
 
 def main() -> int:
@@ -399,6 +445,7 @@ def main() -> int:
     parser.add_argument("--provider", default="searxng", help="Search provider for search-prompt (default: searxng).")
     parser.add_argument("--suite", choices=("all", "core", "capital"), default="all", help="Test suite to run.")
     args = parser.parse_args()
+    sys.stdout.reconfigure(errors="replace")  # type: ignore[union-attr]  # a reply can hold characters the console cannot show
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = TESTS_ALT_DIR / f"{stamp}_bench.log"
@@ -425,11 +472,28 @@ def main() -> int:
             encoding="utf-8",
         )
 
+        # A copy of the app's own settings (default context, GenieX options), so picking runtimes here changes nothing saved.
+        runtime_cfg_path = tmp_dir / "runtime_config.json"
+        saved_cfg_path = RuntimeConfigStore().path
+        if saved_cfg_path.is_file():
+            shutil.copyfile(saved_cfg_path, runtime_cfg_path)
+
+        # Keep what the app really sends to the model server; a request the server turned down is not kept.
+        sent: list[dict[str, object]] = []
+        open_upstream = chat._open_chat_upstream
+
+        def open_and_keep(server_url: str, payload: dict[str, object]) -> object:
+            response = open_upstream(server_url, payload)
+            sent.append(payload)
+            return response
+
+        chat._open_chat_upstream = open_and_keep
+
         svc = create_services(
             port=0,
             conversations_path=tmp_dir / "conversations.json",
             search_config_path=search_cfg_path,
-            runtime_config_path=tmp_dir / "runtime_config.json",
+            runtime_config_path=runtime_cfg_path,
         )
         server, svc = create_http_server(port=0, services=svc)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -496,10 +560,9 @@ def main() -> int:
                     continue
 
                 try:
+                    # llama serve starts with each model's first request, as in the app; GenieX has to be running before.
                     if rt.runtime_id == "geniex":
                         rt.ensure_started(app_origin=base_url)
-                    else:
-                        rt.ensure_started(app_origin=base_url, model=models[0])
                 except Exception as exc:
                     log(f"ERROR starting {rt.runtime_id}: {exc}")
                     log()
@@ -508,6 +571,7 @@ def main() -> int:
 
                 for model in models:
                     log(f"--- [{rt.runtime_id}] {model} ---")
+                    serving: dict[str, object] = {"context": None, "free": "-"}
                     runs: list[tuple[dict[str, object], list[dict[str, str]]]] = []
                     if args.suite in ("all", "core"):
                         for test in CORE_TESTS:
@@ -529,11 +593,14 @@ def main() -> int:
                         if test["webSearch"]:
                             payload["searchProvider"] = args.provider
 
+                        sent.clear()
                         res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
                         if number == 0:  # The first request loads the model.
                             try:
-                                for line in describe_serving(rt, svc, model):
+                                lines, serving = describe_serving(rt, svc, model, sent[0] if sent else {})
+                                for line in lines:
                                     log(f"  {line}")
+                                log(f"  fixture: {json.dumps(fixture_row(rt, svc, model, serving['context'], base_url, headers))}")
                             except Exception as exc:
                                 log(f"  serving details unavailable: {exc}")
                         if history is cap_history and not res["error"] and res["content"]:
@@ -543,7 +610,13 @@ def main() -> int:
                         status = grade(passed, test, res)
                         stats = res["stats"] if isinstance(res["stats"], dict) else {}
                         tok_s = stats.get("decodeTokPerSec")
-                        rows.append({"runtime": rt.runtime_id, "model": model, "test": test["name"], "status": status, "webSearch": test["webSearch"], "enableThink": test["enableThink"], "tok_s": tok_s, **res})
+                        # A search is offered in the first round; the last round may leave it out so the model answers.
+                        think_sent, search_sent = think_and_search_sent(sent[0]) if sent else (False, False)
+                        rows.append({
+                            "runtime": rt.runtime_id, "model": model, "test": test["name"], "status": status, "webSearch": test["webSearch"],
+                            "enableThink": test["enableThink"], "think_sent": think_sent, "search_sent": search_sent,
+                            "serving": serving, "tok_s": tok_s, **res,
+                        })
 
                         preview = str(res["content"]).replace("\n", " ")[:PREVIEW_CHARS]
                         cfg = f"T={'on' if test['enableThink'] else 'off'},S={'on' if test['webSearch'] else 'off'}"
@@ -551,6 +624,9 @@ def main() -> int:
                             f"  [{test['name']:<13}] {status:<5} | {res['elapsed_s']:>6}s "
                             f"({cfg} -> ttft={res['ttft_s']}s, tok/s={tok_s}, think={res['reasoning_chars']}ch, tools={res['tools']})"
                         )
+                        for name, asked, was_sent in (("Think", test["enableThink"], think_sent), ("Search", test["webSearch"], search_sent)):
+                            if sent and bool(asked) != was_sent:
+                                log(f"    NOT AS ASKED: {name} was {'on' if asked else 'off'} but the app sent it {'on' if was_sent else 'off'}")
                         if res["disclosures"]:
                             log(f"    disclosures: {res['disclosures']}")
                         if res["error"]:
@@ -576,16 +652,25 @@ def main() -> int:
                     f"{str(r['status']):<6} {str(r['elapsed_s']) + 's':>7} {ttft:>7} {tok:>7}"
                 )
             log()
-            log("=== Ranking (right answers, then average time; searched and thought are for information) ===")
-            log(f"{'Runtime':<14} {'Model':<52} {'Right':>6} {'PASS':>5} {'OPTED':>5} {'FAIL':>5} {'Avg time':>9} {'Searched':>9} {'Thought':>8}")
-            log("-" * 122)
-            for r in rank_rows(rows):
+            log("=== Serving (quickest first; Tok/s and TTFT are the middle value after the first request, which loads the model) ===")
+            log("Load = wait for the first word, loading included. Think and Search = sent by the app / used by the model / asked for.")
+            log(
+                f"{'Runtime':<14} {'Model':<52} {'Load':>7} {'Context':>9} {'Tok/s':>6} {'TTFT':>7} {'GiB free RAM/GPU':>17} "
+                f"{'Think':>6} {'Search':>6} {'Right':>6}"
+            )
+            log("-" * 140)
+            for r in serving_rows(rows):
+                load = f"{r['load_s']:.1f}s" if r["load_s"] is not None else "-"
+                context = f"{r['context']:,}" if r["context"] else "-"
+                tok = f"{r['tok_s']:.1f}" if r["tok_s"] is not None else "-"
+                ttft = f"{r['ttft_s']:.2f}s" if r["ttft_s"] is not None else "-"
                 log(
-                    f"{r['runtime']:<14} {r['model']:<52} {r['correct']:>6.0%} {r['PASS']:>5} {r['OPTED']:>5} {r['FAIL']:>5} "
-                    f"{r['avg_s']:>8.1f}s {r['searched']:>9} {r['thought']:>8}"
+                    f"{r['runtime']:<14} {r['model']:<52} {load:>7} {context:>9} {tok:>6} {ttft:>7} {r['free']:>17} "
+                    f"{r['think']:>6} {r['search']:>6} {r['right']:>6}"
                 )
             log(f"\nLog written to: {log_path}")
         finally:
+            chat._open_chat_upstream = open_upstream
             try:
                 svc.runtimes.stop_all_owned()
             except Exception as exc:
