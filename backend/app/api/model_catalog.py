@@ -822,6 +822,18 @@ def estimate_llama_fit(
     # llama's own figure for a downloaded model replaces the estimate.
     estimated_need = (measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead) + extra_vram
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
+    # Everything in system RAM (CPU, GenieX). Each share is counted once: together they make estimated_need.
+    ram_breakdown = {
+        "vramBytes": 0,
+        "modelVramBytes": 0,
+        "drafterVramBytes": extra_vram,
+        "kvVramBytes": kv_bytes,
+        "ramBytes": max(0, estimated_need - kv_bytes - extra_vram),
+        "unifiedMemory": True,
+        "vramBudgetBytes": avail_phys_bytes,
+        "isMoe": moe_active,
+        "drafterBytes": extra_vram,
+    }
 
     if runtime_id == "llama-opencl":
         gib = 1024 * 1024 * 1024
@@ -917,13 +929,7 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 0,
             "availBytes": avail_phys_bytes,
             "availVramBytes": None,
-            "memoryBreakdown": {
-                "vramBytes": 0,
-                "ramBytes": estimated_need,
-                "vramBudgetBytes": 0,
-                "isMoe": moe_active,
-                "drafterBytes": extra_vram,
-            },
+            "memoryBreakdown": ram_breakdown,
         }
 
     # NVIDIA CUDA VRAM + partial CPU/RAM offload calculation
@@ -950,13 +956,7 @@ def estimate_llama_fit(
             "recommendedGpuLayers": 32,
             "availBytes": avail_phys_bytes,
             "availVramBytes": None,
-            "memoryBreakdown": {
-                "vramBytes": 0,
-                "ramBytes": estimated_need,
-                "vramBudgetBytes": 0,
-                "isMoe": moe_active,
-                "drafterBytes": extra_vram,
-            },
+            "memoryBreakdown": ram_breakdown,
         }
 
     if gpu_need <= vram_budget and ram_kv <= ram_headroom:
@@ -1085,6 +1085,9 @@ def estimate_llama_fit(
             },
         }
 
+    too_big_vram = min(vram_budget, estimated_need)
+    too_big_drafter = min(extra_vram, too_big_vram)
+    too_big_kv = min(gpu_kv, too_big_vram - too_big_drafter)
     return {
         "tier": "exceeds",
         "offloadMode": "exceeds",
@@ -1096,7 +1099,10 @@ def estimate_llama_fit(
         "availBytes": avail_phys_bytes,
         "availVramBytes": usable_vram,
         "memoryBreakdown": {
-            "vramBytes": min(vram_budget, estimated_need),
+            "vramBytes": too_big_vram,
+            "modelVramBytes": too_big_vram - too_big_drafter - too_big_kv,
+            "drafterVramBytes": too_big_drafter,
+            "kvVramBytes": too_big_kv,
             "ramBytes": spill_bytes,
             "vramBudgetBytes": vram_budget,
             "isMoe": moe_active,
@@ -1640,6 +1646,8 @@ def inspect_hf_repo(
 
 # Without a graphics card of its own, a PC runs bigger models than this too slowly for everyday chat.
 _SHARED_MEMORY_MAX_PARAMS = 9_500_000_000
+# GenieX on a Snapdragon X NPU: Qwen3.5 9B ran at 11 tokens/s and left 2.7 of 15.6 GiB free; Gemma 4 E4B (7.5B) ran well.
+_GENIEX_MAX_PARAMS = 8_000_000_000
 _RECOMMEND_TRIES = 4
 # The 3 in "LFM3-1.7B", "Ministral-3-3B" or "granite-3.2-2b"; not a size (1.7B, E4B) or a date (2512).
 _GENERATION_RE = re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?(?!\d|[\d.]*[BbMm](?![a-z]))")
@@ -1673,6 +1681,7 @@ def recommend_hf_model(
     # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
     ram = (memory or get_memory_info())["availBytes"]
     room = usable_gpu_bytes(gpu) - gpu_reserve_bytes(gpu_total) if on_gpu else ram
+    max_params = _GENIEX_MAX_PARAMS if runtime_id == "geniex" else _SHARED_MEMORY_MAX_PARAMS
     official = [
         r for r in search_hf_gguf(family, sort="downloads", limit=_SEARCH_FETCH_LIMIT)
         if r["officialMaker"] in makers and r["parameters"] and not r["gated"] and not r["private"]
@@ -1683,7 +1692,7 @@ def recommend_hf_model(
         r for r in official
         # A mixture-of-experts model runs well with its experts in system RAM.
         if r["parameters"] * 0.55 <= room + (ram if on_gpu and r["isMoe"] else 0)
-        and (on_gpu or r["parameters"] <= _SHARED_MEMORY_MAX_PARAMS)
+        and (on_gpu or r["parameters"] <= max_params)
         and r["parameters"] >= _RECOMMEND_MIN_PARAMS
         and not _OWN_BUILD_RE.search(str(r["id"]))
     ]

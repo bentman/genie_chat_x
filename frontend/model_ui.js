@@ -493,10 +493,10 @@ export function createModelUi(context) {
     const { vramSeg, drafterSeg, kvSeg, ramSeg } = segs;
     const mb = (mf && mf.memoryBreakdown) || {};
     const isUnified = Boolean(mb.unifiedMemory);
-    const rawVram = Number(mb.vramBytes || 0);
-    const kvVram = Number(mb.kvVramBytes ?? mf?.estimatedKvBytes ?? 0);
+    // Every share comes from the server; guessing a missing one here counts it twice.
+    const kvVram = Number(mb.kvVramBytes ?? 0);
     const drafterVram = Number(mb.drafterVramBytes ?? 0);
-    const modelVram = mb.modelVramBytes != null ? Number(mb.modelVramBytes) : Math.max(0, rawVram - kvVram - drafterVram);
+    const modelVram = Number(mb.modelVramBytes ?? 0);
     const ramUsed = Number(mb.ramBytes || 0);
     const vramBudget = Number(mb.vramBudgetBytes || mf?.availVramBytes || mf?.availBytes || 0);
     const totalScale = Math.max(vramBudget, modelVram + drafterVram + kvVram + ramUsed, 1);

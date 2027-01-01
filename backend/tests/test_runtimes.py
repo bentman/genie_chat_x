@@ -246,6 +246,24 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(cpu_fit["tier"], "comfortable")
         self.assertEqual(cpu_fit["recommendedGpuLayers"], 0)
         self.assertEqual(cpu_fit["offloadMode"], "cpu_only")
+        # The gauge adds these shares up: each must be counted once, on every runtime and however well the model fits.
+        for runtime, free_gpu, size in (
+            ("llama-cpu", None, 5), ("geniex", None, 5), ("llama-opencl", None, 3), ("llama-opencl", None, 9),
+            ("llama-cuda", 0, 5), ("llama-cuda", 10, 5), ("llama-cuda", 3, 5), ("llama-cuda", 3, 60),
+        ):
+            with self.subTest(runtime=runtime, free_gpu=free_gpu, size=size):
+                fit = estimate_llama_fit(
+                    size * 1024**3, runtime_id="llama-cpu" if runtime == "geniex" else runtime,
+                    geniex_compute="npu" if runtime == "geniex" else None,
+                    avail_phys_bytes=9 * 1024**3, total_phys_bytes=16 * 1024**3,
+                    free_vram_bytes=free_gpu and free_gpu * 1024**3, context_length=32768,
+                    model_name="Qwen/Qwen3-4B", extra_vram_bytes=256 * 1024**2,
+                )
+                shares = fit["memoryBreakdown"]
+                self.assertEqual(
+                    sum(shares[k] for k in ("modelVramBytes", "drafterVramBytes", "kvVramBytes", "ramBytes")),
+                    fit["estimatedNeedBytes"],
+                )
 
         # unsloth/Qwen3.5-9B-GGUF Q6_K (7.80 GiB incl. mmproj) fits 100% on 12 GiB RTX 3060 (10 GiB free, 8192 ctx)
         qwen35_fit = estimate_llama_fit(

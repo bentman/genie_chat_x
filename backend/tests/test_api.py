@@ -641,9 +641,10 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertTrue(on_cpu(True)["reason"].endswith("fits in this PC's free memory."))
         self.assertIsNone(on_cpu(False)["model"])
         # On GenieX a model with room for 32K goes before a bigger one that only just fits.
-        bigger = repo("unsloth/gemma-4-9b-GGUF", "google/gemma-4-9b", 9, 800_000, "g-Q4_K_M.gguf")
+        bigger = repo("unsloth/gemma-4-9b-GGUF", "google/gemma-4-9b", 7.5, 800_000, "g-Q4_K_M.gguf")
+        too_slow = repo("unsloth/gemma-4-9b-it-GGUF", "google/gemma-4-9b-it", 9, 800_000, "g-Q4_K_M.gguf")  # on the NPU
         with (
-            patch("app.api.model_catalog._hf_get_json", return_value=[bigger, newer]),
+            patch("app.api.model_catalog._hf_get_json", return_value=[too_slow, bigger, newer]),
             patch("app.api.model_catalog.inspect_hf_repo", side_effect=lambda repo_id, **_: {"variants": [
                 dict(variant, fitsUsableContext=True, codingFit={"tier": "tight" if repo_id == bigger["id"] else "comfortable"})]}),
         ):
