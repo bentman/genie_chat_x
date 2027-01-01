@@ -14,7 +14,6 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -25,17 +24,21 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from tests.support import IsolatedTestCase, start_app
+
 from app.api import drafters, model_catalog
-from app.server import create_http_server, create_services
 
 FIXTURES = Path(__file__).with_name("fixtures")
-UPDATE = os.environ.get("GENIE_UPDATE_FIXTURES") == "1"
+UPDATE = __name__ == "__main__" and os.environ.get("GENIE_UPDATE_FIXTURES") == "1"
 GIB = 1024**3
 
 
-class CalibrationTests(unittest.TestCase):
+class CalibrationTests(IsolatedTestCase):
+    refresh_catalog = UPDATE
+
     @classmethod
     def setUpClass(cls) -> None:
+        super().setUpClass()
         catalog_path = FIXTURES / "hf_catalog.json.gz"
         saved = {} if UPDATE else json.loads(gzip.decompress(catalog_path.read_bytes()))
         live = model_catalog._hf_get_json
@@ -60,8 +63,7 @@ class CalibrationTests(unittest.TestCase):
             patch.object(model_catalog, "_hf_get_json", answer), patch.object(drafters, "_hf_get_json", answer),
             patch.object(drafters, "_SEARCH_CACHE", {}), patch.object(model_catalog, "_resolve_hf_token", return_value=None),
         ):
-            target.start()
-            cls.addClassCleanup(target.stop)
+            cls.enterClassContext(target)
         if UPDATE:
             cls.addClassCleanup(lambda: catalog_path.write_bytes(gzip.compress(json.dumps(saved, sort_keys=True).encode(), mtime=0)))
 
@@ -73,16 +75,8 @@ class CalibrationTests(unittest.TestCase):
     def test_estimates_match_bench_results(self) -> None:
         rows = [json.loads(line) for line in (FIXTURES / "bench_runs.jsonl").read_text(encoding="utf-8").splitlines() if line]
         env = {"os": {"nativeArch": "x64"}, "runtimes": {}}
-        svc = create_services(
-            port=0, conversations_path=self.root / "c.json", search_config_path=self.root / "s.json", runtime_config_path=self.root / "r.json",
-            gguf_catalog_path=self.root / "g.json", model_profiles_path=self.root / "p.json", hf_cache_dir=self.root, env_report=env,
-            session_token="tok",
-        )
-        server, svc = create_http_server(port=0, services=svc)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/api/models/installed", headers={"X-Session-Token": "tok"})
+        _, svc, url = start_app(self.addCleanup, "tok", env=env)
+        request = urllib.request.Request(f"{url}/api/models/installed", headers={"X-Session-Token": "tok"})
         for row in rows:
             real = row["real"]
             repo, _, precision = row["model"].partition(":")

@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,57 +16,20 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from tests.support import FakeModel, IsolatedTestCase, start_app
+
 from app.runtimes import (
     GenieXAdapter,
     GgufModelStore,
     LlamaCppAdapter,
     ModelProfileStore,
-    load_builtin_presets,
     match_builtin_preset,
 )
 from app.api.model_catalog import estimate_llama_fit
 from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS, _parse_swagger_yaml_samplers, geniex_load_bytes
-from app.server import create_http_server, create_services
 
 
-def _fake_x64_env() -> dict[str, object]:
-    return {
-        "os": {"osName": "windows", "osLabel": "Windows 11", "osVersion": "10.0.26100", "nativeArch": "x64", "processArch": "x64", "emulated": False},
-        "cpu": {"name": "Intel Core i9", "logicalCores": 16, "physicalCores": 8, "avx2": True, "isQualcomm": False},
-        "memory": {"totalBytes": 32 * 1024**3, "availBytes": 20 * 1024**3},
-        "gpus": [
-            {
-                "index": 0,
-                "vendor": "nvidia",
-                "name": "NVIDIA GeForce RTX 3060",
-                "totalVramBytes": 12 * 1024**3,
-                "freeVramBytes": 10 * 1024**3,
-                "vramStatus": "detected",
-                "driverVersion": "621.47",
-                "computeCap": "8.6",
-                "driverMaxCuda": "13.5",
-            }
-        ],
-        "python": {"venv": {"status": "detected"}},
-        "runtimes": {
-            "geniex": {"id": "geniex", "status": "incompatible", "reason": "x64 host"},
-            "llama-cuda": {"id": "llama-cuda", "status": "detected", "reason": "CUDA ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b13004", "arch": "x64", "kind": "cuda"}},
-            "llama-cpu": {"id": "llama-cpu", "status": "detected", "reason": "CPU ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b13004", "arch": "x64", "kind": "cpu"}},
-            "llama-vulkan": {"id": "llama-vulkan", "status": "deferred", "reason": "Vulkan deferred"},
-        },
-        "recommendation": {
-            "defaultRuntime": "llama-cuda",
-            "recommendedQuant": "Q4_K_M",
-            "recommendedContext": 8192,
-            "summary": "CUDA ready",
-            "warnings": [],
-            "setupSteps": [],
-            "deferredCapabilities": {"vulkan": "deferred"},
-        },
-    }
-
-
-class ProfileStoreAndMatchingTests(unittest.TestCase):
+class ProfileStoreAndMatchingTests(IsolatedTestCase):
     def test_builtin_presets_align_with_model_examples(self) -> None:
         expected = {
             "LiquidAI/LFM3-1.7B-GGUF:Q8_0": "lfm3",
@@ -206,7 +167,7 @@ class ProfileStoreAndMatchingTests(unittest.TestCase):
                 store.upsert_profile("openbmb/MiniCPM5-2B-GGUF:Q8_0", {"llama": {"kvCacheTypeV": "q8_0"}})
 
 
-class AdapterAndProxyProfileTests(unittest.TestCase):
+class AdapterAndProxyProfileTests(IsolatedTestCase):
     def test_llamacpp_launch_flags_auto_fa_disclosures_and_external_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -358,6 +319,54 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
         restricted_samplers = _parse_swagger_yaml_samplers(restricted_yaml)
         self.assertEqual(restricted_samplers, ("temperature", "top_p", "top_k"))
 
+        no_drafters = tempfile.TemporaryDirectory()
+        self.addCleanup(no_drafters.cleanup)
+        gx = GenieXAdapter(hf_cache_dir=Path(no_drafters.name))
+        gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
+        req = gx.build_chat_request(
+            model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
+            api_messages=[{"role": "user", "content": "hi"}],
+            enable_think=False,
+            max_tokens=512,
+            profile={
+                "sampling": {
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 20,
+                    "min_p": 0.0,
+                    "presence_penalty": 1.5,
+                    "repeat_penalty": 1.1,
+                },
+            },
+        )
+        self.assertEqual(req["payload"]["repetition_penalty"], 1.1)
+        self.assertNotIn("repeat_penalty", req["payload"])
+        self.assertEqual(req["disclosures"], [])
+        self.assertEqual(req["fallbackPayload"]["temperature"], 0.7)
+        self.assertEqual(req["fallbackPayload"]["top_p"], 0.8)
+        self.assertEqual(req["fallbackPayload"]["presence_penalty"], 1.5)
+        self.assertNotIn("top_k", req["fallbackPayload"])
+
+        gx_restricted = GenieXAdapter()
+        gx_restricted._supported_samplers_cache = restricted_samplers
+        req_r = gx_restricted.build_chat_request(
+            model="qualcomm/Qwen3-0.6B:W4A16",
+            api_messages=[{"role": "user", "content": "hi"}],
+            enable_think=False,
+            max_tokens=512,
+            profile={"sampling": {"temperature": 0.7, "top_p": 0.8, "min_p": 0.0, "repeat_penalty": 1.0}},
+        )
+        self.assertNotIn("min_p", req_r["payload"])
+        self.assertNotIn("repetition_penalty", req_r["payload"])
+        self.assertTrue(any("min_p" in d and "repeat_penalty" in d for d in req_r["disclosures"]))
+
+        prep = gx.prepare_model(
+            "qualcomm/Qwen3-0.6B:W4A16",
+            profile={"contextSize": 8192, "llama": {"gpuLayers": 99}, "think": {"reasoningBudget": 1024}},
+        )
+        self.assertGreaterEqual(len(prep["disclosures"]), 3)
+
+    def test_geniex_context_projector_and_drafter_memory(self) -> None:
         # GenieX GGUF chat uses the most of the model's own context that fits free memory, once per model.
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"GENIEX_DATADIR": tmp}):
             folder = Path(tmp) / "models" / "org" / "M-GGUF"
@@ -367,6 +376,7 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
             gx_fit = GenieXAdapter(hf_cache_dir=Path(tmp) / "hf")
             meta = {"architecture": "llama", "blockCount": 28, "headCountKv": 2, "headDimK": 128, "contextLength": 131072}
             with (
+                patch.object(gx_fit.manager, "health_check", return_value=(False, [])),
                 patch.object(gx_fit, "_find_cached_model", return_value={"name": "org/M-GGUF", "runtime": "llama_cpp"}),
                 patch("app.runtimes.geniex_adapter.read_gguf_metadata", return_value=meta),
                 patch("app.runtimes.geniex_adapter.get_memory_info", return_value={"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3}),
@@ -423,172 +433,62 @@ class AdapterAndProxyProfileTests(unittest.TestCase):
                 variants = gx_fit.list_installed_models()[0]["variants"]
             self.assertEqual(variants["Q4_0"], {"id": "org/M-GGUF:Q4_0", "sizeBytes": 1024, "loadBytes": 1024 + 2048, "ggufMeta": {}})
 
-        no_drafters = tempfile.TemporaryDirectory()
-        self.addCleanup(no_drafters.cleanup)
-        gx = GenieXAdapter(hf_cache_dir=Path(no_drafters.name))
-        gx._supported_samplers_cache = GENIEX_SUPPORTED_SAMPLERS
-        req = gx.build_chat_request(
-            model="unsloth/Qwen3.5-4B-GGUF:Q4_0",
-            api_messages=[{"role": "user", "content": "hi"}],
-            enable_think=False,
-            max_tokens=512,
-            profile={
-                "sampling": {
-                    "temperature": 0.7,
-                    "top_p": 0.8,
-                    "top_k": 20,
-                    "min_p": 0.0,
-                    "presence_penalty": 1.5,
-                    "repeat_penalty": 1.1,
-                },
-            },
-        )
-        self.assertEqual(req["payload"]["repetition_penalty"], 1.1)
-        self.assertNotIn("repeat_penalty", req["payload"])
-        self.assertEqual(req["disclosures"], [])
-        self.assertEqual(req["fallbackPayload"]["temperature"], 0.7)
-        self.assertEqual(req["fallbackPayload"]["top_p"], 0.8)
-        self.assertEqual(req["fallbackPayload"]["presence_penalty"], 1.5)
-        self.assertNotIn("top_k", req["fallbackPayload"])
-
-        gx_restricted = GenieXAdapter()
-        gx_restricted._supported_samplers_cache = restricted_samplers
-        req_r = gx_restricted.build_chat_request(
-            model="qualcomm/Qwen3-0.6B:W4A16",
-            api_messages=[{"role": "user", "content": "hi"}],
-            enable_think=False,
-            max_tokens=512,
-            profile={"sampling": {"temperature": 0.7, "top_p": 0.8, "min_p": 0.0, "repeat_penalty": 1.0}},
-        )
-        self.assertNotIn("min_p", req_r["payload"])
-        self.assertNotIn("repetition_penalty", req_r["payload"])
-        self.assertTrue(any("min_p" in d and "repeat_penalty" in d for d in req_r["disclosures"]))
-
-        prep = gx.prepare_model(
-            "qualcomm/Qwen3-0.6B:W4A16",
-            profile={"contextSize": 8192, "llama": {"gpuLayers": 99}, "think": {"reasoningBudget": 1024}},
-        )
-        self.assertGreaterEqual(len(prep["disclosures"]), 3)
-
     def test_http_profiles_api_and_forced_400_422_fallback_preserving_sampling(self) -> None:
-        upstream_state = {"mode": 400, "requests": []}
+        upstream = FakeModel(self.addCleanup, "openbmb/MiniCPM5-2B-GGUF:Q8_0")
 
-        class MockUpstream(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                pass
+        def respond(_, body):
+            if "chat_template_kwargs" in body or "top_k" in body:
+                return status_code, {"error": "Unsupported field"}
+            return 200, [{"choices": [{"delta": {"content": "def ok(): pass"}, "finish_reason": "stop"}]}]
 
-            def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/health":
-                    body = json.dumps({"status": "ok"}).encode("utf-8")
-                elif self.path == "/v1/models":
-                    body = json.dumps({"data": [{"id": "openbmb/MiniCPM5-2B-GGUF:Q8_0"}]}).encode("utf-8")
-                elif self.path == "/props":
-                    body = json.dumps({"default_generation_settings": {"n_ctx": 8192}}).encode("utf-8")
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+        upstream.responder = respond
+        _, _, app_url = start_app(self.addCleanup, "tok-prof-test", upstream=upstream)
+        headers = {"X-Session-Token": "tok-prof-test", "Content-Type": "application/json"}
 
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                upstream_state["requests"].append(body)
-
-                if "chat_template_kwargs" in body or "top_k" in body:
-                    err = json.dumps({"error": "Unsupported field"}).encode("utf-8")
-                    self.send_response(upstream_state["mode"])
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err)))
-                    self.end_headers()
-                    self.wfile.write(err)
-                    return
-
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b'data: {"choices":[{"delta":{"content":"def ok(): pass"},"finish_reason":"stop"}]}\n\n')
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-
-        up_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
-        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
-        llama_url = f"http://127.0.0.1:{up_srv.server_port}"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            svc = create_services(
-                port=0,
-                conversations_path=root / "conv.json",
-                search_config_path=root / "search.json",
-                runtime_config_path=root / "rt.json",
-                gguf_catalog_path=root / "gguf.json",
-                model_profiles_path=root / "profiles.json",
-                hf_cache_dir=root / "hf_cache",
-                llama_base_url=llama_url,
-                env_report=_fake_x64_env(),
-                session_token="tok-prof-test",
+        # Save base + variant profiles via HTTP API
+        for key, prof in (
+            ("openbmb/MiniCPM5-2B-GGUF", {"systemPrompt": "Use type hints.", "sampling": {"top_k": 20}}),
+            ("openbmb/MiniCPM5-2B-GGUF:Q8_0", {"sampling": {"temperature": 0.25}}),
+        ):
+            req = urllib.request.Request(
+                f"{app_url}/api/profiles",
+                data=json.dumps({"key": key, "profile": prof}).encode("utf-8"),
+                method="POST",
+                headers=headers,
             )
-            server, svc = create_http_server(port=0, services=svc)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            app_url = f"http://127.0.0.1:{server.server_port}"
-            headers = {"X-Session-Token": "tok-prof-test", "Content-Type": "application/json"}
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
 
-            try:
-                # Save base + variant profiles via HTTP API
-                for key, prof in (
-                    ("openbmb/MiniCPM5-2B-GGUF", {"systemPrompt": "Use type hints.", "sampling": {"top_k": 20}}),
-                    ("openbmb/MiniCPM5-2B-GGUF:Q8_0", {"sampling": {"temperature": 0.25}}),
-                ):
-                    req = urllib.request.Request(
-                        f"{app_url}/api/profiles",
-                        data=json.dumps({"key": key, "profile": prof}).encode("utf-8"),
-                        method="POST",
-                        headers=headers,
-                    )
-                    with urllib.request.urlopen(req) as resp:
-                        self.assertEqual(resp.status, 200)
+        # Test forced 400 and 422 fallback chains preserve temperature & top_p and disclose dropped top_k
+        for status_code in (400, 422):
+            upstream.requests.clear()
+            chat_req = urllib.request.Request(
+                f"{app_url}/api/chat",
+                data=json.dumps({"model": "openbmb/MiniCPM5-2B-GGUF:Q8_0", "prompt": "Write fn"}).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            with urllib.request.urlopen(chat_req) as resp:
+                sse_body = resp.read().decode("utf-8")
+            self.assertIn("event: budget", sse_body)
+            self.assertIn("top_k", sse_body)
+            self.assertIn("def ok(): pass", sse_body)
+            final_req = upstream.requests[-1]
+            self.assertEqual(final_req["temperature"], 0.25)
+            self.assertEqual(final_req["top_p"], 0.95)
+            self.assertIn("Use type hints.", final_req["messages"][0]["content"])
 
-                # Test forced 400 and 422 fallback chains preserve temperature & top_p and disclose dropped top_k
-                for status_code in (400, 422):
-                    upstream_state["mode"] = status_code
-                    upstream_state["requests"].clear()
-                    chat_req = urllib.request.Request(
-                        f"{app_url}/api/chat",
-                        data=json.dumps({"model": "openbmb/MiniCPM5-2B-GGUF:Q8_0", "prompt": "Write fn"}).encode("utf-8"),
-                        method="POST",
-                        headers=headers,
-                    )
-                    with urllib.request.urlopen(chat_req) as resp:
-                        sse_body = resp.read().decode("utf-8")
-                    self.assertIn("event: budget", sse_body)
-                    self.assertIn("top_k", sse_body)
-                    self.assertIn("def ok(): pass", sse_body)
-                    final_req = upstream_state["requests"][-1]
-                    self.assertEqual(final_req["temperature"], 0.25)
-                    self.assertEqual(final_req["top_p"], 0.95)
-                    self.assertIn("Use type hints.", final_req["messages"][0]["content"])
-
-                # Delete variant via REST DELETE
-                del_req = urllib.request.Request(
-                    f"{app_url}/api/profiles/{urllib.parse.quote('openbmb/MiniCPM5-2B-GGUF:Q8_0', safe='')}",
-                    method="DELETE",
-                    headers={"X-Session-Token": "tok-prof-test"},
-                )
-                with urllib.request.urlopen(del_req) as resp:
-                    del_res = json.loads(resp.read().decode("utf-8"))
-                self.assertTrue(del_res["removed"])
-                self.assertEqual(del_res["scope"], "variant")
-                self.assertEqual(del_res["resolved"]["effective"]["systemPrompt"], "Use type hints.")
-            finally:
-                server.shutdown()
-                server.server_close()
-                up_srv.shutdown()
-                up_srv.server_close()
+        # Delete variant via REST DELETE
+        del_req = urllib.request.Request(
+            f"{app_url}/api/profiles/{urllib.parse.quote('openbmb/MiniCPM5-2B-GGUF:Q8_0', safe='')}",
+            method="DELETE",
+            headers={"X-Session-Token": "tok-prof-test"},
+        )
+        with urllib.request.urlopen(del_req) as resp:
+            del_res = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(del_res["removed"])
+        self.assertEqual(del_res["scope"], "variant")
+        self.assertEqual(del_res["resolved"]["effective"]["systemPrompt"], "Use type hints.")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 import urllib.error
 import urllib.request
@@ -21,6 +19,8 @@ from unittest.mock import MagicMock, patch
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+from tests.support import FakeModel, IsolatedTestCase, fake_x64_env, start_app
 
 from app.api import chat, drafters
 from app.api.geniex import GenieXManager
@@ -54,12 +54,10 @@ from app.runtimes import (
     list_hf_cached_models,
     parse_llama_cache_list,
     read_gguf_metadata,
-    remove_hf_cached_model,
     suggest_replacement_model,
 )
 from app.runtimes.geniex_adapter import GENIEX_SUPPORTED_SAMPLERS
 from app.runtimes.llamacpp_store import is_drafter_file
-from app.server import create_http_server, create_services
 
 
 def _build_synthetic_gguf(path: Path, arch: str = "llama", blocks: int = 32, kv_heads: int = 8, ctx: int = 8192) -> None:
@@ -83,44 +81,7 @@ def _build_synthetic_gguf(path: Path, arch: str = "llama", blocks: int = 32, kv_
     path.write_bytes(bytes(buf))
 
 
-def _fake_x64_env(total_vram_gb: int = 12, free_vram_gb: int = 10) -> dict[str, object]:
-    return {
-        "os": {"osName": "windows", "osLabel": "Windows 11", "osVersion": "10.0.26100", "nativeArch": "x64", "processArch": "x64", "emulated": False},
-        "cpu": {"name": "Intel Core i9", "logicalCores": 16, "physicalCores": 8, "avx2": True, "isQualcomm": False},
-        "memory": {"totalBytes": 32 * 1024**3, "availBytes": 20 * 1024**3},
-        "gpus": [
-            {
-                "index": 0,
-                "vendor": "nvidia",
-                "name": "NVIDIA GeForce RTX 3060",
-                "totalVramBytes": total_vram_gb * 1024**3,
-                "freeVramBytes": free_vram_gb * 1024**3,
-                "vramStatus": "detected",
-                "driverVersion": "560.70",
-                "computeCap": "8.6",
-                "driverMaxCuda": "12.6",
-            }
-        ],
-        "python": {"venv": {"status": "detected"}},
-        "runtimes": {
-            "geniex": {"id": "geniex", "status": "incompatible", "reason": "x64 host"},
-            "llama-cuda": {"id": "llama-cuda", "status": "detected", "reason": "CUDA ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b5000", "arch": "x64", "kind": "cuda"}},
-            "llama-cpu": {"id": "llama-cpu", "status": "detected", "reason": "CPU ready", "binary": {"path": "C:\\llama\\llama.exe", "version": "b5000", "arch": "x64", "kind": "cpu"}},
-            "llama-vulkan": {"id": "llama-vulkan", "status": "deferred", "reason": "Vulkan deferred"},
-        },
-        "recommendation": {
-            "defaultRuntime": "llama-cuda",
-            "recommendedQuant": "Q4_K_M",
-            "recommendedContext": 8192,
-            "summary": "CUDA ready",
-            "warnings": [],
-            "setupSteps": [],
-            "deferredCapabilities": {"vulkan": "deferred"},
-        },
-    }
-
-
-class LlamaFitAndThinkParserTests(unittest.TestCase):
+class LlamaFitAndThinkParserTests(IsolatedTestCase):
     def test_vram_kv_cache_and_partial_offload_tiers(self) -> None:
         # 4 GiB 7B Q4_K_M on 10 GiB free VRAM @ 8192 ctx -> full GPU comfortable
         comf = estimate_llama_fit(
@@ -191,6 +152,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(close["tier"], "tight")
         self.assertIn("Close fit on GPU (~10.2 GiB), with 128K context in system RAM", close["label"])
 
+    def test_drafter_and_quantized_kv_memory(self) -> None:
         # Extra drafter VRAM + q8_0 KV scaling with model_shape
         shape = {"kvPerToken": 16384, "fixedKvBytes": 0, "vocabSize": 131072, "embeddingParams": 0, "isMoe": 0}
         f16_kv = estimate_llama_fit(
@@ -219,6 +181,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertLess(int(q8_with_draft["estimatedKvBytes"]), int(f16_kv["estimatedKvBytes"]))
         self.assertGreater(int(q8_with_draft["estimatedNeedBytes"]), int(f16_kv["estimatedNeedBytes"]))
 
+    def test_oversized_model_and_cpu_layer_budget(self) -> None:
         # 35 GiB model on 8 GiB VRAM + 16 GiB RAM -> exceeds
         exceeds = estimate_llama_fit(
             35_000_000_000,
@@ -246,6 +209,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertEqual(cpu_fit["tier"], "comfortable")
         self.assertEqual(cpu_fit["recommendedGpuLayers"], 0)
         self.assertEqual(cpu_fit["offloadMode"], "cpu_only")
+    def test_memory_breakdown_counts_each_share_once(self) -> None:
         # The gauge adds these shares up: each must be counted once, on every runtime and however well the model fits.
         for runtime, free_gpu, size in (
             ("llama-cpu", None, 5), ("geniex", None, 5), ("llama-opencl", None, 3), ("llama-opencl", None, 9),
@@ -285,6 +249,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         self.assertLess(qwen35_fit["estimatedNeedBytes"], 9.1 * 1024**3)
         self.assertGreater(qwen35_fit["estimatedNeedBytes"], 8.3 * 1024**3)
 
+    def test_gguf_kv_metadata_and_small_gpu_context(self) -> None:
         # Exact GGUF metadata + q8_0 KV quantization reduces KV estimate by ~47% vs FP16
         kv_fp16 = estimate_llama_fit(
             2_680_000_000,
@@ -516,6 +481,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
         with (
             patch.object(gx.manager, "get_status", side_effect=lambda: dict(running)),
             patch.object(gx.manager, "get_server_status") as server,
+            patch.object(gx.manager, "is_loading_model", return_value=True),
             patch("app.runtimes.geniex_adapter.get_memory_info") as memory,
         ):
             for models, free in (([], idle), ([{"id": "m:Q4_0"}], loaded)):
@@ -554,7 +520,7 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
     def test_runtime_registry_stop_all_owned_reports_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             registry = RuntimeRegistry(
-                env_report={},
+                env_report=fake_x64_env(),
                 config_store=RuntimeConfigStore(Path(tmp) / "runtime.json"),
             )
             bad = MagicMock()
@@ -719,182 +685,208 @@ class LlamaFitAndThinkParserTests(unittest.TestCase):
 
 
 
-class GgufStoreAndDownloadTests(unittest.TestCase):
-    def test_hf_hub_cache_list_inspect_vision_and_variant_delete(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cache_dir = root / "hf_cache"
-            rev = "a" * 40
-            vlm_repo = cache_dir / "models--unsloth--Qwen3.5-4B-GGUF"
-            vlm_snap = vlm_repo / "snapshots" / rev
-            vlm_snap.mkdir(parents=True)
-            (vlm_repo / "refs").mkdir(parents=True)
-            (vlm_repo / "refs" / "main").write_text(rev, encoding="utf-8")
-            q8_file = vlm_snap / "Qwen3.5-4B-Q8_0.gguf"
-            q4_file = vlm_snap / "Qwen3.5-4B-Q4_K_M.gguf"
-            mmproj_file = vlm_snap / "mmproj-F16.gguf"
-            _build_synthetic_gguf(q8_file, blocks=32, kv_heads=8, ctx=8192)
-            _build_synthetic_gguf(q4_file, blocks=32, kv_heads=8, ctx=8192)
-            mmproj_file.write_bytes(b"MMPROJ_DATA")
-            # MTP draft heads sit beside the weights but are not chat models or extra shards.
-            (vlm_snap / "MTP").mkdir()
-            _build_synthetic_gguf(vlm_snap / "MTP" / "mtp-Qwen3.5-4B-Q8_0.gguf")
-            _build_synthetic_gguf(vlm_snap / "mtp-Qwen3.5-4B.gguf")
+class GgufStoreAndDownloadTests(IsolatedTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(LlamaCppAdapter, "_probe_health", return_value=(False, False, [])))
+        self.enterContext(patch.object(LlamaCppAdapter, "_probe_cli_flags"))
 
-            txt_repo = cache_dir / "models--bartowski--Llama-3.2-3B-GGUF"
-            txt_snap = txt_repo / "snapshots" / ("b" * 40)
-            txt_snap.mkdir(parents=True)
-            _build_synthetic_gguf(txt_snap / "Llama-3.2-3B-Q4_K_M.gguf")
+    def _cached_model(self) -> LlamaCppAdapter:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cache_dir = root / "hf_cache"
+        rev = "a" * 40
+        vlm_repo = cache_dir / "models--unsloth--Qwen3.5-4B-GGUF"
+        vlm_snap = vlm_repo / "snapshots" / rev
+        vlm_snap.mkdir(parents=True)
+        (vlm_repo / "refs").mkdir(parents=True)
+        (vlm_repo / "refs" / "main").write_text(rev, encoding="utf-8")
+        q8_file = vlm_snap / "Qwen3.5-4B-Q8_0.gguf"
+        q4_file = vlm_snap / "Qwen3.5-4B-Q4_K_M.gguf"
+        mmproj_file = vlm_snap / "mmproj-F16.gguf"
+        _build_synthetic_gguf(q8_file, blocks=32, kv_heads=8, ctx=8192)
+        _build_synthetic_gguf(q4_file, blocks=32, kv_heads=8, ctx=8192)
+        mmproj_file.write_bytes(b"MMPROJ_DATA")
+        # MTP draft heads sit beside the weights but are not chat models or extra shards.
+        (vlm_snap / "MTP").mkdir()
+        _build_synthetic_gguf(vlm_snap / "MTP" / "mtp-Qwen3.5-4B-Q8_0.gguf")
+        _build_synthetic_gguf(vlm_snap / "mtp-Qwen3.5-4B.gguf")
 
-            parsed = parse_llama_cache_list(
-                "number of models in cache: 2\n  1. unsloth/Qwen3.5-4B-GGUF:Q8_0\n  2. unsloth/Qwen3.5-4B-GGUF:Q4_K_M\n"
-            )
-            self.assertEqual(parsed, ["unsloth/Qwen3.5-4B-GGUF:Q8_0", "unsloth/Qwen3.5-4B-GGUF:Q4_K_M"])
+        txt_repo = cache_dir / "models--bartowski--Llama-3.2-3B-GGUF"
+        txt_snap = txt_repo / "snapshots" / ("b" * 40)
+        txt_snap.mkdir(parents=True)
+        _build_synthetic_gguf(txt_snap / "Llama-3.2-3B-Q4_K_M.gguf")
 
-            listed = list_hf_cached_models(None, cache_dir=cache_dir)
-            by_name = {m["name"]: m for m in listed}
-            self.assertEqual(by_name["unsloth/Qwen3.5-4B-GGUF"]["type"], "vlm")
-            self.assertEqual(by_name["bartowski/Llama-3.2-3B-GGUF"]["type"], "llm")
-            self.assertEqual(
-                set(by_name["unsloth/Qwen3.5-4B-GGUF"]["precisions"]),
-                {"Q8_0", "Q4_K_M"},
-            )
+        store = GgufModelStore(catalog_path=root / "catalog.json")
+        adapter = LlamaCppAdapter(mode="cuda", gguf_store=store, hf_cache_dir=cache_dir)
+        adapter._supports_reasoning_flag = True
+        adapter._supports_reasoning_budget = True
+        adapter._fits_drafter = False
+        adapter._supports_moe_cache_fit = True
+        self.cache_dir, self.vlm_repo = cache_dir, vlm_repo
+        self.q8_file, self.q4_file, self.mmproj_file = q8_file, q4_file, mmproj_file
+        return adapter
 
-            entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=cache_dir)
-            self.assertIsNotNone(entry)
-            assert entry is not None
-            self.assertEqual(entry["source"], "hf_cache")
-            self.assertTrue(entry["mmprojPath"])
-            self.assertEqual(entry["entryPath"], str(q8_file))
+    def _install_drafter(self) -> tuple[str, Path, str]:
+        cache_dir = self.cache_dir
+        checked_repo = "magnitudedev/Qwen3.5-4B-DFlash-GGUF"
+        checked_dir = cache_dir / f"models--{checked_repo.replace('/', '--')}"
+        (checked_dir / "snapshots" / "a").mkdir(parents=True)
+        (checked_dir / "snapshots" / "a" / "Qwen3.5-4B-DFlash-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
+        checked_id = f"{checked_repo}/Qwen3.5-4B-DFlash-Q8_0.gguf"
+        return checked_repo, checked_dir, checked_id
 
-            store = GgufModelStore(catalog_path=root / "catalog.json")
-            adapter = LlamaCppAdapter(mode="cuda", gguf_store=store, hf_cache_dir=cache_dir)
-            adapter._supports_reasoning_flag = True
-            adapter._supports_reasoning_budget = True
-            looked_up = adapter._lookup_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertIsNotNone(looked_up)
-            assert looked_up is not None
-            self.assertEqual(looked_up["source"], "hf_cache")
-            self.assertTrue(adapter.supports_vision("unsloth/Qwen3.5-4B-GGUF:Q8_0"))
-            self.assertFalse(adapter.supports_vision("bartowski/Llama-3.2-3B-GGUF:Q4_K_M"))
+    def test_hf_hub_cache_list_inspect_and_vision(self) -> None:
+        adapter = self._cached_model()
+        cache_dir = self.cache_dir
+        parsed = parse_llama_cache_list(
+            "number of models in cache: 2\n  1. unsloth/Qwen3.5-4B-GGUF:Q8_0\n  2. unsloth/Qwen3.5-4B-GGUF:Q4_K_M\n"
+        )
+        self.assertEqual(parsed, ["unsloth/Qwen3.5-4B-GGUF:Q8_0", "unsloth/Qwen3.5-4B-GGUF:Q4_K_M"])
 
-            cmd_hf, preset_hf, _ = adapter._build_launch_command(
-                binary=r"C:\Apps\llama.exe",
-                entry=entry,
-                host="127.0.0.1",
-                port=18182,
-                ctx_len=8192,
-                gpu_layers=99,
-                threads=8,
-                model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
-            )
-            self.assertEqual(cmd_hf[:2], [r"C:\Apps\llama.exe", "serve"])
-            self.assertIn("--models-preset", cmd_hf)
-            self.assertIn("--offline", cmd_hf)
-            self.assertIn("[genie-chat-x]\nhf-repo = unsloth/Qwen3.5-4B-GGUF:Q8_0\nctx-size = 8192\n", preset_hf)
+        listed = list_hf_cached_models(None, cache_dir=cache_dir)
+        by_name = {m["name"]: m for m in listed}
+        self.assertEqual(by_name["unsloth/Qwen3.5-4B-GGUF"]["type"], "vlm")
+        self.assertEqual(by_name["bartowski/Llama-3.2-3B-GGUF"]["type"], "llm")
+        self.assertEqual(
+            set(by_name["unsloth/Qwen3.5-4B-GGUF"]["precisions"]),
+            {"Q8_0", "Q4_K_M"},
+        )
 
-            moe = {"sizeBytes": 20 * 1024**3, "ggufMeta": {"expertCount": 256}}
-            gpu = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
-            adapter._supports_moe_cache_fit = True
-            self.assertTrue(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None))
-            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="gpu"))
-            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="cpu_experts"))
-            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, 20))
-            self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", {**moe, "sizeBytes": 4 * 1024**3}, gpu, None))
+        entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=cache_dir)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["source"], "hf_cache")
+        self.assertTrue(entry["mmprojPath"])
+        self.assertEqual(Path(entry["entryPath"]), self.q8_file)
 
-            # Explicit cpu_experts mode emits cpu-moe and computed moe-cache-mib without moe-cache-fit.
-            _, preset_moe, _ = adapter._build_launch_command(
-                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
-                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
-                profile={"llama": {"moeMode": "cpu_experts"}},
-                moe_cache_mib=1536,
-            )
-            self.assertIn("\ncpu-moe = true\n", preset_moe)
-            self.assertIn("\nmoe-cache-mib = 1536\n", preset_moe)
-            self.assertNotIn("moe-cache-fit", preset_moe)
+        looked_up = adapter._lookup_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertIsNotNone(looked_up)
+        self.assertEqual(looked_up["source"], "hf_cache")
+        self.assertTrue(adapter.supports_vision("unsloth/Qwen3.5-4B-GGUF:Q8_0"))
+        self.assertFalse(adapter.supports_vision("bartowski/Llama-3.2-3B-GGUF:Q4_K_M"))
 
-            # Explicit nCpuMoe keeps cpu-moe and moe-cache-fit out of the preset.
-            _, preset_ncpu, _ = adapter._build_launch_command(
-                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
-                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
-                profile={"llama": {"moeMode": "cpu_experts", "nCpuMoe": 12}},
-                moe_cache_mib=1024,
-            )
-            self.assertIn("\nn-cpu-moe = 12\n", preset_ncpu)
-            self.assertIn("\nmoe-cache-mib = 1024\n", preset_ncpu)
-            self.assertNotIn("cpu-moe = true", preset_ncpu)
-            self.assertNotIn("moe-cache-fit", preset_ncpu)
+    def test_hf_launch_and_explicit_moe_placement(self) -> None:
+        adapter = self._cached_model()
+        entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=self.cache_dir)
+        cmd_hf, preset_hf, _ = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe",
+            entry=entry,
+            host="127.0.0.1",
+            port=18182,
+            ctx_len=8192,
+            gpu_layers=99,
+            threads=8,
+            model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+        )
+        self.assertEqual(cmd_hf[:2], [r"C:\Apps\llama.exe", "serve"])
+        self.assertIn("--models-preset", cmd_hf)
+        self.assertIn("--offline", cmd_hf)
+        self.assertIn("[genie-chat-x]\nhf-repo = unsloth/Qwen3.5-4B-GGUF:Q8_0\nctx-size = 8192\n", preset_hf)
 
-            # A checked third-party drafter is available only by explicit choice.
-            checked_repo = "magnitudedev/Qwen3.5-4B-DFlash-GGUF"
-            checked_dir = cache_dir / f"models--{checked_repo.replace('/', '--')}"
-            (checked_dir / "snapshots" / "a").mkdir(parents=True)
-            (checked_dir / "snapshots" / "a" / "Qwen3.5-4B-DFlash-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
-            checked_id = f"{checked_repo}/Qwen3.5-4B-DFlash-Q8_0.gguf"
-            own, _ = drafters.selected(entry, cache_dir, None)
-            self.assertEqual(own["source"], "model")
-            self.assertEqual([d["source"] for d in drafters.known(entry, cache_dir)], ["model", "reviewed"])
-            self.assertFalse(next(d for d in drafters.known(entry, cache_dir) if d["id"] == checked_id)["automatic"])
-            self.assertFalse(drafters.known({"name": "other/Qwen3.5-4B-GGUF"}, cache_dir))
-            drafter, note = drafters.selected(entry, cache_dir, checked_id)
-            self.assertEqual((drafter["source"], note), ("reviewed", None))
-            self.assertEqual(drafters.selected(entry, cache_dir, "off"), (None, None))
-            # A downloaded file with a matching name alone is neither offered nor loaded.
-            named_dir = cache_dir / "models--org--MiniCPM5-2B-DSpark-GGUF" / "snapshots" / "a"
-            named_dir.mkdir(parents=True)
-            _build_synthetic_gguf(named_dir / "minicpm5-2b-dspark-Q4_0.gguf", arch="dspark")
-            for name in ("openbmb/MiniCPM5-2B-GGUF", "openbmb/MiniCPM5-2B-Base-GGUF", "openbmb/MiniCPM5-GGUF"):
-                self.assertFalse(drafters.known({"name": name}, cache_dir))
-                self.assertEqual(drafters.selected({"name": name}, cache_dir, None), (None, None))
-            self.assertIn("not downloaded", drafters.selected(entry, cache_dir, "org/x/x-mtp-Q8_0.gguf")[1])
+        moe = {"sizeBytes": 20 * 1024**3, "ggufMeta": {"expertCount": 256}}
+        gpu = {"gpus": [{"vendor": "nvidia", "totalVramBytes": 12 * 1024**3}]}
+        self.assertTrue(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None))
+        self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="gpu"))
+        self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, None, moe_mode="cpu_experts"))
+        self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", moe, gpu, 20))
+        self.assertFalse(adapter._needs_moe_cache_fit("llama.exe", {**moe, "sizeBytes": 4 * 1024**3}, gpu, None))
 
-            def fake_hf(url: str, timeout: float = 10.0) -> object:
-                if "filter=" in url:
-                    return [{"id": "org/Qwen3.5-4B-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B"]},
-                            {"id": "org/other-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B-Base"]}]
-                if "MTP" in url:
-                    return {"siblings": [{"rfilename": "mtp-Qwen3.5-4B-Q8_0.gguf", "size": 5}]}
-                return {"siblings": [], "cardData": {"base_model": "Qwen/Qwen3.5-4B"}}
+        # Explicit cpu_experts mode emits cpu-moe and computed moe-cache-mib without moe-cache-fit.
+        _, preset_moe, _ = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
+            gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+            profile={"llama": {"moeMode": "cpu_experts"}},
+            moe_cache_mib=1536,
+        )
+        self.assertIn("\ncpu-moe = true\n", preset_moe)
+        self.assertIn("\nmoe-cache-mib = 1536\n", preset_moe)
+        self.assertNotIn("moe-cache-fit", preset_moe)
 
-            with patch("app.api.drafters._hf_get_json", side_effect=fake_hf):
-                found = drafters.search(entry, cache_dir)
-                self.assertFalse(drafters.search(dict(entry, name="org/Qwen3.5-4B-Finetune-GGUF"), cache_dir))
-                self.assertFalse(drafters._published_for("Qwen/Qwen3.5-4B-GGUF", {}))
-                self.assertFalse(drafters._published_for("org/Qwen3.5-4B-GGUF", {"cardData": {
-                    "base_model": "Qwen/Qwen3.5-4B", "base_model_relation": "finetune",
-                }}))
-            self.assertFalse(any(d["automatic"] for d in found if d["source"] != "model"))
-            self.assertEqual([(d["source"], d["installed"]) for d in found], [("model", True), ("reviewed", True), ("declared", False)])
+        # Explicit nCpuMoe keeps cpu-moe and moe-cache-fit out of the preset.
+        _, preset_ncpu, _ = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=8192,
+            gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+            profile={"llama": {"moeMode": "cpu_experts", "nCpuMoe": 12}},
+            moe_cache_mib=1024,
+        )
+        self.assertIn("\nn-cpu-moe = 12\n", preset_ncpu)
+        self.assertIn("\nmoe-cache-mib = 1024\n", preset_ncpu)
+        self.assertNotIn("cpu-moe = true", preset_ncpu)
+        self.assertNotIn("moe-cache-fit", preset_ncpu)
 
-            _, preset_draft, _ = adapter._build_launch_command(
+    def test_drafter_eligibility_and_manual_selection(self) -> None:
+        self._cached_model()
+        cache_dir = self.cache_dir
+        entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=self.cache_dir)
+        _, _, checked_id = self._install_drafter()
+        own, _ = drafters.selected(entry, cache_dir, None)
+        self.assertEqual(own["source"], "model")
+        known = drafters.known(entry, cache_dir)
+        self.assertEqual([d["source"] for d in known], ["model", "reviewed"])
+        self.assertFalse(next(d for d in known if d["id"] == checked_id)["automatic"])
+        self.assertFalse(drafters.known({"name": "other/Qwen3.5-4B-GGUF"}, cache_dir))
+        drafter, note = drafters.selected(entry, cache_dir, checked_id)
+        self.assertEqual((drafter["source"], note), ("reviewed", None))
+        self.assertEqual(drafters.selected(entry, cache_dir, "off"), (None, None))
+        # A downloaded file with a matching name alone is neither offered nor loaded.
+        named_dir = cache_dir / "models--org--MiniCPM5-2B-DSpark-GGUF" / "snapshots" / "a"
+        named_dir.mkdir(parents=True)
+        _build_synthetic_gguf(named_dir / "minicpm5-2b-dspark-Q4_0.gguf", arch="dspark")
+        for name in ("openbmb/MiniCPM5-2B-GGUF", "openbmb/MiniCPM5-2B-Base-GGUF", "openbmb/MiniCPM5-GGUF"):
+            self.assertFalse(drafters.known({"name": name}, cache_dir))
+            self.assertEqual(drafters.selected({"name": name}, cache_dir, None), (None, None))
+        self.assertIn("not downloaded", drafters.selected(entry, cache_dir, "org/x/x-mtp-Q8_0.gguf")[1])
+
+        def fake_hf(url: str, timeout: float = 10.0) -> object:
+            if "filter=" in url:
+                return [{"id": "org/Qwen3.5-4B-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B"]},
+                        {"id": "org/other-MTP-GGUF", "tags": ["base_model:drafter:Qwen/Qwen3.5-4B-Base"]}]
+            if "MTP" in url:
+                return {"siblings": [{"rfilename": "mtp-Qwen3.5-4B-Q8_0.gguf", "size": 5}]}
+            return {"siblings": [], "cardData": {"base_model": "Qwen/Qwen3.5-4B"}}
+
+        with patch("app.api.drafters._hf_get_json", side_effect=fake_hf):
+            found = drafters.search(entry, cache_dir)
+            self.assertFalse(drafters.search(dict(entry, name="org/Qwen3.5-4B-Finetune-GGUF"), cache_dir))
+            self.assertFalse(drafters._published_for("Qwen/Qwen3.5-4B-GGUF", {}))
+            self.assertFalse(drafters._published_for("org/Qwen3.5-4B-GGUF", {"cardData": {
+                "base_model": "Qwen/Qwen3.5-4B", "base_model_relation": "finetune",
+            }}))
+        self.assertFalse(any(d["automatic"] for d in found if d["source"] != "model"))
+        self.assertEqual([(d["source"], d["installed"]) for d in found], [("model", True), ("reviewed", True), ("declared", False)])
+
+    def test_drafter_and_moe_sizing_by_llama_version(self) -> None:
+        adapter = self._cached_model()
+        entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=self.cache_dir)
+        _, _, checked_id = self._install_drafter()
+        drafter, _ = drafters.selected(entry, self.cache_dir, checked_id)
+        _, preset_draft, _ = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+            gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+            moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3,
+        )
+        for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 3071"):
+            self.assertIn(f"\n{line}\n", preset_draft)
+        self.assertNotIn("moe-cache-fit", preset_draft)
+
+        # On a card under 8 GB llama is told to keep an eighth free instead of its default 1 GiB.
+        for total, line in ((4, "fit-target = 512"), (12, None)):
+            _, preset_small, _ = adapter._build_launch_command(
                 binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
-                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
-                moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3,
+                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", gpu_total_bytes=total * 1024**3,
             )
-            for line in ("spec-type = draft-dflash", "spec-draft-n-max = 15", "fit-ctx = 8192", "cpu-moe = true", "moe-cache-mib = 3071"):
-                self.assertIn(f"\n{line}\n", preset_draft)
-            self.assertNotIn("moe-cache-fit", preset_draft)
+            self.assertEqual("fit-target" in preset_small, bool(line))
+            self.assertIn(line or "threads = 8", preset_small)
 
-            # On a card under 8 GB llama is told to keep an eighth free instead of its default 1 GiB.
-            for total, line in ((4, "fit-target = 512"), (12, None)):
-                _, preset_small, _ = adapter._build_launch_command(
+        # Drafter memory is set aside only for a llama.cpp that does not count it itself.
+        for version, reserved in (("version: 1.2.0-dev (build 13608, commit abc)", False), ("version: 1.2.0-dev (build 13607, commit abc)", True), ("", True)):
+            adapter._fits_drafter = None
+            with patch(
+                "app.runtimes.llamacpp_adapter.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=version, stderr=""),
+            ):
+                _, preset_fit, _ = adapter._build_launch_command(
                     binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
-                    gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", gpu_total_bytes=total * 1024**3,
+                    gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", drafter=drafter,
                 )
-                self.assertEqual("fit-target" in preset_small, bool(line))
-                self.assertIn(line or "threads = 8", preset_small)
-
-            # Drafter memory is set aside only for a llama.cpp that does not count it itself.
-            for version, reserved in (("version: 1.2.0-dev (build 13608, commit abc)", False), ("version: 1.2.0-dev (build 13607, commit abc)", True), ("", True)):
-                adapter._fits_drafter = None
-                with patch(
-                    "app.runtimes.llamacpp_adapter.subprocess.run",
-                    return_value=subprocess.CompletedProcess([], 0, stdout=version, stderr=""),
-                ):
-                    _, preset_fit, _ = adapter._build_launch_command(
-                        binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
-                        gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", drafter=drafter,
-                    )
                 self.assertEqual("\nfit-target = " in preset_fit, reserved, version)
                 # The same builds size a big mixture-of-experts model beside its drafter themselves.
                 _, preset_moe_fit, _ = adapter._build_launch_command(
@@ -902,186 +894,179 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
                     gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0", moe_cache_fit=True,
                     drafter=drafter, gpu_total_bytes=12 * 1024**3,
                 )
-                self.assertEqual("moe-cache-fit = true" in preset_moe_fit, not reserved, version)
-                self.assertEqual("cpu-moe = true" in preset_moe_fit, reserved, version)
-                # llama only sizes the expert cache around a context that can fit, so it is given one.
-                self.assertEqual("\nctx-size = 8192\n" in preset_moe_fit, not reserved, version)
+            self.assertEqual("moe-cache-fit = true" in preset_moe_fit, not reserved, version)
+            self.assertEqual("cpu-moe = true" in preset_moe_fit, reserved, version)
+            # llama only sizes the expert cache around a context that can fit, so it is given one.
+            self.assertEqual("\nctx-size = 8192\n" in preset_moe_fit, not reserved, version)
 
-            # A split mixture-of-experts model gets the context llama picks for it, up to 128K.
-            weights = Path(tmp) / "moe.gguf"
-            weights.write_bytes(b"x")
-            split_entry = {**entry, "entryPath": str(weights), "ggufMeta": {"contextLength": 262_144}}
-            for printed, expected in (("-c 262144 -ngl -1", 131_072), ("-c 96256 -ngl -1", 96_256), ("", 32_768)):
-                with patch("app.runtimes.llamacpp_adapter.subprocess.run",
-                           return_value=subprocess.CompletedProcess([], 0, stdout=printed, stderr="")) as run:
-                    picked = adapter._moe_split_context(r"C:\Apps\llama.exe", split_entry, {"kvCacheTypeK": "q8_0"}, 1024, None)
-                self.assertEqual(picked, expected)
-                self.assertIn("--cache-type-k", run.call_args.args[0])
+        # A split mixture-of-experts model gets the context llama picks for it, up to 128K.
+        weights = self.cache_dir / "moe.gguf"
+        weights.write_bytes(b"x")
+        split_entry = {**entry, "entryPath": str(weights), "ggufMeta": {"contextLength": 262_144}}
+        for printed, expected in (("-c 262144 -ngl -1", 131_072), ("-c 96256 -ngl -1", 96_256), ("", 32_768)):
+            with patch("app.runtimes.llamacpp_adapter.subprocess.run",
+                       return_value=subprocess.CompletedProcess([], 0, stdout=printed, stderr="")) as run:
+                picked = adapter._moe_split_context(r"C:\Apps\llama.exe", split_entry, {"kvCacheTypeK": "q8_0"}, 1024, None)
+            self.assertEqual(picked, expected)
+            self.assertIn("--cache-type-k", run.call_args.args[0])
 
-            _, preset_draft_measured, _ = adapter._build_launch_command(
-                binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
-                gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
-                moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3, moe_cache_mib=1792,
+        _, preset_draft_measured, _ = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe", entry=entry, host="127.0.0.1", port=18182, ctx_len=0,
+            gpu_layers=None, threads=8, model="unsloth/Qwen3.5-4B-GGUF:Q8_0",
+            moe_cache_fit=True, drafter=drafter, gpu_total_bytes=12 * 1024**3, moe_cache_mib=1792,
+        )
+        self.assertIn("\ncpu-moe = true\n", preset_draft_measured)
+        self.assertIn("\nmoe-cache-mib = 1792\n", preset_draft_measured)
+        self.assertNotIn("moe-cache-fit", preset_draft_measured)
+
+        with patch.object(adapter, "_fitted_gpu_bytes", return_value=(4 * 1024**3, 12 * 1024**3)):
+            sized = adapter._resolve_moe_cache_mib(
+                r"C:\Apps\llama.exe", entry, None,
+                ctx_len=8192, gpu_total_bytes=12 * 1024**3, drafter=drafter, explicit_moe=True,
             )
-            self.assertIn("\ncpu-moe = true\n", preset_draft_measured)
-            self.assertIn("\nmoe-cache-mib = 1792\n", preset_draft_measured)
-            self.assertNotIn("moe-cache-fit", preset_draft_measured)
+        self.assertGreater(sized or 0, 1024)
+        self.assertLess(sized or 0, 4096)
 
-            with patch.object(adapter, "_fitted_gpu_bytes", return_value=(4 * 1024**3, 12 * 1024**3)):
-                sized = adapter._resolve_moe_cache_mib(
-                    r"C:\Apps\llama.exe", entry, None,
-                    ctx_len=8192, gpu_total_bytes=12 * 1024**3, drafter=drafter, explicit_moe=True,
-                )
-            self.assertGreater(sized or 0, 1024)
-            self.assertLess(sized or 0, 4096)
+        # Tight VRAM + drafter lowers fit-ctx instead of forcing 32K layer offload.
+        tight_env = {
+            "memory": {"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3},
+            "gpus": [{"vendor": "nvidia", "totalVramBytes": 8 * 1024**3, "freeVramBytes": 7 * 1024**3}],
+        }
+        tight_entry = {**entry, "sizeBytes": int(5.2 * 1024**3), "ggufMeta": {"contextLength": 65536, "blockCount": 32, "architecture": "qwen35", "headCountKv": 4, "headDimK": 256, "headDimV": 256}}
+        fitted = adapter._drafter_fit_ctx(tight_entry, tight_env, None, drafter)
+        self.assertLess(fitted, 32768)
 
-            # Tight VRAM + drafter lowers fit-ctx instead of forcing 32K layer offload.
-            tight_env = {
-                "memory": {"availBytes": 32 * 1024**3, "totalBytes": 64 * 1024**3},
-                "gpus": [{"vendor": "nvidia", "totalVramBytes": 8 * 1024**3, "freeVramBytes": 7 * 1024**3}],
-            }
-            tight_entry = {**entry, "sizeBytes": int(5.2 * 1024**3), "ggufMeta": {"contextLength": 65536, "blockCount": 32, "architecture": "qwen35", "headCountKv": 4, "headDimK": 256, "headDimV": 256}}
-            fitted = adapter._drafter_fit_ctx(tight_entry, tight_env, None, drafter)
-            self.assertLess(fitted, 32768)
+    def test_memory_refreshed_before_load(self) -> None:
+        adapter = self._cached_model()
+        # Free memory is read again before a load, once the model that just stopped has released its own.
+        gib = 1024**3
+        readings = [([{"index": 0, "freeVramBytes": free * gib}], None) for free in (2, 8, 11, 11)]
+        live_env = {"memory": {"availBytes": gib, "totalBytes": 64 * gib}, "gpus": [{"index": 0, "vendor": "nvidia", "freeVramBytes": gib}]}
+        with (
+            patch("app.runtimes.llamacpp_adapter._probe_nvidia_smi", side_effect=readings),
+            patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
+            patch("app.runtimes.llamacpp_adapter.time.sleep"),
+        ):
+            adapter.refresh_free_memory(live_env, settle=True)
+        self.assertEqual((live_env["memory"]["availBytes"], live_env["gpus"][0]["freeVramBytes"]), (40 * gib, 11 * gib))
 
-            # Free memory is read again before a load, once the model that just stopped has released its own.
-            gib = 1024**3
-            readings = [([{"index": 0, "freeVramBytes": free * gib}], None) for free in (2, 8, 11, 11)]
-            live_env = {"memory": {"availBytes": gib, "totalBytes": 64 * gib}, "gpus": [{"index": 0, "vendor": "nvidia", "freeVramBytes": gib}]}
+        # On CPU the context is sized to that new reading, not to the one from when the app started.
+        cpu_adapter = LlamaCppAdapter(mode="cpu", gguf_store=adapter.gguf_store, hf_cache_dir=self.cache_dir, binary_path=str(self.q8_file))
+        cpu_env = {"memory": {"availBytes": gib // 8, "totalBytes": 64 * gib}, "gpus": []}
+        with (
+            patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
+            patch.object(cpu_adapter, "_launch", return_value=8192) as cpu_launch,
+        ):
+            cpu_adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", env_report=cpu_env, profile={"llama": {"drafter": "off"}})
+        self.assertEqual(cpu_launch.call_args.kwargs["ctx_len"], 8192)
+
+    def test_drafter_fallback_context_and_timeout(self) -> None:
+        adapter = self._cached_model()
+        # A drafter that fails to load is dropped and the model is loaded without it.
+        adapter.binary_path = str(self.q8_file)
+        adapter._help_text = "draft-mtp,draft-dflash"
+        with patch.object(adapter, "_launch", side_effect=[RuntimeError("bad drafter"), 4096]) as launch:
+            loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False])
+        self.assertIsNone(loaded["drafter"])
+        self.assertIn("could not be loaded", loaded["disclosures"][-1])
+        # So is one that leaves too little context; the next load skips it straight away.
+        with patch.object(adapter, "_launch", side_effect=[4096, 8192, 8192]) as launch:
+            loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+            adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False, False])
+        self.assertIn("too little room", loaded["disclosures"][-1])
+        adapter._crowded_by_drafter.clear()
+        # A drafter the user chose goes the same way, unless they set the context too.
+        chosen = launch.call_args_list[0].kwargs["drafter"]["id"]
+        for own, contexts, tried in (({}, [4096, 8192], [True, False]), ({"contextSize": 4096}, [4096], [True])):
+            with patch.object(adapter, "_launch", side_effect=contexts) as launch:
+                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", profile={"llama": {"drafter": chosen}, **own})
+            self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], tried)
+        adapter._crowded_by_drafter.clear()
+        # Where the app sizes the context, it is sized again without the drafter, and remembered as what is loaded.
+        with (
+            patch.object(adapter, "mode", "opencl"),
+            patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
+            patch.object(adapter, "refresh_free_memory"),
+            patch.object(adapter, "_compute_launch_params", side_effect=[(4096, "all", 8, []), (8192, "all", 8, [])]),
+            patch.object(adapter, "_launch", side_effect=[4096, 8192]) as launch,
+        ):
+            adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertEqual([c.kwargs["ctx_len"] for c in launch.call_args_list], [4096, 8192])
+        self.assertEqual(adapter._loaded_launch_signature[1], 8192)
+        adapter._crowded_by_drafter.clear()
+        # Running out of time says nothing about the drafter: no second load without it.
+        with (
+            patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
+            patch.object(adapter, "_launch", side_effect=TimeoutError("slow")) as launch,
+            self.assertRaises(TimeoutError),
+        ):
+            adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertEqual(launch.call_count, 1)
+        adapter.stop_owned()
+
+    def test_drafter_download_integrity_and_revision_preservation(self) -> None:
+        self._cached_model()
+        cache_dir, vlm_repo = self.cache_dir, self.vlm_repo
+        checked_repo, checked_dir, checked_id = self._install_drafter()
+        # Downloading a drafter from a newer revision must not take the model's revision away.
+        ref = vlm_repo / "refs" / "main"
+        before = ref.read_text(encoding="utf-8")
+
+        def fake_pull(*_args: object, **_kwargs: object) -> None:
+            newer = vlm_repo / "snapshots" / "newer"
+            newer.mkdir()
+            (newer / "x-mtp-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
+            ref.write_text("newer", encoding="utf-8")
+
+        jobs = PullJobManager()
+        with patch.object(jobs, "_stream_pull_process", side_effect=fake_pull):
+            jobs._jobs["j"] = {"id": "j", "status": "running"}
+            jobs._run_llama_job("j", [], "unsloth/Qwen3.5-4B-GGUF", "drafter", "llama.exe", cache_dir, False, 0, "x-mtp-Q8_0.gguf")
+        self.assertEqual(jobs.get_job("j")["status"], "completed")
+        self.assertEqual(ref.read_text(encoding="utf-8"), before)
+
+        drafters.remove(cache_dir, checked_id)
+        self.assertFalse(checked_dir.exists())
+
+        # Without llama.cpp the app downloads the drafter itself, and keeps only a complete file.
+        data = b"GGUF_DRAFT_2"
+        listing = {"sha": "abc1234", "siblings": [
+            {"rfilename": "Qwen3.5-4B-DFlash-Q8_0.gguf", "size": len(data), "lfs": {"sha256": hashlib.sha256(data).hexdigest()}},
+        ]}
+        for received, status in ((data[:-1] + b"X", "failed"), (data, "completed")):
+            jobs._jobs["d"] = {"id": "d", "status": "running"}
             with (
-                patch("app.runtimes.llamacpp_adapter._probe_nvidia_smi", side_effect=readings),
-                patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
-                patch("app.runtimes.llamacpp_adapter.time.sleep"),
+                patch("app.api.model_catalog._hf_get_json", return_value=listing),
+                patch("app.api.model_jobs.urllib.request.urlopen", return_value=io.BytesIO(received)),
+                patch("app.api.model_jobs._LOGGER"),  # the damaged file is deliberate; keep its warning quiet
             ):
-                adapter.refresh_free_memory(live_env, settle=True)
-            self.assertEqual((live_env["memory"]["availBytes"], live_env["gpus"][0]["freeVramBytes"]), (40 * gib, 11 * gib))
+                jobs._run_drafter_download("d", checked_repo, "Qwen3.5-4B-DFlash-Q8_0.gguf", cache_dir)
+            self.assertEqual(jobs.get_job("d")["status"], status)
+            kept = [p.name for p in checked_dir.rglob("*") if p.is_file()]
+            self.assertEqual(kept, ["Qwen3.5-4B-DFlash-Q8_0.gguf"] if status == "completed" else [])
+        drafters.remove(cache_dir, checked_id)
+        with self.assertRaises(ModelActionError):
+            drafters.remove(cache_dir, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
 
-            # On CPU the context is sized to that new reading, not to the one from when the app started.
-            cpu_adapter = LlamaCppAdapter(mode="cpu", gguf_store=store, hf_cache_dir=cache_dir, binary_path=str(q8_file))
-            cpu_env = {"memory": {"availBytes": gib // 8, "totalBytes": 64 * gib}, "gpus": []}
-            with (
-                patch("app.runtimes.llamacpp_adapter.get_memory_info", return_value={"availBytes": 40 * gib, "totalBytes": 64 * gib}),
-                patch.object(cpu_adapter, "_probe_health", return_value=(False, False, [])),
-                patch.object(cpu_adapter, "_probe_cli_flags"),
-                patch.object(cpu_adapter, "_launch", return_value=8192) as cpu_launch,
-            ):
-                cpu_adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", env_report=cpu_env, profile={"llama": {"drafter": "off"}})
-            self.assertEqual(cpu_launch.call_args.kwargs["ctx_len"], 8192)
+    def test_variant_deletion_preserves_siblings_and_projector(self) -> None:
+        adapter = self._cached_model()
+        # Removing bare name must fail without allow_whole_model
+        with self.assertRaises(ModelActionError):
+            adapter.remove_model("unsloth/Qwen3.5-4B-GGUF")
 
-            # A drafter that fails to load is dropped and the model is loaded without it.
-            adapter.binary_path = str(q8_file)
-            adapter._help_text = "draft-mtp,draft-dflash"
-            with (
-                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
-                patch.object(adapter, "_probe_cli_flags"),
-                patch.object(adapter, "_launch", side_effect=[RuntimeError("bad drafter"), 4096]) as launch,
-            ):
-                loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False])
-            self.assertIsNone(loaded["drafter"])
-            self.assertIn("could not be loaded", loaded["disclosures"][-1])
-            # So is one that leaves too little context; the next load skips it straight away.
-            with (
-                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
-                patch.object(adapter, "_probe_cli_flags"),
-                patch.object(adapter, "_launch", side_effect=[4096, 8192, 8192]) as launch,
-            ):
-                loaded = adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], [True, False, False])
-            self.assertIn("too little room", loaded["disclosures"][-1])
-            adapter._crowded_by_drafter.clear()
-            # A drafter the user chose goes the same way, unless they set the context too.
-            chosen = launch.call_args_list[0].kwargs["drafter"]["id"]
-            for own, contexts, tried in (({}, [4096, 8192], [True, False]), ({"contextSize": 4096}, [4096], [True])):
-                with (
-                    patch.object(adapter, "_probe_health", return_value=(False, False, [])),
-                    patch.object(adapter, "_probe_cli_flags"),
-                    patch.object(adapter, "_launch", side_effect=contexts) as launch,
-                ):
-                    adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0", profile={"llama": {"drafter": chosen}, **own})
-                self.assertEqual([bool(c.kwargs["drafter"]) for c in launch.call_args_list], tried)
-            adapter._crowded_by_drafter.clear()
-            # Where the app sizes the context, it is sized again without the drafter, and remembered as what is loaded.
-            with (
-                patch.object(adapter, "mode", "opencl"),
-                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
-                patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
-                patch.object(adapter, "_probe_cli_flags"),
-                patch.object(adapter, "refresh_free_memory"),
-                patch.object(adapter, "_compute_launch_params", side_effect=[(4096, "all", 8, []), (8192, "all", 8, [])]),
-                patch.object(adapter, "_launch", side_effect=[4096, 8192]) as launch,
-            ):
-                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertEqual([c.kwargs["ctx_len"] for c in launch.call_args_list], [4096, 8192])
-            self.assertEqual(adapter._loaded_launch_signature[1], 8192)
-            adapter._crowded_by_drafter.clear()
-            # Running out of time says nothing about the drafter: no second load without it.
-            with (
-                patch.object(adapter, "_probe_health", return_value=(False, False, [])),
-                patch.object(adapter, "_resolve_binary", return_value="llama.exe"),
-                patch.object(adapter, "_launch", side_effect=TimeoutError("slow")) as launch,
-                self.assertRaises(TimeoutError),
-            ):
-                adapter.prepare_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertEqual(launch.call_count, 1)
-            adapter.stop_owned()
+        # Removing one variant keeps sibling quant and projector intact
+        res1 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
+        self.assertTrue(res1["deletedFiles"])
+        self.assertFalse(self.q8_file.exists())
+        self.assertTrue(self.q4_file.is_file())
+        self.assertTrue(self.mmproj_file.is_file())
 
-            # Downloading a drafter from a newer revision must not take the model's revision away.
-            ref = vlm_repo / "refs" / "main"
-            before = ref.read_text(encoding="utf-8")
-
-            def fake_pull(*_args: object, **_kwargs: object) -> None:
-                newer = vlm_repo / "snapshots" / "newer"
-                newer.mkdir()
-                (newer / "x-mtp-Q8_0.gguf").write_bytes(b"GGUF_DRAFT")
-                ref.write_text("newer", encoding="utf-8")
-
-            jobs = PullJobManager()
-            with patch.object(jobs, "_stream_pull_process", side_effect=fake_pull):
-                jobs._jobs["j"] = {"id": "j", "status": "running"}
-                jobs._run_llama_job("j", [], "unsloth/Qwen3.5-4B-GGUF", "drafter", "llama.exe", cache_dir, False, 0, "x-mtp-Q8_0.gguf")
-            self.assertEqual(jobs.get_job("j")["status"], "completed")
-            self.assertEqual(ref.read_text(encoding="utf-8"), before)
-
-            drafters.remove(cache_dir, checked_id)
-            self.assertFalse(checked_dir.exists())
-
-            # Without llama.cpp the app downloads the drafter itself, and keeps only a complete file.
-            data = b"GGUF_DRAFT_2"
-            listing = {"sha": "abc1234", "siblings": [
-                {"rfilename": "Qwen3.5-4B-DFlash-Q8_0.gguf", "size": len(data), "lfs": {"sha256": hashlib.sha256(data).hexdigest()}},
-            ]}
-            for received, status in ((data[:-1] + b"X", "failed"), (data, "completed")):
-                jobs._jobs["d"] = {"id": "d", "status": "running"}
-                with (
-                    patch("app.api.model_catalog._hf_get_json", return_value=listing),
-                    patch("app.api.model_jobs.urllib.request.urlopen", return_value=io.BytesIO(received)),
-                    patch("app.api.model_jobs._LOGGER"),  # the damaged file is deliberate; keep its warning quiet
-                ):
-                    jobs._run_drafter_download("d", checked_repo, "Qwen3.5-4B-DFlash-Q8_0.gguf", cache_dir)
-                self.assertEqual(jobs.get_job("d")["status"], status)
-                kept = [p.name for p in checked_dir.rglob("*") if p.is_file()]
-                self.assertEqual(kept, ["Qwen3.5-4B-DFlash-Q8_0.gguf"] if status == "completed" else [])
-            drafters.remove(cache_dir, checked_id)
-            with self.assertRaises(ModelActionError):
-                drafters.remove(cache_dir, "unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf")
-
-            # Removing bare name must fail without allow_whole_model
-            with self.assertRaises(ModelActionError):
-                adapter.remove_model("unsloth/Qwen3.5-4B-GGUF")
-
-            # Removing one variant keeps sibling quant and projector intact
-            res1 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q8_0")
-            self.assertTrue(res1["deletedFiles"])
-            self.assertFalse(q8_file.exists())
-            self.assertTrue(q4_file.is_file())
-            self.assertTrue(mmproj_file.is_file())
-
-            # Removing the final quant removes the whole repo directory from HF cache
-            res2 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q4_K_M")
-            self.assertTrue(res2["deletedFiles"])
-            self.assertFalse(vlm_repo.exists())
+        # Removing the final quant removes the whole repo directory from HF cache
+        res2 = adapter.remove_model("unsloth/Qwen3.5-4B-GGUF:Q4_K_M")
+        self.assertTrue(res2["deletedFiles"])
+        self.assertFalse(self.vlm_repo.exists())
 
     def test_link_in_place_never_deletes_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1257,236 +1242,166 @@ class GgufStoreAndDownloadTests(unittest.TestCase):
             self.assertIsNone(largest_fitting_context(131072, fits_below(2048)))
 
 
-class LlamaServerProxyAndSecurityTests(unittest.TestCase):
-    def test_midstream_error_cancel_owned_cleanup_and_replacement_suggestion(self) -> None:
-        state = {"aborted": False}
+class LlamaServerProxyAndSecurityTests(IsolatedTestCase):
+    def _external_server(self):
+        self.enterContext(patch.object(LlamaCppAdapter, "refresh_free_memory"))
+        upstream = FakeModel(self.addCleanup, "external-qwen3-4b")
+        _, svc, app_url = start_app(self.addCleanup, "tok-rt-test", upstream=upstream)
+        return upstream, svc, app_url
 
-        class MockLlamaHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                pass
+    def test_midstream_error_and_cancellation(self) -> None:
+        upstream, _, app_url = self._external_server()
+        upstream.script = [
+            [{"error": {"message": "Context limit exceeded", "code": 400}}],
+            [item for idx in range(50) for item in ({"choices": [{"delta": {"content": f"tok{idx} "}}]}, 0.05)],
+        ]
+        headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
 
-            def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/health":
-                    body = b'{"status":"ok"}'
-                elif self.path == "/v1/models":
-                    body = b'{"data":[{"id":"external-qwen3-4b"}]}'
-                elif self.path == "/props":
-                    body = b'{"default_generation_settings":{"n_ctx":8192}}'
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+        # Mid-stream JSON error forwards as event: error without event: done
+        err_req = urllib.request.Request(
+            f"{app_url}/api/chat",
+            data=json.dumps({"model": "external-qwen3-4b", "prompt": "ERROR_STREAM"}).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        with urllib.request.urlopen(err_req) as resp:
+            err_sse = resp.read().decode("utf-8")
+        self.assertIn("event: error", err_sse)
+        self.assertIn("Context limit exceeded", err_sse)
+        self.assertNotIn("event: done", err_sse)
 
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                prompt_text = body["messages"][-1]["content"]
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                if "SLOW_STREAM" in prompt_text:
-                    try:
-                        for idx in range(50):
-                            self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": f"tok{idx} "}}]})}\n\n'.encode("utf-8"))
-                            self.wfile.flush()
-                            time.sleep(0.05)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                        state["aborted"] = True
-                    return
-                self.wfile.write(f'data: {json.dumps({"error": {"message": "Context limit exceeded", "code": 400}})}\n\n'.encode("utf-8"))
-                self.wfile.flush()
+        # Client disconnect cancels upstream streaming cleanly
+        slow_req = urllib.request.Request(
+            f"{app_url}/api/chat",
+            data=json.dumps({"model": "external-qwen3-4b", "prompt": "SLOW_STREAM"}).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        resp_slow = urllib.request.urlopen(slow_req)
+        resp_slow.readline()
+        resp_slow.close()
+        self.assertTrue(upstream.hung_up.wait(5))
 
-        llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockLlamaHandler)
-        threading.Thread(target=llama_srv.serve_forever, daemon=True).start()
-        llama_url = f"http://127.0.0.1:{llama_srv.server_port}"
+    def test_installed_model_memory_and_slot_settings(self) -> None:
+        _, svc, app_url = self._external_server()
+        headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
+        with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/drafters", headers=headers)) as resp:
+            self.assertEqual(json.loads(resp.read()), {"supported": True, "drafters": []})
+        with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/server/log", headers=headers)) as resp:
+            self.assertEqual(json.loads(resp.read()), {"lines": []})
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            svc = create_services(
-                port=0,
-                conversations_path=root / "conv.json",
-                search_config_path=root / "search.json",
-                runtime_config_path=root / "rt.json",
-                gguf_catalog_path=root / "gguf.json",
-                model_profiles_path=root / "profiles.json",
-                hf_cache_dir=root / "hf_cache",
-                llama_base_url=llama_url,
-                env_report=_fake_x64_env(),
-                session_token="tok-rt-test",
-            )
-            server, svc = create_http_server(port=0, services=svc)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            app_url = f"http://127.0.0.1:{server.server_port}"
-            headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
+        # The installed list sizes the conversation as it is served: every layer, f16 unless the profile says otherwise.
+        meta = {"architecture": "llama", "blockCount": 40, "headCountKv": 8, "headDimK": 128, "headDimV": 128, "contextLength": 8192}
+        listed = {
+            "name": "org/Sample-8B-GGUF", "type": "llm", "runtime": "llama.cpp", "precisions": ["Q4_K_M"], "sizeBytes": 2 * 1024**3,
+            "variants": {"Q4_K_M": {"id": "org/Sample-8B-GGUF:Q4_K_M", "sizeBytes": 2 * 1024**3, "ggufMeta": meta}},
+        }
+        with patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]):
+            with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp:
+                fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
+        self.assertEqual(fit["estimatedKvBytes"], 40 * 8 * (128 + 128) * 2 * fit["recommendedContext"])
+        # Gemma keeps a window per slot, so its size follows the profile's "Replies at once".
+        meta.update(architecture="gemma4", blockCount=30, headDimK=512, headDimV=512, globalHeadCountKv=2)
+        for parallel, mib in ((None, 1060), (1, 460)):
+            svc.profiles.upsert_profile("org/Sample-8B-GGUF:Q4_K_M", {"contextSize": 8192, "llama": {"parallel": parallel}})
+            with (
+                patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]),
+                urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp,
+            ):
+                fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
+            self.assertEqual(fit["estimatedKvBytes"], mib * 1024**2)
 
-            try:
-                # 1. Mid-stream JSON error forwards as event: error without event: done
-                err_req = urllib.request.Request(
-                    f"{app_url}/api/chat",
-                    data=json.dumps({"model": "external-qwen3-4b", "prompt": "ERROR_STREAM"}).encode("utf-8"),
-                    method="POST",
-                    headers=headers,
-                )
-                with urllib.request.urlopen(err_req) as resp:
-                    err_sse = resp.read().decode("utf-8")
-                self.assertIn("event: error", err_sse)
-                self.assertIn("Context limit exceeded", err_sse)
-                self.assertNotIn("event: done", err_sse)
+    def test_cross_runtime_replacement_suggestion(self) -> None:
+        _, svc, app_url = self._external_server()
+        conv = svc.conversations.create_conversation(
+            title="Qualcomm Chat",
+            model="qualcomm/Qwen3-4B:W4A16",
+            runtime="geniex",
+        )
+        svc.conversations.save_messages(conv["id"], [{"role": "user", "content": "hello"}])
+        conv_req = urllib.request.Request(f"{app_url}/api/conversations/{conv['id']}", headers={"X-Session-Token": "tok-rt-test"})
+        with urllib.request.urlopen(conv_req) as resp:
+            loaded_conv = json.loads(resp.read().decode("utf-8"))
+        self.assertFalse(loaded_conv["modelAvailableOnRuntime"])
+        self.assertEqual(loaded_conv["suggestedReplacement"], "external-qwen3-4b")
+        self.assertEqual(
+            suggest_replacement_model("qualcomm/Qwen3-4B:W4A16", ["Llama-3.2:Q4_K_M", "Qwen/Qwen3-4B-GGUF:Q4_K_M"]),
+            "Qwen/Qwen3-4B-GGUF:Q4_K_M",
+        )
 
-                with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/drafters", headers=headers)) as resp:
-                    self.assertEqual(json.loads(resp.read()), {"supported": True, "drafters": []})
-                with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/server/log", headers=headers)) as resp:
-                    self.assertEqual(json.loads(resp.read()), {"lines": []})
 
-                # The installed list sizes the conversation as it is served: every layer, f16 unless the profile says otherwise.
-                meta = {"architecture": "llama", "blockCount": 40, "headCountKv": 8, "headDimK": 128, "headDimV": 128, "contextLength": 8192}
-                listed = {
-                    "name": "org/Sample-8B-GGUF", "type": "llm", "runtime": "llama.cpp", "precisions": ["Q4_K_M"], "sizeBytes": 2 * 1024**3,
-                    "variants": {"Q4_K_M": {"id": "org/Sample-8B-GGUF:Q4_K_M", "sizeBytes": 2 * 1024**3, "ggufMeta": meta}},
-                }
-                with patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]):
-                    with urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp:
-                        fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
-                self.assertEqual(fit["estimatedKvBytes"], 40 * 8 * (128 + 128) * 2 * fit["recommendedContext"])
-                # Gemma keeps a window per slot, so its size follows the profile's "Replies at once".
-                meta.update(architecture="gemma4", blockCount=30, headDimK=512, headDimV=512, globalHeadCountKv=2)
-                for parallel, mib in ((None, 1060), (1, 460)):
-                    svc.profiles.upsert_profile("org/Sample-8B-GGUF:Q4_K_M", {"contextSize": 8192, "llama": {"parallel": parallel}})
-                    with (
-                        patch.object(svc.runtimes.get_active(), "list_installed_models", return_value=[listed]),
-                        urllib.request.urlopen(urllib.request.Request(f"{app_url}/api/models/installed", headers=headers)) as resp,
-                    ):
-                        fit = json.loads(resp.read())["models"][0]["variants"]["Q4_K_M"]["memoryFit"]
-                    self.assertEqual(fit["estimatedKvBytes"], mib * 1024**2)
+    def test_owned_process_cleanup_and_local_launch(self) -> None:
+        self.enterContext(patch.object(LlamaCppAdapter, "_probe_cli_flags"))
+        adapter = LlamaCppAdapter(mode="cpu", gguf_store=MagicMock())
+        dummy_proc = MagicMock()
+        dummy_proc.poll.return_value = None
+        adapter._process = dummy_proc
+        adapter.stop_owned()
+        dummy_proc.terminate.assert_called_once_with()
+        dummy_proc.wait.assert_called_once()
 
-                # 2. Client disconnect cancels upstream streaming cleanly
-                slow_req = urllib.request.Request(
-                    f"{app_url}/api/chat",
-                    data=json.dumps({"model": "external-qwen3-4b", "prompt": "SLOW_STREAM"}).encode("utf-8"),
-                    method="POST",
-                    headers=headers,
-                )
-                resp_slow = urllib.request.urlopen(slow_req)
-                resp_slow.readline()
-                resp_slow.close()
-                time.sleep(0.25)
-                self.assertTrue(state["aborted"])
-
-                # 3. Cross-runtime model replacement suggestion + conversation check
-                conv = svc.conversations.create_conversation(
-                    title="Qualcomm Chat",
-                    model="qualcomm/Qwen3-4B:W4A16",
-                    runtime="geniex",
-                )
-                svc.conversations.save_messages(conv["id"], [{"role": "user", "content": "hello"}])
-                conv_req = urllib.request.Request(f"{app_url}/api/conversations/{conv['id']}", headers={"X-Session-Token": "tok-rt-test"})
-                with urllib.request.urlopen(conv_req) as resp:
-                    loaded_conv = json.loads(resp.read().decode("utf-8"))
-                self.assertFalse(loaded_conv["modelAvailableOnRuntime"])
-                self.assertEqual(loaded_conv["suggestedReplacement"], "external-qwen3-4b")
-                self.assertEqual(
-                    suggest_replacement_model("qualcomm/Qwen3-4B:W4A16", ["Llama-3.2:Q4_K_M", "Qwen/Qwen3-4B-GGUF:Q4_K_M"]),
-                    "Qwen/Qwen3-4B-GGUF:Q4_K_M",
-                )
-
-                # 4. Owned subprocess cleanup and local GGUF serve -m command shape
-                adapter = LlamaCppAdapter(mode="cpu", gguf_store=svc.runtimes.gguf_store)
-                dummy_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-                adapter._process = dummy_proc
-                adapter.stop_owned()
-                self.assertIsNotNone(dummy_proc.poll())
-
-                adapter._supports_reasoning_flag = True
-                cmd_unified, preset_unified, folder = adapter._build_launch_command(
-                    binary=r"C:\Apps\llama.exe",
-                    entry={"entryPath": r"C:\Models\qwen.gguf", "mmprojPath": None},
-                    host="127.0.0.1",
-                    port=18182,
-                    ctx_len=8192,
-                    gpu_layers=99,
-                    threads=8,
-                    model="Qwen/Qwen3-4B:Q4_K_M",
-                )
-                self.assertNotIn("-m", cmd_unified)
-                self.assertIn("\nmodel = C:/Models/qwen.gguf\n", preset_unified)
-                self.assertIn("\nreasoning-format = auto\n", preset_unified)
-                self.assertIsNone(folder)
-                _, preset_hash, folder = adapter._build_launch_command(
-                    binary=r"C:\Apps\llama.exe",
-                    entry={"entryPath": r"C:\My #1\qwen.gguf"},
-                    host="127.0.0.1",
-                    port=18182,
-                    ctx_len=0,
-                    gpu_layers=None,
-                    threads=8,
-                    model="local/qwen:Q4_K_M",
-                )
-                self.assertIn("\nmodel = qwen.gguf\n", preset_hash)
-                self.assertEqual(folder, r"C:\My #1")
-            finally:
-                server.shutdown()
-                server.server_close()
-                llama_srv.shutdown()
-                llama_srv.server_close()
+        adapter._supports_reasoning_flag = True
+        cmd_unified, preset_unified, folder = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe",
+            entry={"entryPath": r"C:\Models\qwen.gguf", "mmprojPath": None},
+            host="127.0.0.1",
+            port=18182,
+            ctx_len=8192,
+            gpu_layers=99,
+            threads=8,
+            model="Qwen/Qwen3-4B:Q4_K_M",
+        )
+        self.assertNotIn("-m", cmd_unified)
+        self.assertIn("\nmodel = C:/Models/qwen.gguf\n", preset_unified)
+        self.assertIn("\nreasoning-format = auto\n", preset_unified)
+        self.assertIsNone(folder)
+        _, preset_hash, folder = adapter._build_launch_command(
+            binary=r"C:\Apps\llama.exe",
+            entry={"entryPath": r"C:\My #1\qwen.gguf"},
+            host="127.0.0.1",
+            port=18182,
+            ctx_len=0,
+            gpu_layers=None,
+            threads=8,
+            model="local/qwen:Q4_K_M",
+        )
+        self.assertIn("\nmodel = qwen.gguf\n", preset_hash)
+        self.assertEqual(folder, r"C:\My #1")
 
     def test_chat_rejects_image_on_text_only_model_before_prepare_model(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            svc = create_services(
-                port=0,
-                conversations_path=root / "conv.json",
-                search_config_path=root / "search.json",
-                runtime_config_path=root / "rt.json",
-                gguf_catalog_path=root / "gguf.json",
-                model_profiles_path=root / "profiles.json",
-                hf_cache_dir=root / "hf_cache",
-                env_report=_fake_x64_env(),
-                session_token="tok-rt-test",
+        _, svc, app_url = start_app(self.addCleanup, "tok-rt-test")
+        headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
+        active = svc.runtimes.get_active()
+        with (
+            patch.object(active, "supports_vision", return_value=False),
+            patch.object(
+                active,
+                "prepare_model",
+                MagicMock(side_effect=AssertionError("prepare_model should not be called")),
+            ) as prep_mock,
+        ):
+            req = urllib.request.Request(
+                f"{app_url}/api/chat",
+                data=json.dumps({
+                    "model": "local/text-only:Q8_0",
+                    "prompt": "Describe this image",
+                    "attachments": [
+                        {
+                            "kind": "image",
+                            "filename": "red.png",
+                            "dataUrl": "data:image/png;base64,AAAA",
+                        }
+                    ],
+                }).encode("utf-8"),
+                headers=headers,
+                method="POST",
             )
-            server, svc = create_http_server(port=0, services=svc)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            app_url = f"http://127.0.0.1:{server.server_port}"
-            headers = {"X-Session-Token": "tok-rt-test", "Content-Type": "application/json"}
-            active = svc.runtimes.get_active()
-            try:
-                with (
-                    patch.object(active, "supports_vision", return_value=False),
-                    patch.object(
-                        active,
-                        "prepare_model",
-                        MagicMock(side_effect=AssertionError("prepare_model should not be called")),
-                    ) as prep_mock,
-                ):
-                    req = urllib.request.Request(
-                        f"{app_url}/api/chat",
-                        data=json.dumps({
-                            "model": "local/text-only:Q8_0",
-                            "prompt": "Describe this image",
-                            "attachments": [
-                                {
-                                    "kind": "image",
-                                    "filename": "red.png",
-                                    "dataUrl": "data:image/png;base64,AAAA",
-                                }
-                            ],
-                        }).encode("utf-8"),
-                        headers=headers,
-                        method="POST",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as ctx:
-                        urllib.request.urlopen(req)
-                    self.assertEqual(ctx.exception.code, 400)
-                    payload = json.loads(ctx.exception.read().decode("utf-8"))
-                    self.assertIn("text-only", payload["error"].lower())
-                    self.assertEqual(prep_mock.call_count, 0)
-            finally:
-                server.shutdown()
-                server.server_close()
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 400)
+            payload = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("text-only", payload["error"].lower())
+            self.assertEqual(prep_mock.call_count, 0)
 
 
 def _parse_sse_events(body_text: str) -> list[tuple[str, dict[str, object]]]:
@@ -1505,88 +1420,15 @@ def _parse_sse_events(body_text: str) -> list[tuple[str, dict[str, object]]]:
     return events
 
 
-class TestAgenticWebSearch(unittest.TestCase):
+class TestAgenticWebSearch(IsolatedTestCase):
     """End-to-end loopback tests for Think -> web_search -> Think -> Answer ordering and fallbacks."""
-
-    _tmp: tempfile.TemporaryDirectory[str]
-    _llama_srv: ThreadingHTTPServer
-    _server: ThreadingHTTPServer
-    _app_url: str
-    _captured: list[dict[str, object]]
-    _responder: object
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._captured = []
-        cls._responder = lambda idx, payload: (200, [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}])
-        cls._page_patch = patch(
-            "app.api.chat.fetch_page_text",
-            side_effect=PageFetchError("Pages are not fetched in tests."),
-        )
-        cls._page_patch.start()
-
-        class _SharedUpstream(BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args: object) -> None:
-                return
-
-            def do_GET(self) -> None:  # noqa: N802
-                body = b'{"status":"ok"}' if self.path == "/health" else b'{"data":[{"id":"external-qwen3.5-9b"}]}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                cls._captured.append(payload)
-                status, body_or_chunks = cls._responder(len(cls._captured), payload)  # type: ignore[operator]
-                if status != 200:
-                    err_bytes = json.dumps(body_or_chunks).encode("utf-8")
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err_bytes)))
-                    self.end_headers()
-                    self.wfile.write(err_bytes)
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                for c in body_or_chunks:
-                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-
-        cls._llama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SharedUpstream)
-        threading.Thread(target=cls._llama_srv.serve_forever, daemon=True).start()
-        llama_url = f"http://127.0.0.1:{cls._llama_srv.server_port}"
-
-        cls._tmp = tempfile.TemporaryDirectory()
-        root = Path(cls._tmp.name)
-        RuntimeConfigStore(root / "rt.json").update({"activeRuntime": "llama-cuda"})
-        svc = create_services(
-            port=0,
-            conversations_path=root / "conv.json",
-            search_config_path=root / "search.json",
-            runtime_config_path=root / "rt.json",
-            gguf_catalog_path=root / "gguf.json",
-            model_profiles_path=root / "profiles.json",
-            hf_cache_dir=root / "hf_cache",
-            llama_base_url=llama_url,
-            env_report=_fake_x64_env(),
-            session_token="tok-agentic",
-        )
-        cls._server, _ = create_http_server(port=0, services=svc)
-        threading.Thread(target=cls._server.serve_forever, daemon=True).start()
-        cls._app_url = f"http://127.0.0.1:{cls._server.server_port}"
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._page_patch.stop()
-        cls._server.shutdown()
-        cls._server.server_close()
-        cls._llama_srv.shutdown()
-        cls._llama_srv.server_close()
-        cls._tmp.cleanup()
+        super().setUpClass()
+        cls.enterClassContext(patch("app.api.chat.fetch_page_text", side_effect=PageFetchError("Pages are not fetched in tests.")))
+        cls.upstream = FakeModel(cls.addClassCleanup, "external-qwen3.5-9b")
+        _, _, cls._app_url = start_app(cls.addClassCleanup, "tok-agentic", upstream=cls.upstream)
 
     def _run_scenario(
         self,
@@ -1594,8 +1436,8 @@ class TestAgenticWebSearch(unittest.TestCase):
         chat_body: dict[str, object],
         search_mock: MagicMock,
     ) -> tuple[list[tuple[str, dict[str, object]]], list[dict[str, object]]]:
-        type(self)._captured.clear()
-        type(self)._responder = responder
+        self.upstream.requests.clear()
+        self.upstream.responder = responder
         headers = {"X-Session-Token": "tok-agentic", "Content-Type": "application/json"}
         with patch("app.server.run_search", search_mock):
             req = urllib.request.Request(
@@ -1606,7 +1448,7 @@ class TestAgenticWebSearch(unittest.TestCase):
             )
             with urllib.request.urlopen(req) as resp:
                 sse_text = resp.read().decode("utf-8")
-        return _parse_sse_events(sse_text), list(self._captured)
+        return _parse_sse_events(sse_text), list(self.upstream.requests)
 
     def test_think_search_think_answer_order_and_single_round(self) -> None:
         def respond(req_idx: int, _payload: dict[str, object]) -> tuple[int, object]:
@@ -1848,7 +1690,7 @@ class TestAgenticWebSearch(unittest.TestCase):
         self.assertEqual(len(tight_text.splitlines()) - 1, len(tight_tagged))
 
 
-class OpenUrlGuardAndTextTests(unittest.TestCase):
+class OpenUrlGuardAndTextTests(IsolatedTestCase):
     def test_refuses_local_private_and_non_web_urls(self) -> None:
         for url in (
             "http://localhost:8080/",

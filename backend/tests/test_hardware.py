@@ -1,7 +1,8 @@
-"""Non-destructive host hardware verification tests skipped automatically when hardware is absent."""
+"""Run this file directly or set GENIE_TEST_HARDWARE=1 to probe the current host."""
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -23,31 +24,18 @@ from app.environment import (
 )
 from app.runtimes import GenieXAdapter, GgufModelStore, LlamaCppAdapter, list_hf_cached_models, read_gguf_metadata
 
-_IS_WINDOWS = sys.platform == "win32"
-try:
-    _OS_INFO = detect_os_and_arch()
-except Exception:
-    _OS_INFO = {}
-_IS_ARM64 = _OS_INFO.get("nativeArch") == "arm64"
-try:
-    _GPUS = detect_gpus() if _IS_WINDOWS else []
-except Exception:
-    _GPUS = []
-_NVIDIA_GPUS = [g for g in _GPUS if g.get("vendor") == "nvidia"]
-try:
-    _LLAMA_BIN = find_llama_binary()
-except Exception:
-    _LLAMA_BIN = None
-try:
-    _GENIEX_BIN = find_geniex_binary()
-except Exception:
-    _GENIEX_BIN = None
-
-
+@unittest.skipUnless(__name__ == "__main__" or os.environ.get("GENIE_TEST_HARDWARE") == "1",
+                     "Run test_hardware.py explicitly to probe the host")
+@unittest.skipUnless(sys.platform == "win32", "Requires Windows host")
 class HostHardwareTests(unittest.TestCase):
     """Read-only checks exercising actual host hardware/binaries when present."""
 
-    @unittest.skipUnless(_IS_WINDOWS, "Requires Windows host")
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.arm64 = detect_os_and_arch().get("nativeArch") == "arm64"
+        cls.nvidia = [g for g in detect_gpus() if g.get("vendor") == "nvidia"]
+        cls.llama = find_llama_binary()
+
     def test_real_windows_environment_detection(self) -> None:
         rep = detect_environment()
         self.assertTrue(rep.get("os", {}).get("nativeArch"))
@@ -56,36 +44,36 @@ class HostHardwareTests(unittest.TestCase):
         self.assertIn("runtimes", rep)
         self.assertTrue(rep.get("recommendation", {}).get("defaultRuntime"))
 
-    @unittest.skipUnless(bool(_NVIDIA_GPUS), "No NVIDIA GPU detected on this host")
     def test_real_nvidia_cuda_gpu_and_toolkit(self) -> None:
-        gpu = _NVIDIA_GPUS[0]
+        if not self.nvidia:
+            self.skipTest("No NVIDIA GPU detected on this host")
+        gpu = self.nvidia[0]
         self.assertTrue(gpu.get("name"))
         self.assertGreater(int(gpu.get("totalVramBytes") or 0), 0)
         self.assertTrue(gpu.get("driverVersion"))
         tk = detect_cuda_toolkit()
         self.assertIn(tk.get("status"), {"detected", "missing"})
 
-    @unittest.skipUnless(bool(_LLAMA_BIN), "llama.exe not installed on this host")
-    def test_real_llama_binary_cli_flags_and_cache(self) -> None:
-        assert _LLAMA_BIN is not None
-        info = inspect_llama_binary(_LLAMA_BIN)
+    def test_real_llama_binary_and_cli_help(self) -> None:
+        if not self.llama:
+            self.skipTest("llama.exe not installed on this host")
+        info = inspect_llama_binary(self.llama)
         self.assertIn(info.get("arch"), {"x64", "arm64"})
         self.assertIsInstance(info.get("serverArgs"), list)
 
         with tempfile.TemporaryDirectory() as tmp:
             adapter = LlamaCppAdapter(
-                mode="cuda" if _NVIDIA_GPUS else "cpu",
+                mode="cuda" if self.nvidia else "cpu",
                 gguf_store=GgufModelStore(catalog_path=Path(tmp) / "gguf.json"),
             )
-            adapter._probe_cli_flags(_LLAMA_BIN)
-            self.assertIsInstance(adapter._supports_reasoning_flag, bool)
-            self.assertIsInstance(adapter._supports_reasoning_budget, bool)
-            self.assertIsInstance(adapter._supports_flash_attn, bool)
-            self.assertIsInstance(adapter._supports_kv_type_k, bool)
-            self.assertIsInstance(adapter._supports_kv_type_v, bool)
+            adapter._probe_cli_flags(self.llama)
+            self.assertIn("--ctx-size", adapter._help_text, "llama help did not report context-size support")
 
+    def test_real_cached_model_metadata(self) -> None:
+        if not self.llama:
+            self.skipTest("llama.exe not installed on this host")
         cache_dir = llama_hf_cache_dir()
-        cached = list_hf_cached_models(binary=_LLAMA_BIN, cache_dir=cache_dir)
+        cached = list_hf_cached_models(binary=self.llama, cache_dir=cache_dir)
         self.assertIsInstance(cached, list)
         first_gguf: Path | None = None
         for entry in cached:
@@ -102,8 +90,9 @@ class HostHardwareTests(unittest.TestCase):
         meta = read_gguf_metadata(first_gguf)
         self.assertTrue(meta)
 
-    @unittest.skipUnless(_IS_ARM64 and bool(_GENIEX_BIN), "Requires Windows ARM64 with Qualcomm GenieX installed")
     def test_real_arm64_geniex_cli_and_server(self) -> None:
+        if not (self.arm64 and find_geniex_binary()):
+            self.skipTest("Requires Windows ARM64 with Qualcomm GenieX installed")
         adapter = GenieXAdapter()
         try:
             installed = adapter.list_installed_models()
@@ -117,12 +106,12 @@ class HostHardwareTests(unittest.TestCase):
         samplers = adapter._probe_supported_samplers()
         self.assertTrue(samplers)
 
-    @unittest.skipUnless(_IS_ARM64, "Requires Windows ARM64 host")
     def test_real_arm64_llama_server_opencl(self) -> None:
+        if not self.arm64:
+            self.skipTest("Requires Windows ARM64 host")
         from app.environment import _run_probe
-        from app.environment_runtime import find_llama_binary, inspect_llama_binary
 
-        binary = find_llama_binary()
+        binary = self.llama
         if not binary:
             self.skipTest("No ARM64 llama-server.exe / llama.exe installed on this host")
         info = inspect_llama_binary(binary)

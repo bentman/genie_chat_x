@@ -14,13 +14,14 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+from tests.support import FakeModel, IsolatedTestCase, start_app
 
 from agent_launch import cli, gateway as gateway_module
 from agent_launch.agents import AGENTS, Session, _listed_servers as LISTED_SERVERS, build_environment
@@ -32,9 +33,8 @@ from agent_launch.gateway import Gateway
 from agent_launch.install import edit_path
 from agent_launch.serving import Choice, LaunchError, ModelServer
 from app.api.geniex import GenieXManager
-from app.api.launch import AGENT_LABELS, LaunchHelper, launch_commands
+from app.api.launch import AGENT_LABELS, launch_commands
 from app.runtimes import GenieXAdapter
-from app.server import create_http_server, create_services
 
 SCHEMA = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
 
@@ -55,53 +55,6 @@ TOOL_REPLY = [
     finish("tool_calls"),
     USAGE,
 ]
-
-
-class FakeModel:
-    """Scripted /v1/chat/completions server; each script entry answers one request."""
-
-    def __init__(self) -> None:
-        self.requests: list[dict[str, object]] = []
-        self.script: list[object] = []
-        self.hung_up = threading.Event()
-        fake = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_: object) -> None:
-                return
-
-            def do_GET(self) -> None:  # noqa: N802
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self) -> None:  # noqa: N802
-                fake.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                answer = fake.script.pop(0)
-                if isinstance(answer, tuple):
-                    self.send_response(answer[0])
-                    self.end_headers()
-                    self.wfile.write(json.dumps(answer[1]).encode())
-                    return
-                self.send_response(200)
-                self.end_headers()
-                try:
-                    for chunk in answer:
-                        if isinstance(chunk, float):
-                            time.sleep(chunk)
-                            continue
-                        self.wfile.write(b"data:" + json.dumps(chunk).encode() + b"\n\n")
-                        self.wfile.flush()
-                    self.wfile.write(b"data: [DONE]\n\n")
-                except OSError:
-                    fake.hung_up.set()
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
 
 
 class Wire:
@@ -312,12 +265,11 @@ class AgyWire(Wire):
 WIRES: dict[str, Wire] = {"claude": ClaudeWire(), "codex": CodexWire(), "copilot": CopilotWire(), "agy": AgyWire()}
 
 
-class GatewayTestCase(unittest.TestCase):
+class GatewayTestCase(IsolatedTestCase):
     context = 32768
 
     def setUp(self) -> None:
-        self.fake = FakeModel()
-        self.addCleanup(self.fake.close)
+        self.fake = FakeModel(self.addCleanup)
         adapter = GenieXAdapter(manager=GenieXManager(base_url=self.fake.url))
         self.enterContext(mock.patch.object(GenieXAdapter, "list_installed_models", return_value=[]))
         self.gateway = Gateway(
@@ -345,6 +297,10 @@ class GatewayTestCase(unittest.TestCase):
     def stream(self, wire: Wire, **extra: object) -> dict[str, object]:
         status, raw = self.post(wire.url(True), wire.body(**extra))
         self.assertEqual(status, 200, raw)
+        return self.read_stream(wire, raw)
+
+    @staticmethod
+    def read_stream(wire: Wire, raw: bytes) -> dict[str, object]:
         lines = [line[6:] for line in raw.decode().splitlines() if line.startswith("data: ")]
         return wire.read([json.loads(line) for line in lines if line != "[DONE]"])
 
@@ -437,13 +393,13 @@ class SharedAgentScenarios(GatewayTestCase):
 
     def test_slow_replies_keep_the_connection_alive(self) -> None:
         with mock.patch.object(gateway_module, "PING_SECONDS", 0.05):
-            for _, wire in self.each_agent():
+            pings = {"claude": b"event: ping", "codex": b"response.in_progress", "copilot": b": working", "agy": b'"text": ""'}
+            for name, wire in self.each_agent():
                 self.fake.script = [[0.3, *TEXT_REPLY]]
                 status, raw = self.post(wire.url(True), wire.body())
                 self.assertEqual(status, 200)
-                self.fake.script = [[0.3, *TEXT_REPLY]]
-                self.assertEqual(self.stream(wire)["text"], "Hello")
-                self.assertGreater(len(raw.split(b"\n\n")), 5)
+                self.assertIn(pings[name], raw)
+                self.assertEqual(self.read_stream(wire, raw)["text"], "Hello")
 
     def test_hanging_up_stops_the_model(self) -> None:
         with mock.patch.object(gateway_module, "PING_SECONDS", 0.05):
@@ -493,26 +449,6 @@ class SharedAgentScenarios(GatewayTestCase):
 
 
 class GatewayDetails(GatewayTestCase):
-    def test_only_real_repeats_count(self) -> None:
-        def noted(*steps: tuple[str, str] | str, tool: str = "run") -> bool:
-            messages: list[dict[str, object]] = []
-            for number, step in enumerate(steps):
-                if isinstance(step, str):
-                    messages.append({"role": "user", "content": step})
-                    continue
-                call = {"id": f"c{number}", "function": {"name": tool, "arguments": step[0]}}
-                messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-                messages.append({"role": "tool", "tool_call_id": f"c{number}", "content": step[1]})
-            note_repeats(messages)
-            return "already gave this same result" in str(messages[-1]["content"])
-
-        timed = [("a", f"Chunk ID: {i}f Wall time: 0.{i} seconds failed") for i in range(5)]
-        self.assertTrue(noted(*timed))
-        self.assertTrue(noted(timed[0], "[System note]\nhurry", timed[1]))
-        self.assertFalse(noted(timed[0], "please try again", timed[1]))
-        self.assertFalse(noted(*[("a", f"{i} tests failed") for i in range(5)]))
-        self.assertFalse(noted(*timed, tool="write_stdin"))
-
     def test_powershell_note_is_only_for_agents_without_bash(self) -> None:
         def tool(name: str, argument: str) -> dict[str, object]:
             return {"type": "function", "function": {"name": name, "parameters": {"properties": {argument: {}}}}}
@@ -584,6 +520,28 @@ class GatewayDetails(GatewayTestCase):
             self.assertEqual(status, 200)
             self.assertGreater(json.loads(raw)[field], 10)
 
+
+class AgentMessageTests(IsolatedTestCase):
+    def test_only_real_repeats_count(self) -> None:
+        def noted(*steps: tuple[str, str] | str, tool: str = "run") -> bool:
+            messages: list[dict[str, object]] = []
+            for number, step in enumerate(steps):
+                if isinstance(step, str):
+                    messages.append({"role": "user", "content": step})
+                    continue
+                call = {"id": f"c{number}", "function": {"name": tool, "arguments": step[0]}}
+                messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+                messages.append({"role": "tool", "tool_call_id": f"c{number}", "content": step[1]})
+            note_repeats(messages)
+            return "already gave this same result" in str(messages[-1]["content"])
+
+        timed = [("a", f"Chunk ID: {i}f Wall time: 0.{i} seconds failed") for i in range(5)]
+        self.assertTrue(noted(*timed))
+        self.assertTrue(noted(timed[0], "[System note]\nhurry", timed[1]))
+        self.assertFalse(noted(timed[0], "please try again", timed[1]))
+        self.assertFalse(noted(*[("a", f"{i} tests failed") for i in range(5)]))
+        self.assertFalse(noted(*timed, tool="write_stdin"))
+
     def test_messages_are_arranged_for_local_templates(self) -> None:
         picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
         request = AgentRequest(
@@ -608,9 +566,10 @@ class GatewayDetails(GatewayTestCase):
         self.assertEqual(clean_schema(schema), {"type": "object", "properties": {"pattern": {"type": "string"}}})
 
 
-class RecipeAndCommandTests(unittest.TestCase):
+class RecipeAndCommandTests(IsolatedTestCase):
     def setUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch("agent_launch.agents._codex_offers", return_value=False))
         self.listed = self.enterContext(mock.patch("agent_launch.agents._listed_servers", return_value=[]))
 
     def test_every_recipe_is_session_only_and_keeps_the_key_off_the_command_line(self) -> None:
@@ -835,27 +794,12 @@ class RecipeAndCommandTests(unittest.TestCase):
         self.assertTrue(commands[0]["command"].endswith("genie.cmd' claude --model 'org/it''s $(x)'"))
 
 
-class HandOverTests(unittest.TestCase):
+class HandOverTests(IsolatedTestCase):
     def setUp(self) -> None:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        services = create_services(
-            port=0,
-            conversations_path=folder / "c.json",
-            search_config_path=folder / "s.json",
-            runtime_config_path=folder / "r.json",
-            gguf_catalog_path=folder / "g.json",
-            model_profiles_path=folder / "p.json",
-            hf_cache_dir=folder / "hf",
-            geniex_base_url="http://127.0.0.1:9",
-            llama_base_url="http://127.0.0.1:9",
-            env_report={"os": {"nativeArch": "arm64"}, "runtimes": {}, "recommendation": {}},
+        self.server, self.services, _ = start_app(
+            self.addCleanup, "tok-handover", env={"os": {"nativeArch": "arm64"}, "runtimes": {}, "recommendation": {}},
         )
-        services.launch = LaunchHelper(folder / "launch.json")
-        self.server, self.services = create_http_server(port=0, services=services)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
+        self.enterContext(mock.patch.object(self.services.geniex, "health_check", return_value=(False, [])))
 
     def window(self, name: str, busy: str, seen: list[str]) -> threading.Thread:
         def run() -> None:

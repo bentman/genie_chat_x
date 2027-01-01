@@ -6,7 +6,6 @@ import io
 import json
 import sys
 import tempfile
-import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -17,6 +16,8 @@ from unittest.mock import patch
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+from tests.support import IsolatedTestCase, start_app
 
 from app.api.chat import (
     ConversationStore,
@@ -52,10 +53,8 @@ from app.api.search import (
     extract_keywords,
     run_search,
     sanitize_search_query,
-    search_ddgs_backend,
     search_tavily,
 )
-from app.server import create_http_server, create_services
 
 
 def _build_docx(paragraphs: list[str]) -> bytes:
@@ -102,7 +101,7 @@ def _build_pdf(text: str | None) -> bytes:
     return bytes(out)
 
 
-class FileExtractorTests(unittest.TestCase):
+class FileExtractorTests(IsolatedTestCase):
     def test_extracts_text_docx_and_selectable_pdf(self) -> None:
         self.assertEqual(extract_file_text("a.txt", b"hello\r\nworld")["text"], "hello\nworld")
         self.assertEqual(extract_file_text("a.docx", _build_docx(["Clause 1"]))["text"], "Clause 1")
@@ -130,7 +129,7 @@ class FileExtractorTests(unittest.TestCase):
             extract_file_text("bad.png", b"not-a-png")
 
 
-class SearchTests(unittest.TestCase):
+class SearchTests(IsolatedTestCase):
     def test_sanitizes_sensitive_values_and_fails_closed(self) -> None:
         query = (
             "Find docs for api_key=sk-12345678901234567890 "
@@ -319,7 +318,7 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(tv["results"][0]["source"], "tavily")
 
 
-class ModelAdvisorTests(unittest.TestCase):
+class ModelAdvisorTests(IsolatedTestCase):
     def test_parses_geniex_list_json_and_aihub_table(self) -> None:
         raw_json = json.dumps(
             [{"name": "qualcomm/Qwen3-0.6B", "size": 758855363, "runtime": "qairt", "type": "llm", "precisions": ["W4A16"]}]
@@ -389,17 +388,6 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(set(variants), {"Q4_0", "Q8_0"})  # no draft heads or imatrix data
         self.assertEqual(q8["splitCount"], 1)
 
-        labels = {q: _classify_llama_gguf_compatibility(q, "llama-cuda") for q in ("UD-Q4_K_XL", "Q3_K_M", "UD-Q2_K_XL", "BF16", "NVFP4", "Q4_K_L")}
-        self.assertIn("Well-supported", labels["Q4_K_L"]["label"])
-        self.assertIn("Low-bit", _classify_gguf_compatibility("Q3_K_L")["label"])
-        self.assertIn("Compatible via llama.cpp", _classify_gguf_compatibility("Q6_K_L")["label"])
-        self.assertIn("Unsloth Dynamic", labels["UD-Q4_K_XL"]["label"])
-        self.assertIn("Low-bit", labels["Q3_K_M"]["label"])
-        self.assertIn("Low-bit", labels["UD-Q2_K_XL"]["label"])
-        self.assertEqual(labels["BF16"]["status"], "heavy_or_unoptimized")
-        self.assertEqual(_detect_quant_tag("LFM3-VL-2B-NVFP4.gguf"), "NVFP4")
-        self.assertIn("FP4", labels["NVFP4"]["label"])
-
         tight = estimate_memory_fit(6_200_000_000, 9_000_000_000, 16_000_000_000)
         self.assertEqual(tight["tier"], "tight")
 
@@ -436,16 +424,6 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual(beside["memoryBreakdown"]["drafterVramBytes"], 1024**3)
         self.assertEqual(beside["tier"], "comfortable")
         self.assertLess(beside["recommendedContext"], alone["memoryFit"]["recommendedContext"])
-        # Explore starts with a drafter only if the model keeps its place on the GPU and room to chat, or Auto would load it.
-        def starts_with(context: int, mode: str = "full_gpu", **drafter: object) -> str | None:
-            fit = {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 48 * 1024}
-            other = dict(fit, offloadMode=mode, recommendedContext=context)
-            return recommended_drafter({"memoryFit": fit, "withDrafter": {"d": {"memoryFit": other}}}, [{"id": "d", "source": "model", **drafter}])
-        self.assertEqual(starts_with(16 * 1024), "d")
-        self.assertIsNone(starts_with(16 * 1024, source="declared", installed=True, automatic=True))  # not the model's own
-        self.assertIsNone(starts_with(6 * 1024))
-        self.assertIsNone(starts_with(16 * 1024, "partial_offload"))
-        self.assertIsNone(starts_with(6 * 1024, installed=True, automatic=True))
         # llama serve sets the vision projector's memory aside first, so a bigger one leaves less context.
         def cuda_fit(files: list[dict]) -> dict:
             res = analyze_hf_siblings(files, avail_bytes=9_000_000_000, total_bytes=16_000_000_000,
@@ -490,6 +468,27 @@ class ModelAdvisorTests(unittest.TestCase):
         self.assertEqual((on_4gb(3.5)["tier"], on_4gb(3.5)["memoryBreakdown"]["vramBudgetBytes"]), ("comfortable", 3 * 1024**3))
         self.assertEqual(on_4gb(0.5)["memoryBreakdown"]["vramBudgetBytes"], int(2.5 * 1024**3))  # another model loaded
 
+    def test_drafter_recommendation_requires_repo_and_fit(self) -> None:
+        def starts_with(context: int, mode: str = "full_gpu", **drafter: object) -> str | None:
+            fit = {"tier": "comfortable", "offloadMode": "full_gpu", "recommendedContext": 48 * 1024}
+            other = dict(fit, offloadMode=mode, recommendedContext=context)
+            return recommended_drafter({"memoryFit": fit, "withDrafter": {"d": {"memoryFit": other}}}, [{"id": "d", "source": "model", **drafter}])
+        self.assertEqual(starts_with(16 * 1024), "d")
+        self.assertIsNone(starts_with(16 * 1024, source="declared", installed=True, automatic=True))  # not the model's own
+        self.assertIsNone(starts_with(6 * 1024))
+        self.assertIsNone(starts_with(16 * 1024, "partial_offload"))
+        self.assertIsNone(starts_with(6 * 1024, installed=True, automatic=True))
+
+    def test_quant_compatibility_and_ranking(self) -> None:
+        for quant, rank in (("Q4_K_L", 2), ("UD-Q4_K_XL", 2), ("Q3_K_M", 3), ("UD-Q2_K_XL", 3), ("NVFP4", 2)):
+            with self.subTest(quant=quant):
+                self.assertEqual(_classify_llama_gguf_compatibility(quant, "llama-cuda")["rank"], rank)
+        self.assertEqual(_classify_gguf_compatibility("Q3_K_L")["rank"], 3)
+        self.assertEqual(_classify_gguf_compatibility("Q6_K_L")["rank"], 2)
+        self.assertEqual(_classify_llama_gguf_compatibility("BF16", "llama-cuda")["status"], "heavy_or_unoptimized")
+        self.assertEqual(_detect_quant_tag("LFM3-VL-2B-NVFP4.gguf"), "NVFP4")
+
+    def test_quant_recommendation_and_measured_memory(self) -> None:
         # One version is suggested: Q4, or Q5 or Q6 when a long chat still fits beside it; never Q8 or a low-bit one.
         quants = [{"rfilename": f"M-{q}.gguf", "size": gib * 1024**3} for q, gib in
                   (("Q3_K_M", 7), ("Q4_K_M", 6), ("Q6_K", 7), ("Q8_0", 11))]
@@ -567,6 +566,7 @@ class ModelAdvisorTests(unittest.TestCase):
         with self.assertRaises(ModelActionError):
             search_hf_gguf("qwen", sort="bogus")
 
+    def test_family_selection_by_generation_popularity_and_fit(self) -> None:
         # Choosing a family recommends its largest official model that fits, not a bigger or more popular remix.
         def repo(repo_id: str, base: str, billions: float, downloads: int, *files: str) -> dict:
             return {
@@ -625,8 +625,9 @@ class ModelAdvisorTests(unittest.TestCase):
         def split(layers: int) -> dict:
             return dict(variant, memoryFit={"tier": "tight", "offloadMode": "partial_offload",
                                             "recommendedContext": 32768, "recommendedGpuLayers": layers})
-        self.assertEqual(recommend([moe], 12, split(99))["model"]["id"], "unsloth/gemma-4-26B-A4B-it-GGUF")
-        self.assertIn("system memory", recommend([moe], 12, split(99))["reason"])
+        pick = recommend([moe], 12, split(99))
+        self.assertEqual(pick["model"]["id"], moe["id"])
+        self.assertIn("system memory", pick["reason"])
         self.assertIsNone(recommend(family[2:3], 12, split(20))["model"])
 
         # Similar sizes: a newer model goes before an older, more downloaded one. No chat length is promised off NVIDIA.
@@ -675,7 +676,7 @@ class ModelAdvisorTests(unittest.TestCase):
                     )
             self.assertIn("directory", str(ctx.exception).lower())
 
-class ChatAndBudgetTests(unittest.TestCase):
+class ChatAndBudgetTests(IsolatedTestCase):
     def test_combined_budget_discloses_truncation(self) -> None:
         old_history = [{"role": "user", "content": "old " * 800} for _ in range(6)]
         attachments = [{"filename": "big.pdf", "text": "x" * 6_000, "truncated": True}]
@@ -776,26 +777,12 @@ class ChatAndBudgetTests(unittest.TestCase):
         self.assertTrue(2000 < mt < 4096 - 3 * 512 - 128, mt)
 
 
-class ServerSecurityAndRoutingTests(unittest.TestCase):
+class ServerSecurityAndRoutingTests(IsolatedTestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.svc = create_services(
-            port=0,
-            conversations_path=Path(cls.tmp.name) / "conv.json",
-            search_config_path=Path(cls.tmp.name) / "search.json",
-            session_token="test-secret-token",
-        )
-        cls.server, cls.svc = create_http_server(port=0, services=cls.svc)
-        cls.port = cls.server.server_port
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.tmp.cleanup()
+        super().setUpClass()
+        server, _, _ = start_app(cls.addClassCleanup, "test-secret-token")
+        cls.port = server.server_port
 
     def test_health_and_token_and_origin_enforcement(self) -> None:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health") as resp:

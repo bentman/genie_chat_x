@@ -13,6 +13,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from tests.support import IsolatedTestCase
+
 from app.environment import (
     _build_recommendations,
     build_cuda_subprocess_env,
@@ -38,7 +40,7 @@ def _write_synthetic_pe(path: Path, machine: int) -> None:
     path.write_bytes(bytes(buf))
 
 
-class PeAndArchTests(unittest.TestCase):
+class PeAndArchTests(IsolatedTestCase):
     def test_read_pe_machine_identifies_x64_arm64_x86_and_invalid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -62,7 +64,12 @@ class PeAndArchTests(unittest.TestCase):
         with (
             patch("app.environment._probe_is_wow64_process2", return_value=("x64", "arm64")),
             patch("app.environment.platform.system", return_value="Windows"),
+            patch("app.environment.platform.version", return_value="10.0.26100"),
+            patch("app.environment.platform.release", return_value="11"),
+            patch("app.environment.platform.machine", return_value="AMD64"),
+            patch("app.environment.sys.getwindowsversion", create=True) as version,
         ):
+            version.return_value.configure_mock(major=10, minor=0, build=26100)
             info = detect_os_and_arch()
         self.assertEqual(info["nativeArch"], "arm64")
         self.assertEqual(info["processArch"], "x64")
@@ -70,7 +77,7 @@ class PeAndArchTests(unittest.TestCase):
         self.assertIn("emulation", info["emulationDetail"].lower())
 
 
-class NvidiaCudaCompatibilityTests(unittest.TestCase):
+class NvidiaCudaCompatibilityTests(IsolatedTestCase):
     def test_nvidia_cuda_compatibility_matrix(self) -> None:
         kepler = {"name": "NVIDIA GeForce GTX 770", "computeCap": "3.0", "driverMaxCuda": "11.4", "driverVersion": "474.0"}
         self.assertEqual(evaluate_nvidia_cuda_compatibility(kepler, {"cudaMajor": 12, "cudaMinor": 4})["status"], "incompatible")
@@ -92,7 +99,7 @@ class NvidiaCudaCompatibilityTests(unittest.TestCase):
         self.assertEqual(evaluate_nvidia_cuda_compatibility(rtx5080, {"cudaMajor": 12, "cudaMinor": 8})["status"], "detected")
 
 
-class VenvAndEnvironmentMatrixTests(unittest.TestCase):
+class VenvAndEnvironmentMatrixTests(IsolatedTestCase):
     def test_missing_and_wrong_arch_venv_without_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -182,7 +189,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
         self.assertTrue(any(note.startswith("Chats use the model's own context") for note in nvidia["notes"]))
 
     def test_detect_cuda_toolkit_13_x64_and_12_bin_layouts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch("app.environment._run_probe", return_value=(1, "", "")):
             root = Path(tmp)
             tk13 = root / "CUDA" / "v13.5"
             (tk13 / "bin" / "x64").mkdir(parents=True)
@@ -288,7 +295,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             with (
                 patch("app.environment_runtime._candidate_llama_paths", return_value=[srv]),
                 patch("app.environment._run_probe", side_effect=fake_probe),
-                patch("app.environment_hardware._probe_http_models", return_value=(False, [])),
+                patch("app.environment._probe_http_models", return_value=(False, [])),
             ):
                 rt = detect_llama_runtimes(root, {"nativeArch": "arm64"}, [])
             self.assertEqual(rt["llama-opencl"]["status"], "detected")
@@ -302,7 +309,7 @@ class VenvAndEnvironmentMatrixTests(unittest.TestCase):
             with (
                 patch("app.environment_runtime._candidate_llama_paths", return_value=[x64_srv]),
                 patch("app.environment._run_probe", return_value=(0, "CPU", "")),
-                patch("app.environment_hardware._probe_http_models", return_value=(False, [])),
+                patch("app.environment._probe_http_models", return_value=(False, [])),
             ):
                 rt_bad = detect_llama_runtimes(root, {"nativeArch": "arm64"}, [])
             self.assertEqual(rt_bad["llama-cpu"]["status"], "incompatible")
