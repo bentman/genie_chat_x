@@ -235,7 +235,8 @@ export function createModelUi(context) {
   function fillDrafterSelect(value) {
     const auto = drafters.find((d) => d.installed && d.automatic);
     const isGeniex = (getCurrentStatus() || {}).activeRuntime === 'geniex';
-    const noAuto = isGeniex ? 'Auto (no drafter; on GenieX one can slow replies down)' : 'Auto (none downloaded)';
+    const noAuto = isGeniex ? 'Auto (no drafter; on GenieX one can slow replies down)'
+      : (drafters.some((d) => d.installed && d.repo) ? 'Auto (no drafter; choose one below to use it)' : 'Auto (none downloaded)');
     const options = [
       ['', auto ? `Auto (now: ${drafterName(auto)})` : noAuto, null],
       ['off', 'Off (model answers on its own)', null],
@@ -344,6 +345,7 @@ export function createModelUi(context) {
         body: JSON.stringify({ key: target, profile: { llama: { drafter: id || null } } }),
       });
       if (result.resolved) state.editingResolved = result.resolved;
+      await refreshStatusAndInstalled(); // the memory estimate counts the drafter
       drafterStatus.textContent = id === 'off'
         ? 'Saved: no drafter.'
         : (id ? 'Saved. Applies on the next reply or model reload.' : 'Saved: automatic drafter.');
@@ -611,6 +613,29 @@ export function createModelUi(context) {
     resetModelProfileBtn.disabled = !resolved.hasCustom;
   }
 
+  function showMemoryEstimate(selectedContext) {
+    if (!state.editingResolved) return;
+    const { inherited } = _readInheritedLayer(state.editingResolved, profScopeSelect.value);
+    const item = installedItemById[state.editingProfileTarget || ''];
+    const maxCtx = Number(item?.nativeContext || item?.summary?.effectiveContextTokens || 0);
+    const autoCtx = item?.memoryFit?.autoContext ?? item?.memoryFit?.recommendedContext ?? item?.summary?.effectiveContextTokens ?? null;
+    _populateContextSelect(selectedContext, inherited.contextSize, maxCtx, autoCtx);
+    if (profMemWrap) {
+      const mf = item?.memoryFit;
+      const hasMem = Boolean(mf && (mf.memoryBreakdown || mf.estimatedNeedBytes || mf.tier));
+      profMemWrap.classList.toggle('hidden', !hasMem);
+      if (hasMem) {
+        _updateMemoryBar(
+          { vramSeg: profMemVram, drafterSeg: profMemDrafter, kvSeg: profMemKv, ramSeg: profMemRam },
+          profMemLegend,
+          profMemFit,
+          mf,
+          { runtimeId: (getCurrentStatus() || {}).activeRuntime || 'llama-cuda' },
+        );
+      }
+    }
+  }
+
   function renderProfileInputsForScope() {
     if (!state.editingResolved) return;
     const { layer, inherited } = _readInheritedLayer(state.editingResolved, profScopeSelect.value);
@@ -627,23 +652,7 @@ export function createModelUi(context) {
     profSystemPrompt.value = layer.systemPrompt || '';
     profSystemPrompt.placeholder = inherited.systemPrompt ? `Inherit (${String(inherited.systemPrompt).slice(0, 60)}…)` : 'Inherit default local assistant prompt';
     const item = installedItemById[state.editingProfileTarget || ''];
-    const maxCtx = Number(item?.nativeContext || item?.summary?.effectiveContextTokens || 0);
-    const autoCtx = item?.memoryFit?.autoContext ?? item?.memoryFit?.recommendedContext ?? item?.summary?.effectiveContextTokens ?? null;
-    _populateContextSelect(layer.contextSize, inherited.contextSize, maxCtx, autoCtx);
-    if (profMemWrap) {
-      const mf = item?.memoryFit;
-      const hasMem = Boolean(mf && (mf.memoryBreakdown || mf.estimatedNeedBytes || mf.tier));
-      profMemWrap.classList.toggle('hidden', !hasMem);
-      if (hasMem) {
-        _updateMemoryBar(
-          { vramSeg: profMemVram, drafterSeg: profMemDrafter, kvSeg: profMemKv, ramSeg: profMemRam },
-          profMemLegend,
-          profMemFit,
-          mf,
-          { runtimeId: (getCurrentStatus() || {}).activeRuntime || 'llama-cuda' },
-        );
-      }
-    }
+    showMemoryEstimate(layer.contextSize);
     profMaxTokens.value = numVal(layer.maxTokens);
     profMaxTokens.placeholder = phVal(inherited.maxTokens);
     profTemperature.value = numVal(lSamp.temperature);
@@ -845,6 +854,7 @@ export function createModelUi(context) {
       void openProfileEditor(selectedTarget);
     } else {
       syncDetailActions(selectedTarget);
+      showMemoryEstimate(profContextSize?.value || null); // keeps what is typed in the form
     }
   }
 
