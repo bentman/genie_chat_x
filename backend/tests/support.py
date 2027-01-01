@@ -44,6 +44,9 @@ class IsolatedTestCase(unittest.TestCase):
             reject(f"subprocess {args[0] if isinstance(args, (list, tuple)) else str(args).split()[0]}")
 
         cls.enterClassContext(patch.object(subprocess, "Popen", no_process))
+        # The adapter imports the finder directly. Tests opt in to a simulated CLI.
+        cls.enterClassContext(patch("app.api.geniex.find_geniex_binary", return_value=None))
+        cls.enterClassContext(patch("app.runtimes.geniex_adapter.find_geniex_binary", return_value=None))
         if getattr(cls, "refresh_catalog", False):
             return
         # Register only ephemeral loopback servers started by this test class.
