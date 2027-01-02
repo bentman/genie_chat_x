@@ -15,15 +15,16 @@ Writes human-readable output to stdout and `backend/tests-alt/<YYYYMMDD_HHMMSS>_
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import shutil
+import socket
 import statistics
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
@@ -246,11 +247,12 @@ def parse_sse_chat(
     url: str,
     headers: dict[str, str],
     payload: dict[str, object],
-    timeout: float = 240.0,
+    timeout: float = 360.0,
 ) -> dict[str, object]:
     """Send a /api/chat request and collect SSE events, timing, and stats."""
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    target = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(target.netloc, timeout=min(240.0, timeout))
     t0 = time.perf_counter()
     first_delta_t: float | None = None
     content_parts: list[str] = []
@@ -260,8 +262,23 @@ def parse_sse_chat(
     stats: dict[str, object] = {}
     error: str | None = None
 
+    # A socket timeout alone never fires while reasoning tokens keep arriving.
+    # Disconnect this prompt just like Stop in the app, even during a blocked read.
+    def disconnect(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The response already closed.
+
+    timer = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        conn.connect()
+        timer = threading.Timer(max(0, timeout - (time.perf_counter() - t0)), disconnect, (conn.sock,))
+        timer.start()
+        conn.request("POST", target.path, body=data, headers=headers)
+        with conn.getresponse() as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')}")
             event_name = "message"
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -297,10 +314,15 @@ def parse_sse_chat(
                     stats = obj
                 elif event_name == "error":
                     error = str(obj.get("error") or obj)
-    except urllib.error.HTTPError as exc:
-        error = f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}"
     except Exception as exc:
         error = str(exc)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+
+    if time.perf_counter() - t0 >= timeout:
+        error = f"Prompt exceeded {timeout:g}s limit; disconnected"
 
     return {
         "elapsed_s": round(time.perf_counter() - t0, 2),
@@ -437,7 +459,7 @@ def fixture_row(rt: object, svc: object, model: str, context: object, url: str, 
         "runtime": rt.runtime_id, "model": model,  # type: ignore[attr-defined]
         "profile": {k: profile[k] for k in ("contextSize", "llama", "geniex") if profile.get(k)},
         "memory": {k: rt.memory_without_model(svc.environment)[k] for k in ("availBytes", "totalBytes")},  # type: ignore[attr-defined]
-        "gpus": [{k: gpu.get(k) for k in ("vendor", "totalVramBytes", "freeVramBytes")}] if gpu else [],
+        "gpus": [{k: gpu.get(k) for k in ("vendor", "name", "computeCap", "totalVramBytes", "freeVramBytes")}] if gpu else [],
         "sizeBytes": file.get("loadBytes") or file["sizeBytes"], "ggufMeta": file["ggufMeta"],
         "drafterBytes": (fit.get("memoryBreakdown") or {}).get("drafterBytes") or 0,
         "estimate": {k: fit.get(k) for k in ("autoContext", "estimatedNeedBytes", "tier", "offloadMode")},
@@ -454,11 +476,15 @@ def main() -> int:
         help="Comma-separated runtimes to benchmark: geniex-npu, llama.cpp-gpu, llama.cpp-cpu, or 'all'.",
     )
     parser.add_argument("--model", help="Optional substring filter for model IDs.")
+    parser.add_argument("--prompt-timeout", type=int, default=360, metavar="SECONDS",
+                        help="Total time per prompt, including loading and search (default: 360 seconds).")
     parser.add_argument("--skip", help="Optional comma-separated substrings to skip.")
     parser.add_argument("--include-qairt", action="store_true", help="Include qualcomm/* AI Hub models.")
     parser.add_argument("--provider", default="searxng", help="Search provider for search-prompt (default: searxng).")
     parser.add_argument("--suite", choices=("all", "core", "capital"), default="all", help="Test suite to run.")
     args = parser.parse_args()
+    if args.prompt_timeout <= 0:
+        parser.error("--prompt-timeout must be positive")
     sys.stdout.reconfigure(errors="replace")  # type: ignore[union-attr]  # a reply can hold characters the console cannot show
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -529,6 +555,7 @@ def main() -> int:
             global latest_python
             latest_python = read_latest_python()
             log(f"Runtimes: {', '.join(target_runtimes)} | Search: {args.provider} ({searxng_url})")
+            log(f"Time limit per prompt: {args.prompt_timeout}s")
             if latest_python:
                 log(f"Right answer for search-prompt: Python {latest_python[0]}, released {latest_python[1]:%B %d, %Y}")
             else:
@@ -608,7 +635,7 @@ def main() -> int:
                             payload["searchProvider"] = args.provider
 
                         sent.clear()
-                        res = parse_sse_chat(f"{base_url}/api/chat", headers, payload)
+                        res = parse_sse_chat(f"{base_url}/api/chat", headers, payload, timeout=args.prompt_timeout)
                         if number == 0:  # The first request loads the model.
                             try:
                                 lines, serving = describe_serving(rt, svc, model, sent[0] if sent else {})

@@ -459,14 +459,15 @@ class ModelAdvisorTests(IsolatedTestCase):
             {"Q4_0": ("tight", True), "Q8_0": ("tight", False)},
         )
 
-        # A small card keeps an eighth free instead of llama's 1 GiB, and what is really free counts, not a flat 1 GiB for Windows.
+        # The 4 GiB runs leave 768 MiB for other allocations in addition to llama's 512 MiB target.
         def on_4gb(free_gib: float) -> dict:
             card = {"vendor": "nvidia", "totalVramBytes": 4 * 1024**3, "freeVramBytes": int(free_gib * 1024**3)}
             return analyze_hf_siblings([{"rfilename": "M-Q4_K_M.gguf", "size": int(2.3 * 1024**3)}], avail_bytes=9 * 1024**3,
                                        total_bytes=16 * 1024**3, runtime_id="llama-cuda", env_report={"gpus": [card]},
                                        model_context_length=16384)["variants"][0]["memoryFit"]
-        self.assertEqual((on_4gb(3.5)["tier"], on_4gb(3.5)["memoryBreakdown"]["vramBudgetBytes"]), ("comfortable", 3 * 1024**3))
-        self.assertEqual(on_4gb(0.5)["memoryBreakdown"]["vramBudgetBytes"], int(2.5 * 1024**3))  # another model loaded
+        self.assertEqual(on_4gb(3.5)["tier"], "comfortable")
+        for free in (3.5, 0.5):  # Explore estimates capacity after the current model is unloaded.
+            self.assertEqual(on_4gb(free)["memoryBreakdown"]["vramBudgetBytes"], 2816 * 1024**2)
 
     def test_drafter_recommendation_requires_repo_and_fit(self) -> None:
         def starts_with(context: int, mode: str = "full_gpu", **drafter: object) -> str | None:

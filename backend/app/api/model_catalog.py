@@ -541,6 +541,13 @@ def _estimate_kv_cache_bytes(
             return int(local + global_layers * (global_head_count_kv or head_count_kv or 1) * 512 * (k_bpe + v_bpe) * ctx)
         return int(local + kv_heads * (d_k * k_bpe + d_v * v_bpe) * global_layers * ctx)
 
+    # Gated Llama configs can be unavailable in Explore. Use their published
+    # attention layouts instead of the generic parameter-count approximation.
+    if not layers and arch == "llama":
+        for family, blocks, dim in (("llama-3.2-1b", 16, 64), ("llama-3.2-3b", 28, 128), ("llama-3.1-8b", 32, 128)):
+            if family in name_l:
+                return int(blocks * 8 * dim * (k_bpe + v_bpe) * ctx)
+
     if layers and isinstance(head_count_kv, int) and head_count_kv > 0:
         d_k = head_dim_k if isinstance(head_dim_k, int) and head_dim_k > 0 else 128
         d_v = head_dim_v if isinstance(head_dim_v, int) and head_dim_v > 0 else d_k
@@ -735,6 +742,29 @@ def usable_gpu_bytes(gpu: dict[str, object] | None) -> int | None:
     return max(int((gpu or {}).get("freeVramBytes") or 0), int(total) - 1024**3) if total else None
 
 
+def cuda_fit_budget(total: int | None, available: int) -> int:
+    """Approximate llama's fit on Windows, where CUDA and nvidia-smi report different free memory."""
+    if not total:
+        return max(0, available - gpu_reserve_bytes(total))
+    mib = 1024**2
+    # After allowing for --fit-target, the 4 and 12 GiB runs left about 768 and
+    # 896 MiB for other allocations. Interpolate between them, then level off.
+    overhead = 768 * mib + min(128 * mib, max(0, total - 4096 * mib) // 64)
+    # Don't subtract the desktop's allocations twice. Keep room even on a busy GPU.
+    return max(0, min(total - overhead - gpu_reserve_bytes(total), available - 256 * mib))
+
+
+def cuda_auto_context(largest: int, fit_at: Callable[[int], dict], is_moe: bool) -> int:
+    context = largest_fitting_context(largest, fit_at)
+    if context:
+        return context
+    # A tight 4K fit still goes through llama's auto-fit, not the 16K split fallback.
+    floor = min(largest, CHAT_SMALLEST_CONTEXT)
+    if not is_moe and fit_at(floor).get("offloadMode") == "full_gpu":
+        return floor
+    return split_context(largest, is_moe, fit_at)
+
+
 def estimate_llama_fit(
     estimated_model_bytes: int | None,
     *,
@@ -813,10 +843,21 @@ def estimate_llama_fit(
     if runtime_id == "llama-cuda":
         # llama.cpp keeps an untied input embedding in system RAM; its share of the file is the share of parameters.
         embd_params = int(shape.get("embeddingParams") or 0)
+        # GGUF-only listings lack config.json. Use the published untied embedding
+        # dimensions for these layouts; the 32-layer Qwen3.5 4B has tied weights.
+        if not shape and architecture == "qwen35" and layer_count == 32 and 8 <= param_b <= 10:
+            embd_params = 248_320 * 4096
+            param_count = int(param_b * 1e9)
+        elif not shape and architecture == "llama" and layer_count == 42 and head_count_kv == 2 and "minicpm5" in model_name.lower():
+            embd_params = 130_560 * 2048
+            param_count = 2_600_000_000
         if embd_params and param_count and param_count > embd_params:
             weight_bytes -= int(estimated_model_bytes * embd_params / param_count)
         # Working space: a loaded Granite 4.2 8B used 90 MiB at 16K, growing about 1 KiB per token of context.
         runtime_overhead = 128 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 1024
+        # Small Qwen3.5 runs need additional fixed workspace beyond the KV estimate.
+        if (architecture == "qwen35" or "qwen3.5" in model_name.lower()) and param_b <= 2.5:
+            runtime_overhead += 128 * 1024**2
     else:
         runtime_overhead = 384 * 1024 * 1024
         # GenieX by its "Run on" setting, measured on a Snapdragon X with Granite 4.2 3B, Ministral 3 3B and Qwen3.5 2B.
@@ -947,7 +988,7 @@ def estimate_llama_fit(
     ctx_text = f"{context_length // 1024}K" if context_length % 1024 == 0 else f"~{round(context_length / 1024)}K"
     need_text = f"~{estimated_need / gib:.1f} GiB"
     usable_vram = free_vram_bytes if (free_vram_bytes is not None and free_vram_bytes > 0) else max(0, (total_vram_bytes or 0) - gib)
-    vram_budget = max(0, usable_vram - gpu_reserve_bytes(total_vram_bytes))
+    vram_budget = cuda_fit_budget(total_vram_bytes, usable_vram)
     # With --no-kv-offload the conversation is kept in system RAM and only the rest needs the GPU.
     ram_kv = kv_bytes if kv_in_ram else 0
     gpu_kv = kv_bytes - ram_kv
@@ -1025,7 +1066,8 @@ def estimate_llama_fit(
 
     # MoE CPU-expert offload (--moe-cache-fit / --cpu-moe): attention, KV, and hot weights stay on GPU.
     if moe_active:
-        non_expert = int(weight_bytes * _MOE_GPU_SHARE)
+        share = 0.04 if architecture == "qwen3moe" else _MOE_GPU_SHARE
+        non_expert = int(weight_bytes * share)
         moe_vram = non_expert + gpu_kv + runtime_overhead + extra_vram
         moe_ram = weight_bytes - non_expert + ram_kv
         if moe_vram <= vram_budget and moe_ram <= ram_headroom:
@@ -1191,6 +1233,16 @@ def recommended_precision(
                 return dynamic["precision"]
             if at_level:
                 return (standard or max(at_level.values(), key=lambda v: v["modelBytes"]))["precision"]
+        # A larger quant may trigger expert offload where a smaller one fills
+        # the card with weights and leaves only a few thousand tokens.
+        enough = min(_USABLE_CONTEXT, model_context or _USABLE_CONTEXT)
+        usable = [
+            v for v in usual if _K_QUANT_RE.fullmatch(v["precision"])
+            and v["memoryFit"].get("recommendedGpuLayers") == 99
+            and v["memoryFit"].get("recommendedContext", 0) >= enough
+        ]
+        if any(v["memoryFit"].get("offloadMode") == "partial_offload" for v in usable):
+            usual = usable
     names = [v["precision"] for v in usual]
     order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
     if runtime_id in {"geniex", "llama-opencl"}:
@@ -1421,7 +1473,7 @@ def analyze_hf_siblings(
                     # Rate at the largest context that keeps the model on the GPU, up to the model's own maximum,
                     # as llama serve fits it.
                     largest = model_context_length or 262_144
-                    fit = at(largest_fitting_context(largest, at) or split_context(largest, is_moe, at))
+                    fit = at(cuda_auto_context(largest, at, is_moe))
                 else:
                     largest = model_context_length or 32_768
                     fit = at(
@@ -1601,10 +1653,10 @@ def inspect_hf_repo(
         gpus = (env_report or {}).get("gpus") or []
         nv = next((g for g in gpus if isinstance(g, dict) and g.get("vendor") == "nvidia"), {})
         total_vram = nv.get("totalVramBytes")
-        gpu_text = f"the {usable_gpu_bytes(nv) / 1024**3:.1f} GiB this GPU has free" if total_vram else "this GPU's free memory"
-        reserve_text = f"{gpu_reserve_bytes(total_vram) / 1024**3:g} GiB"
+        budget = cuda_fit_budget(total_vram, usable_gpu_bytes(nv) or 0)
+        gpu_text = f"about {budget / 1024**3:.1f} GiB of GPU memory" if total_vram else "available GPU memory"
         advisor_note = (
-            f"Estimates use {gpu_text}, less the {reserve_text} llama serve keeps free, and include "
+            f"Estimates use {gpu_text} after allowing for Windows and llama's reserve. They include "
             "the model, any vision file, its context memory and working space, at the most context that keeps it fully on the GPU, "
             "up to the model's own maximum. Other apps using GPU memory leave less; llama serve sets the "
             "final size when it loads. Q4_K_M is usually the best balance; a model partly in system RAM runs slower."
@@ -1693,7 +1745,7 @@ def recommend_hf_model(
     # Rough size of a 4-bit version, to choose what is worth inspecting; the inspection then decides.
     memory = memory or get_memory_info()
     ram = memory["availBytes"]
-    room = usable_gpu_bytes(gpu) - gpu_reserve_bytes(gpu_total) if on_gpu else ram
+    room = cuda_fit_budget(gpu_total, usable_gpu_bytes(gpu) or 0) if on_gpu else ram
     small_geniex = runtime_id == "geniex" and memory["totalBytes"] <= 16 * 1024**3
     max_params = _GENIEX_16GB_MAX_PARAMS if small_geniex else _SHARED_MEMORY_MAX_PARAMS
     official = [

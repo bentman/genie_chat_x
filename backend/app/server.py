@@ -29,7 +29,7 @@ from app.api.files import FileExtractionError, extract_file_text
 from app.api.geniex import GenieXManager
 from app.api.launch import LaunchHelper, launch_commands
 from app.api.model_catalog import (
-    chat_context_for_memory, drafter_crowds, estimate_llama_fit, gpu_chat_context, largest_fitting_context,
+    chat_context_for_memory, cuda_auto_context, drafter_crowds, estimate_llama_fit, gpu_chat_context,
 )
 from app.api.models import (
     ModelActionError,
@@ -424,7 +424,7 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                             drafter_bytes, drafter_dropped = 0, True  # the load drops it too
                         auto_ctx = None
                         if fit_rt == "llama-cuda" and llama_cfg.get("noKvOffload") is not True:
-                            auto_ctx = largest_fitting_context(native_ctx, _fit_at)  # as llama serve fits it
+                            auto_ctx = cuda_auto_context(native_ctx, _fit_at, bool(gguf.get("expertCount")))
                         auto_ctx = auto_ctx or (
                             gpu_chat_context(native_ctx, _fit_at, bool(gguf.get("expertCount")))
                             if fit_rt in ("llama-cuda", "llama-opencl") else chat_context_for_memory(native_ctx, _fit_at)
