@@ -85,7 +85,7 @@ class CalibrationTests(IsolatedTestCase):
             # On shared memory the app sets the context itself, so there the memory for that context is what can be wrong.
             profile = row["profile"] if row["gpus"] else {**row["profile"], "contextSize": real["context"]}
             drafter = None
-            if row["drafterBytes"]:  # It had one. What it needs is worked out by the app now, not taken from the record.
+            if row["drafterBytes"] and real.get("drafter", True):  # Replay only a drafter that actually loaded.
                 own = (row["profile"].get("llama") or {}).get("drafter")
                 if own:
                     # Replay the saved choice even when today's search would no longer offer it.

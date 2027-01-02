@@ -442,10 +442,10 @@ def describe_serving(rt: object, svc: object, model: str, payload: dict[str, obj
             if gpu.get("totalVramBytes") and gpu.get("freeVramBytes") is not None:
                 parts.append(f"GPU {gpu['freeVramBytes'] / gib:.1f} of {gpu['totalVramBytes'] / gib:.1f} GiB free")
     lines.append("memory now: " + ", ".join(parts))
-    return lines, {"context": context, "free": " / ".join(p.split()[1] for p in parts)}
+    return lines, {"context": context, "drafter": status.get("loadedDrafter"), "free": " / ".join(p.split()[1] for p in parts)}
 
 
-def fixture_row(rt: object, svc: object, model: str, context: object, url: str, headers: dict[str, str]) -> dict[str, object]:
+def fixture_row(rt: object, svc: object, model: str, serving: dict[str, object], url: str, headers: dict[str, str]) -> dict[str, object]:
     """What the app knew before it loaded the model, its estimate, and the result: a line for tests/fixtures/bench_runs.jsonl."""
     with urllib.request.urlopen(urllib.request.Request(f"{url}/api/models/installed", headers=headers), timeout=60) as resp:
         installed = json.loads(resp.read())["models"]
@@ -463,7 +463,7 @@ def fixture_row(rt: object, svc: object, model: str, context: object, url: str, 
         "sizeBytes": file.get("loadBytes") or file["sizeBytes"], "ggufMeta": file["ggufMeta"],
         "drafterBytes": (fit.get("memoryBreakdown") or {}).get("drafterBytes") or 0,
         "estimate": {k: fit.get(k) for k in ("autoContext", "estimatedNeedBytes", "tier", "offloadMode")},
-        "real": {"context": context, "freeRamBytes": get_memory_info()["availBytes"], "freeVramBytes": left[0]["freeVramBytes"] if left else None},
+        "real": {"context": serving["context"], "drafter": serving.get("drafter"), "freeRamBytes": get_memory_info()["availBytes"], "freeVramBytes": left[0]["freeVramBytes"] if left else None},
     }
 
 
@@ -641,7 +641,7 @@ def main() -> int:
                                 lines, serving = describe_serving(rt, svc, model, sent[0] if sent else {})
                                 for line in lines:
                                     log(f"  {line}")
-                                log(f"  fixture: {json.dumps(fixture_row(rt, svc, model, serving['context'], base_url, headers))}")
+                                log(f"  fixture: {json.dumps(fixture_row(rt, svc, model, serving, base_url, headers))}")
                             except Exception as exc:
                                 log(f"  serving details unavailable: {exc}")
                         if history is cap_history and not res["error"] and res["content"]:

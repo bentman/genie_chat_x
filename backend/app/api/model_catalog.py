@@ -867,10 +867,17 @@ def estimate_llama_fit(
             runtime_overhead = 1843 * 1024 * 1024
         elif geniex_compute:
             runtime_overhead = 320 * 1024 * 1024 + max(1024, int(context_length or 4096)) * 2048
+    # Omni's audio/vision/speech projector needs working buffers beyond its weights.
+    # Observed extra allocation: about 512 MiB on CUDA and 768 MiB on shared OpenCL.
+    # Keep ordinary LFM3 text models unchanged; measured fit-params excludes this projector.
+    omni_overhead = 0
+    if "lfm3-omni" in model_name.lower():
+        omni_overhead = {"llama-cuda": 512, "llama-opencl": 768}.get(runtime_id, 0) * 1024**2
+    runtime_overhead += omni_overhead
     extra_vram = max(0, int(extra_vram_bytes or 0))
     moe_active = bool(is_moe or shape.get("isMoe"))
     # llama's own figure for a downloaded model replaces the estimate.
-    estimated_need = (measured_need_bytes or weight_bytes + kv_bytes + runtime_overhead) + extra_vram
+    estimated_need = ((measured_need_bytes + omni_overhead) if measured_need_bytes else weight_bytes + kv_bytes + runtime_overhead) + extra_vram
     ram_headroom = max(0, avail_phys_bytes - max(int(total_phys_bytes * 0.12), 1_500_000_000))
     # Everything in system RAM (CPU, GenieX). Each share is counted once: together they make estimated_need.
     ram_breakdown = {
@@ -1243,6 +1250,15 @@ def recommended_precision(
         ]
         if any(v["memoryFit"].get("offloadMode") == "partial_offload" for v in usable):
             usual = usable
+        else:
+            # A Q4_0 that leaves room for chat on the GPU is better than a K
+            # quant that forces a short context or ordinary layer offload.
+            q4_0 = next((v for v in usual if v["precision"] == "Q4_0"
+                         and v["memoryFit"].get("tier") == "comfortable"
+                         and v["memoryFit"].get("offloadMode") == "full_gpu"
+                         and v["memoryFit"].get("recommendedContext", 0) >= enough), None)
+            if q4_0 and not usable:
+                return q4_0["precision"]
     names = [v["precision"] for v in usual]
     order = ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "Q4_0")
     if runtime_id in {"geniex", "llama-opencl"}:

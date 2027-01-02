@@ -813,7 +813,7 @@ class GgufStoreAndDownloadTests(IsolatedTestCase):
         self.assertNotIn("moe-cache-fit", preset_ncpu)
 
     def test_drafter_eligibility_and_manual_selection(self) -> None:
-        self._cached_model()
+        adapter = self._cached_model()
         cache_dir = self.cache_dir
         entry = inspect_hf_cache_entry("unsloth/Qwen3.5-4B-GGUF:Q8_0", cache_dir=self.cache_dir)
         _, _, checked_id = self._install_drafter()
@@ -825,6 +825,12 @@ class GgufStoreAndDownloadTests(IsolatedTestCase):
         self.assertFalse(drafters.known({"name": "other/Qwen3.5-4B-GGUF"}, cache_dir))
         drafter, note = drafters.selected(entry, cache_dir, checked_id)
         self.assertEqual((drafter["source"], note), ("reviewed", None))
+        # An installed-list estimate reuses known runtime capabilities without running a subprocess.
+        profile = {"llama": {"drafter": checked_id}}
+        adapter._help_text = "--spec-type draft-mtp"
+        self.assertIsNone(adapter._select_drafter(None, entry, profile)[0])
+        adapter._help_text = f"--spec-type {drafter['specType']}"
+        self.assertEqual(adapter._select_drafter(None, entry, profile)[0]["id"], checked_id)
         self.assertEqual(drafters.selected(entry, cache_dir, "off"), (None, None))
         # A downloaded file with a matching name alone is neither offered nor loaded.
         named_dir = cache_dir / "models--org--MiniCPM5-2B-DSpark-GGUF" / "snapshots" / "a"

@@ -521,6 +521,11 @@ class ModelAdvisorTests(IsolatedTestCase):
         for billions, wanted in ((2, ["Q6_K", "Q4_K_M"]), (8, ["Q4_K_M", "Q4_K_S"])):
             self.assertEqual([recommended_precision(v, runtime_id="llama-cuda", gpu_total_bytes=4 * 1024**3,
                                                     model_context=131072, param_billions=billions) for v in (sizes, short)], wanted)
+        # Prefer Q4_0 if the K quant cannot leave usable context on the GPU.
+        close = [level("Q4_K_M", 8192), level("Q4_0", 16384)]
+        for v in close:
+            v["memoryFit"]["offloadMode"] = "full_gpu"
+        self.assertEqual(recommended_precision(close, runtime_id="llama-cuda", gpu_total_bytes=4 * 1024**3), "Q4_0")
         # llama's measured memory replaces the estimate for a downloaded version.
         q8 = next(v for v in suggested({"Q8_0": lambda ctx: 9 * 1024**3})["variants"] if v["precision"] == "Q8_0")
         self.assertEqual((q8["measured"], q8["memoryFit"]["estimatedNeedBytes"]), (True, 9 * 1024**3))

@@ -386,10 +386,8 @@ def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> 
                         override_ctx = eff.get("contextSize")
                         drafter_bytes, drafter_dropped = 0, False
                         if active.runtime_id != "geniex" and hasattr(active, "hf_cache_dir"):
-                            d_choice, _ = drafters.selected(
-                                {"name": model_name, "ggufMeta": gguf},
-                                active.hf_cache_dir,  # type: ignore[attr-defined]
-                                llama_cfg.get("drafter"),
+                            d_choice, _ = active._select_drafter(  # type: ignore[attr-defined]
+                                None, {"name": model_name, "ggufMeta": gguf}, eff,
                             )
                             drafter_bytes = int((d_choice or {}).get("memoryBytes") or 0)
 

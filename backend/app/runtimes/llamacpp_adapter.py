@@ -815,13 +815,15 @@ class LlamaCppAdapter(RuntimeAdapter):
             self.stop_owned()
 
     def _select_drafter(
-        self, binary: str, entry: dict[str, Any], profile: dict[str, Any] | None
+        self, binary: str | None, entry: dict[str, Any], profile: dict[str, Any] | None
     ) -> tuple[dict[str, Any] | None, str | None]:
         llama_cfg = profile.get("llama") if isinstance(profile, dict) and isinstance(profile.get("llama"), dict) else {}
         drafter, note = drafters.selected(entry, self.hf_cache_dir, llama_cfg.get("drafter"))
         if drafter:
-            self._probe_cli_flags(binary)
-            if drafter["specType"] not in self._help_text:
+            if binary:
+                self._probe_cli_flags(binary)
+            # An estimate can use already-known capabilities without spawning llama.
+            if (binary or self._help_text) and drafter["specType"] not in self._help_text:
                 return None, f"This llama.cpp cannot run {drafter['method']} drafters, so replies run without it."
             if drafter["path"] and _cuts_preset_value(Path(drafter["path"]).as_posix()):
                 return None, "The drafter's folder name has ' #' or ' ;', so replies run without it."
