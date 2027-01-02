@@ -821,6 +821,16 @@ class ServerSecurityAndRoutingTests(IsolatedTestCase):
             self.assertIn("test-secret-token", html_body)
             self.assertIn('<script type="module" src="/app.js"></script>', html_body)
 
+        for asset in (
+            "jade.png", "violet.png", "coral.png", "cobalt.png", "emerald.png", "sterling.png",
+            "wish.ico", "swirl.ico", "crosschat.ico", "crescent.ico", "gem.ico", "nova.ico",
+        ):
+            signature = b"\x89PNG" if asset.endswith(".png") else b"\x00\x00\x01\x00"
+            self.assertIn(f'"/assets/{asset}"', html_body)
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/assets/{asset}") as resp:
+                self.assertEqual(resp.headers.get_content_maintype(), "image")
+                self.assertTrue(resp.read().startswith(signature))
+
         for asset in ("appearance.js", "chat_ui.js", "message_rendering.js", "model_ui.js", "search_ui.js"):
             with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/{asset}") as resp:
                 self.assertEqual(resp.status, 200)

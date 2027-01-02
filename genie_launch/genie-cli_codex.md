@@ -1,6 +1,6 @@
 # Codex CLI — Local llama.cpp Integration
 
-Codex handles agent orchestration, filesystem access, shell execution, sandboxing, approvals, and tool execution. The genie gateway accepts Codex Responses API requests (`backend/agent_launch/format_responses.py`) and translates them to the model server's `/v1/chat/completions` (`llama serve` on x64, `geniex serve` on ARM64).
+Codex handles agent orchestration, filesystem access, shell execution, sandboxing, approvals, and tool execution. The genie gateway accepts Codex Responses API requests (`backend/agent_launch/format_responses.py`) and translates them to the selected model server's `/v1/chat/completions`.
 
 ## Reference Usage
 

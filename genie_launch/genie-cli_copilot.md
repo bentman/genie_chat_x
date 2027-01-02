@@ -2,7 +2,7 @@
 
 ## Concept
 
-Copilot CLI can use a local model through its BYOK providers configuration. In genie-launch, Copilot connects to the genie gateway on loopback, which accepts OpenAI Chat Completions and forwards to the model server's `/v1/chat/completions` (`llama serve` on x64, `geniex serve` on ARM64). The CLI keeps its own workspace tools and session behavior; llama.cpp handles local inference.
+Copilot CLI can use a local model through its BYOK providers configuration. In genie-launch, Copilot connects to the genie gateway on loopback, which accepts OpenAI Chat Completions and forwards to the selected model server's `/v1/chat/completions`. The CLI keeps its own workspace tools and session behavior.
 
 ## Configure and run
 

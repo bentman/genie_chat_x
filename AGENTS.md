@@ -4,9 +4,9 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 
 ## Commands
 - Run app: `GenieChatX.cmd` (creates `backend\.venv` and installs deps on first launch)
-- Tests (from `backend\`): `.venv\Scripts\python.exe -B -m unittest discover -s tests`
+- Offline tests (from `backend\`): `.venv\Scripts\python.exe -B -m unittest discover -s tests`
 - To include host hardware tests, run `$env:GENIE_TEST_HARDWARE = '1'` in PowerShell before discovery.
-- Frontend syntax check: `node --check frontend/app.js`
+- Frontend syntax check (PowerShell): `Get-ChildItem frontend/*.js | ForEach-Object { node --check $_.FullName }`
 - Do not use bare `python`; use the app's venv.
 
 ## Layout
@@ -17,8 +17,8 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 - Auxiliary cli-agent wrapper `genie.cmd`
 
 ## Runtimes (by hardware)
-- ARM64 / Snapdragon X (NPU): default to `geniex serve`. GenieX serves GGUF and NPU models.
-- x64 / NVIDIA (GPU): `llama serve` (llama.cpp) is the only runtime; it provides the CUDA GPU path.
+- ARM64 / Snapdragon X (NPU): default to `geniex serve`. Native `llama-server.exe` also supports Adreno OpenCL or CPU.
+- x64 / NVIDIA (GPU): llama.cpp supports CUDA or CPU.
 - Both runtimes share Hugging Face model support. Qualcomm AI Hub models are problematic; avoid relying on them.
 - Hardware tests skip on non-matching machines by design. A skip is not a failure.
 
@@ -32,5 +32,5 @@ Private, local AI chat for Windows 11 (Snapdragon X ARM64 and x64). Used everyda
 ## Working rules
 - Make the smallest change that does the job; do not refactor large files without proposal/approval.
 - Prefer update to existing tests for each behaviour change over creating new; run the tests before finishing.
-- Never touch user conversations/settings while testing.
+- Use `IsolatedTestCase` and the shared fakes in `backend/tests/support.py` for offline tests. Never touch user conversations or settings.
 - `git`: Stay on `main` for work. Do not commit, push, or edit `.gitignore` unless asked.

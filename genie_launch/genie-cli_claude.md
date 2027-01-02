@@ -5,8 +5,7 @@ Claude Code treats any `ANTHROPIC_BASE_URL` as an Anthropic endpoint and sends
 it the same requests it sends to api.anthropic.com. In genie-launch,
 `ANTHROPIC_BASE_URL` points at the genie gateway on loopback, not at llama.cpp.
 The gateway accepts Anthropic Messages at `/v1/messages` and translates each
-request to the model server's `/v1/chat/completions` (`llama serve` on x64,
-`geniex serve` on ARM64).
+request to the selected model server's `/v1/chat/completions`.
 
 ## Server requirements
 - GGUF model with tool calling. The launcher starts `llama serve` with

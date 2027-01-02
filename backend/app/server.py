@@ -57,6 +57,19 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 STATIC_ASSETS: dict[str, tuple[Path, str]] = {
     "/": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
     "/index.html": (FRONTEND_DIR / "index.html", "text/html; charset=utf-8"),
+    "/assets/jade.png": (FRONTEND_DIR / "assets/jade.png", "image/png"),
+    "/assets/violet.png": (FRONTEND_DIR / "assets/violet.png", "image/png"),
+    "/assets/coral.png": (FRONTEND_DIR / "assets/coral.png", "image/png"),
+    "/assets/cobalt.png": (FRONTEND_DIR / "assets/cobalt.png", "image/png"),
+    "/assets/emerald.png": (FRONTEND_DIR / "assets/emerald.png", "image/png"),
+    "/assets/sterling.png": (FRONTEND_DIR / "assets/sterling.png", "image/png"),
+    "/assets/wish.ico": (FRONTEND_DIR / "assets/wish.ico", "image/x-icon"),
+    "/assets/swirl.ico": (FRONTEND_DIR / "assets/swirl.ico", "image/x-icon"),
+    "/assets/crosschat.ico": (FRONTEND_DIR / "assets/crosschat.ico", "image/x-icon"),
+    "/assets/crescent.ico": (FRONTEND_DIR / "assets/crescent.ico", "image/x-icon"),
+    "/assets/gem.ico": (FRONTEND_DIR / "assets/gem.ico", "image/x-icon"),
+    "/assets/nova.ico": (FRONTEND_DIR / "assets/nova.ico", "image/x-icon"),
+    "/favicon.ico": (FRONTEND_DIR / "assets/wish.ico", "image/x-icon"),
     "/styles.css": (FRONTEND_DIR / "styles.css", "text/css; charset=utf-8"),
     "/appearance.js": (FRONTEND_DIR / "appearance.js", "application/javascript; charset=utf-8"),
     "/app.js": (FRONTEND_DIR / "app.js", "application/javascript; charset=utf-8"),
@@ -162,17 +175,9 @@ def _installed_choices(adapter: object) -> list[str]:
 def create_handler(services: AppServices, frontend_dir: Path = FRONTEND_DIR) -> type[BaseHTTPRequestHandler]:
     """Build a request handler bound to the given AppServices instance."""
 
-    static_map: dict[str, tuple[Path, str]] = {
-        "/": (frontend_dir / "index.html", "text/html; charset=utf-8"),
-        "/index.html": (frontend_dir / "index.html", "text/html; charset=utf-8"),
-        "/styles.css": (frontend_dir / "styles.css", "text/css; charset=utf-8"),
-        "/appearance.js": (frontend_dir / "appearance.js", "application/javascript; charset=utf-8"),
-        "/app.js": (frontend_dir / "app.js", "application/javascript; charset=utf-8"),
-        "/chat_ui.js": (frontend_dir / "chat_ui.js", "application/javascript; charset=utf-8"),
-        "/launch_ui.js": (frontend_dir / "launch_ui.js", "application/javascript; charset=utf-8"),
-        "/message_rendering.js": (frontend_dir / "message_rendering.js", "application/javascript; charset=utf-8"),
-        "/model_ui.js": (frontend_dir / "model_ui.js", "application/javascript; charset=utf-8"),
-        "/search_ui.js": (frontend_dir / "search_ui.js", "application/javascript; charset=utf-8"),
+    static_map = {
+        url: (frontend_dir / path.relative_to(FRONTEND_DIR), mime)
+        for url, (path, mime) in STATIC_ASSETS.items()
     }
 
     class GenieChatXHandler(BaseHTTPRequestHandler):

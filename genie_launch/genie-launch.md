@@ -27,7 +27,7 @@ The app's **Coding agents** window shows the same command for each agent, ready 
 
 1. Resolve the model from GenieChatX's installed models. Qualcomm AI Hub models (4,096 tokens) are refused.
 2. If GenieChatX is running, close it to free memory (see [App handoff](#app-handoff)).
-3. Start a private model server on a free loopback port: `geniex serve` on ARM64, `llama serve` on x64. A Windows job object ends it if the launcher exits.
+3. Start the selected GenieX or llama.cpp runtime on a private loopback port. A Windows job object ends it if the launcher exits.
 4. Start the gateway on another loopback port with a per-session key.
 5. Write the agent's session configuration to a temporary folder and start the agent in the current terminal.
 6. When the agent exits, stop the gateway and model server and delete the temporary folder. The agent's exit code is returned.
@@ -74,7 +74,7 @@ Agents typed without `genie` use their usual cloud models.
 - The model loads with the settings saved in GenieChatX, through the app's own launch code: context length (per model, or under Hardware & setup), GPU layers, KV cache, drafter, MoE, reasoning, extra options. `--context` and `--think` override them for the session.
 - A saved context below 32,768 tokens is raised to 32,768 for the session. With none saved, the app's automatic size is used.
 - NVIDIA, when 32,768 tokens do not fit on the GPU: the KV cache steps down from its saved type (`f16` -> `q8_0` -> `q5_0` -> `q4_0`), then moves to system RAM (`--no-kv-offload`, unless the model is set to graphics card memory), then part of the model does. `llama fit-params` finds the step before loading, so the model normally loads once. A set context of 32,768 or more, set GPU layers, memory-related extra options, and mixture-of-experts models load exactly as in the app.
-- ARM64 (`geniex serve`): the app's context sizing and its extra GenieX options apply; there are no KV cache steps.
+- GenieX (`geniex serve`): the app's context sizing and its extra GenieX options apply; there are no KV cache steps.
 - Below 32,768 tokens, the user is warned.
 - Below 24,576 tokens the launcher stops, whether the model is that short or free memory is.
 - Reply size: a quarter of the context, at most 32,000 tokens.

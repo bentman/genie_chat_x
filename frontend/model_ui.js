@@ -516,10 +516,7 @@ export function createModelUi(context) {
     if (vramSeg) vramSeg.style.width = `${modelPct}%`;
     if (drafterSeg) drafterSeg.style.width = `${drafterPct}%`;
     if (kvSeg) kvSeg.style.width = `${kvPct}%`;
-    if (ramSeg) {
-      ramSeg.className = mb.isMoe ? 'hf-mem-ram hf-mem-moe' : 'hf-mem-ram';
-      ramSeg.style.width = `${ramPct}%`;
-    }
+    if (ramSeg) ramSeg.style.width = `${ramPct}%`;
     if (legendEl) {
       const parts = [];
       if (modelVram > 0) parts.push(`<span class="hf-dot hf-dot-vram"></span>${formatSize(modelVram)} ${isUnified ? 'Model (Shared GPU)' : 'Model VRAM'}`);
@@ -528,7 +525,7 @@ export function createModelUi(context) {
       if (ramUsed > 0) parts.push(`<span class="hf-dot hf-dot-ram"></span>${formatSize(ramUsed)} ${mb.isMoe ? 'MoE/RAM spill' : 'System RAM'}`);
       const usedBudget = modelVram + drafterVram + kvVram + (isUnified ? ramUsed : 0);
       if (vramBudget > usedBudget) parts.push(`${formatSize(vramBudget - usedBudget)} free margin`);
-      legendEl.innerHTML = parts.join(' · ');
+      legendEl.innerHTML = parts.map(part => `<span>${part}</span>`).join(' · ');
     }
   }
 

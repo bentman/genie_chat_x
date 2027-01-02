@@ -1,4 +1,10 @@
-# 🧞‍♂️ genie_chat_x
+# <img src="frontend/assets/jade.png" width="48" height="48" alt="" align="center"> genie_chat_x
+
+![Lamp address: 127.0.0.1](https://img.shields.io/badge/Lamp_address-127.0.0.1-0c6b67)
+[![Wishes: Memory permitting](https://img.shields.io/badge/Wishes-Memory_permitting-6743c4)](MODEL_EXAMPLES.md)
+[![Windows 11: x64 + ARM64](https://img.shields.io/badge/Windows_11-x64_%2B_ARM64-1d5fc4)](#manual-setup-or-if-you-prefer-doing-things-by-hand)
+![Status: Active](https://img.shields.io/badge/Status-Active-2a7330)
+[![License: MIT](https://img.shields.io/badge/License-MIT-44525e)](LICENSE)
 
 Private, local AI chat and coding-agent launcher for Windows 11.
 
@@ -98,39 +104,13 @@ To check Python, hardware, and runtime status without changing anything:
 
 Open **Models → Explore** (see [MODEL_EXAMPLES.md](MODEL_EXAMPLES.md) for curated picks by GPU memory):
 
-- **Hugging Face (GGUF):** Browse Trending, Most downloaded, Most liked, or Newest models, filter by family chip (`Qwen`, `DeepSeek`, `Gemma`, `Llama`, `Mistral`, and more), or search by name. Pick a compatible drafter right in **Explore** to download it with the model.
+- **Hugging Face (GGUF):** Browse Trending, Most downloaded, Most liked, or Newest models, filter by family chip (`Qwen`, `DeepSeek`, `Gemma`, `Llama`, `Mistral`, and more), or search by name. When a family has a suitable match, **Suggested** marks the first model and **Best** marks the preferred version.
 - **Snapdragon X:** `Q4_0` runs best on the NPU. Switch to **Qualcomm AI Hub (NPU)** for Hub bundles (fixed at 4,096 tokens and often temperamental), or **Local file or folder** to import a folder or `.zip`.
 - **Windows x64:** Switch to **Local file or folder** to link a local `.gguf` file without copying it.
 
 Before downloading from Hugging Face, check both badges:
 - **Memory Estimate** shows whether the model fits your GPU/RAM for everyday chat (with a VRAM/RAM breakdown bar).
 - **Coding Fit** shows whether it can hold enough context (32K+) on your GPU for coding agents.
-
-Select an installed model under **Models → Your models** to view its details and tune context length, temperature, GPU/KV memory settings, MoE split, drafter, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings and the server log live under **Models → Hardware & setup**. Not sure what any of that means? Leave it alone. The defaults won't be offended.
-
-### Faster Replies with Drafters (Optional)
-
-A **drafter** is a small helper model that guesses the next few words so the big model only has to check them. Think of an eager intern finishing your sentences: sometimes brilliant, sometimes just in the way.
-
-Open **Models → Your models**, pick a model, and look for **Drafter** (you can also pick and download one directly when downloading a model in **Explore**):
-
-- **Automatic:** with llama.cpp, uses a suitable downloaded drafter if you have one. On Snapdragon (GenieX), Automatic uses none, because drafters often slow things down there.
-- **Find drafters on Hugging Face:** compatible drafters load automatically when you open a model under **Your models** (and you can click **Find drafters on Hugging Face** to refresh). Download a drafter inline, then click its radio button to save and apply it. Downloaded drafters can also be deleted from **Downloaded drafters** below the model list.
-- **Repeat text from the chat** (Snapdragon only): nothing to download. Handy when editing text or code.
-- **No drafter:** no intern today.
-
-Replies got slower? Switch it to **No drafter**. No feelings will be hurt.
-
-### Knobs for Tinkerers (Also Optional)
-
-Also in **Models → Your models**, for those who can't see a button without pressing it:
-
-- **MoE model split (llama.cpp):** for Mixture-of-Experts models, **Model split (MoE)** defaults to **Automatic** (uses `--moe-cache-fit` on its own, or `--cpu-moe` with a GPU expert cache sized from remaining VRAM when paired with a drafter). Force **Experts in RAM + GPU cache** or **Whole model on GPU**, or fine-tune **Expert cache on GPU (MiB)**, **Expert layers in RAM**, and **CPU share of cache misses** under **Advanced — Server settings**.
-- **llama.cpp (x64):** under **Advanced — Server settings**, set how many replies run at once, or unload the model when it's been idle (your GPU enjoys a nap too).
-- **Snapdragon:** choose **Run on** (NPU, graphics, processor, or mixed) and **NPU power**.
-- **Extra options:** one per line, for llama (in **Your models**) or GenieX (under **Hardware & setup**).
-
-> ⚠️ Options such as `--tools`, `--agent`, or MCP let the model run commands and change files on your PC. If you wouldn't hand your keyboard to a confident stranger, skip them.
 
 ### Chat, Files, Images & Search
 
@@ -147,6 +127,33 @@ Open **Chat**, pick a model, and start typing:
 Open the **Web search** tab. **DDGS (auto-meta)** (the default) and **Google** work out of the box with no setup.
 
 For your own backend, add a local **SearXNG** URL (`format=json` enabled), or configure **Tavily** (cloud `api.tavily.com` requires an API key; a local proxy can omit it).
+
+### Faster Replies with Drafters (Optional)
+
+A **drafter** is a small helper model that guesses the next few words so the big model only has to check them. Think of an eager intern finishing your sentences: sometimes brilliant, sometimes just in the way.
+
+Open **Models → Your models**, pick a model, and look for **Drafter** (you can also pick and download one directly when downloading a model in **Explore**):
+
+- **Recommended** in Explore marks a drafter from the model’s own repository that fits the selected version. Third-party drafters marked **Compatible** require manual selection.
+- **Automatic** in llama.cpp uses only built-in drafters or those downloaded from the model's own repository. GenieX defaults to no drafter.
+- **Find drafters on Hugging Face:** With llama.cpp, the app checks for matches when you open a model. On GenieX, click to search. After downloading a drafter, select it to save your choice. Downloaded drafters can also be deleted from **Downloaded drafters** below the model list.
+- **Repeat text from the chat** (GenieX only): nothing to download. Handy when editing text or code.
+- **No drafter:** no intern today.
+
+Replies got slower? Switch it to **No drafter**. No feelings will be hurt.
+
+### Knobs for Tinkerers (Also Optional)
+
+Select an installed model under **Models → Your models** to view its details and tune context length, temperature, GPU/KV memory settings, MoE split, drafter, sampling, thinking behavior, or the system prompt (built-in family presets are on by default). Runtime settings and the server log live under **Models → Hardware & setup**. Not sure what any of that means? Leave it alone. The defaults won't be offended.
+
+Also in **Models → Your models**, for those who can't see a button without pressing it:
+
+- **MoE model split (llama.cpp):** for Mixture-of-Experts models, **Model split (MoE)** defaults to **Automatic**. On NVIDIA, large models can keep experts in system RAM and cache them on the GPU. Force **Experts in RAM + GPU cache** or **Whole model on GPU**, or fine-tune **Expert cache on GPU (MiB)**, **Expert layers in RAM**, and **CPU share of cache misses** under **Advanced — Server settings**.
+- **llama.cpp (x64):** under **Advanced — Server settings**, set how many replies run at once, or unload the model when it's been idle (your GPU enjoys a nap too).
+- **GenieX:** choose **Run on** (NPU, graphics, processor, or mixed) and **NPU power**.
+- **Extra options:** one per line, for llama (in **Your models**) or GenieX (under **Hardware & setup**).
+
+> ⚠️ Options such as `--tools`, `--agent`, or MCP let the model run commands and change files on your PC. If you wouldn't hand your keyboard to a confident stranger, skip them.
 
 ---
 

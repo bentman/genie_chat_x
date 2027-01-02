@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GenieChatX — Local AI Chat</title>
+  <link rel="icon" href="/assets/wish.ico" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="/appearance.js"></script>
 </head>
@@ -12,7 +13,7 @@
     <aside class="sidebar" id="sidebar" aria-label="Navigation">
       <div class="sidebar-top">
         <button class="btn btn-quiet icon-btn" id="toggleSidebarBtn" type="button" title="Collapse or expand the side panel" aria-label="Collapse or expand the side panel">☰</button>
-        <h1>GenieChatX</h1>
+        <h1><img src="/assets/jade.png" width="32" height="32" alt="" />GenieChatX</h1>
       </div>
 
       <div class="sidebar-pane" id="chatNav">
@@ -161,15 +162,38 @@
           </div>
         </fieldset>
         <fieldset class="pref-row">
+          <legend>Sidebar genie</legend>
+          <div class="segmented artwork">
+            <label><input type="radio" name="genie" value="jade" data-match="teal" /><span><img src="/assets/jade.png" alt="" />Jade</span></label>
+            <label><input type="radio" name="genie" value="violet" data-match="violet" /><span><img src="/assets/violet.png" alt="" />Violet</span></label>
+            <label><input type="radio" name="genie" value="coral" data-match="rose" /><span><img src="/assets/coral.png" alt="" />Coral</span></label>
+            <label><input type="radio" name="genie" value="cobalt" data-match="blue" /><span><img src="/assets/cobalt.png" alt="" />Cobalt</span></label>
+            <label><input type="radio" name="genie" value="emerald" data-match="green" /><span><img src="/assets/emerald.png" alt="" />Emerald</span></label>
+            <label><input type="radio" name="genie" value="sterling" data-match="graphite" /><span><img src="/assets/sterling.png" alt="" />Sterling</span></label>
+          </div>
+        </fieldset>
+        <fieldset class="pref-row">
+          <legend>Window icon (favicon)</legend>
+          <div class="segmented artwork">
+            <label><input type="radio" name="logo" value="wish" data-match="teal" /><span><img src="/assets/wish.ico" alt="" />Wish</span></label>
+            <label><input type="radio" name="logo" value="swirl" data-match="violet" /><span><img src="/assets/swirl.ico" alt="" />Swirl</span></label>
+            <label><input type="radio" name="logo" value="crosschat" data-match="rose" /><span><img src="/assets/crosschat.ico" alt="" />Crosschat</span></label>
+            <label><input type="radio" name="logo" value="crescent" data-match="blue" /><span><img src="/assets/crescent.ico" alt="" />Crescent</span></label>
+            <label><input type="radio" name="logo" value="gem" data-match="green" /><span><img src="/assets/gem.ico" alt="" />Gem</span></label>
+            <label><input type="radio" name="logo" value="nova" data-match="graphite" /><span><img src="/assets/nova.ico" alt="" />Nova</span></label>
+          </div>
+        </fieldset>
+        <fieldset class="pref-row">
           <legend>Accent color</legend>
           <div class="swatches">
             <label title="Teal"><input type="radio" name="accent" value="teal" aria-label="Teal" /><span data-swatch="teal"></span></label>
-            <label title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue" /><span data-swatch="blue"></span></label>
             <label title="Violet"><input type="radio" name="accent" value="violet" aria-label="Violet" /><span data-swatch="violet"></span></label>
             <label title="Rose"><input type="radio" name="accent" value="rose" aria-label="Rose" /><span data-swatch="rose"></span></label>
+            <label title="Blue"><input type="radio" name="accent" value="blue" aria-label="Blue" /><span data-swatch="blue"></span></label>
             <label title="Green"><input type="radio" name="accent" value="green" aria-label="Green" /><span data-swatch="green"></span></label>
             <label title="Graphite"><input type="radio" name="accent" value="graphite" aria-label="Graphite" /><span data-swatch="graphite"></span></label>
           </div>
+          <small class="muted">Choosing a genie or icon sets a matching accent. Pick any color here to change it.</small>
         </fieldset>
         <fieldset class="pref-row">
           <legend>Text size</legend>
